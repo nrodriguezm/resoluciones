@@ -44,6 +44,12 @@ process_range() {  # from to
     sleep 900
     return 1
   fi
+  if ! echo "$out" | grep -q 'fetched='; then
+    # Not a crawl summary: the command itself failed (broken install, disk, database).
+    log "crawl did not run for $1..$2; sleeping 15 min before retrying"
+    sleep 900
+    return 1
+  fi
   local incomplete=0
   if echo "$out" | grep -Eq 'pending=[1-9]'; then
     # The crawl gave up with documents still to fetch (usually the start of a block).
