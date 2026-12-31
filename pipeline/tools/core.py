@@ -17,7 +17,9 @@ Three query styles:
 from __future__ import annotations
 
 import datetime as dt
+import difflib
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -166,7 +168,7 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
         except ToolError:
             raise
         except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError) as exc:
-            raise _sql_error(exc, timeout_s) from None
+            raise _sql_error(exc, timeout_s, sql=sql, conn=conn) from None
         truncated = len(fetched) > max_rows
         rows, cells_truncated = [], False
         for row in fetched[:max_rows]:
@@ -195,7 +197,54 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
         conn.close()
 
 
-def _sql_error(exc: Exception, timeout_s: float, fts: bool = False) -> ToolError:
+_FTS_OPERAND_HINT = (
+    "the left operand of MATCH must be the FTS table's own name, never an alias, a column or "
+    "`resoluciones`: select count(*) from resoluciones_fts where resoluciones_fts match 'multa'"
+)
+_FTS_CONTEXT_HINT = (
+    "MATCH only works in the WHERE of a query that selects FROM resoluciones_fts (not in the "
+    "SELECT list, a CASE, or against resoluciones / texto). For several conditions use one "
+    "subquery per condition: select sum(r.id in (select rowid from resoluciones_fts where "
+    "resoluciones_fts match 'multa')), sum(r.id in (select rowid from resoluciones_fts where "
+    "resoluciones_fts match 'clausura')) from resoluciones r"
+)
+_COLUMN_HINT_RELATIONS = 3
+
+
+def _column_hint(conn, sql: str, column: str) -> str | None:
+    """For 'no such column': the real columns of the tables / views the query names."""
+    bare = column.split(".")[-1].strip('"`[] ').lower()
+    words = set(re.findall(r"\w+", sql.lower()))
+    names = [
+        row[0] for row in conn.execute(
+            "select name from sqlite_master where type in ('table', 'view') order by type desc, name")
+        if row[0].lower() in words
+    ]
+    parts = []
+    for name in names[:_COLUMN_HINT_RELATIONS]:
+        columns = [row[1] for row in conn.execute(f'pragma table_info("{name}")')]
+        if not columns or bare in (c.lower() for c in columns):
+            continue
+        close = [c for c in columns if bare in c.lower()]
+        close += [c for c in difflib.get_close_matches(bare, columns, n=3, cutoff=0.7) if c not in close]
+        part = f"{name} has no column {bare}"
+        if close:
+            part += f" (closest: {', '.join(close)})"
+        if name == "actos" and bare in _RESOLUCION_ONLY:
+            part += ("; actos has no numero / fecha / resumen / source_url: select from v_actos, or "
+                     "join resoluciones r on r.id = actos.resolucion_id")
+        parts.append(part + f". Its columns: {', '.join(columns)}")
+    return ". ".join(parts) if parts else None
+
+
+_RESOLUCION_ONLY = frozenset(
+    "numero fecha anio resumen source_url texto expediente departamento tema departamento_norm "
+    "tema_norm firmante".split()
+)
+
+
+def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | None = None,
+               conn=None) -> ToolError:
     message = str(exc)
     low = message.lower()
     if "interrupted" in low:
@@ -213,8 +262,24 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False) -> ToolError
     if "fts5" in low or "unterminated string" in low or fts:
         hint = ("FTS5 MATCH syntax: words are AND-ed, use OR / NOT / NEAR(a b, 10), \"a phrase\", "
                 "prefix*; put terms containing - / . inside double quotes")
+    elif "unable to use function match" in low:
+        hint = _FTS_CONTEXT_HINT
+    elif "ambiguous column name" in low:
+        column = message.split(":", 1)[-1].strip()
+        hint = (f"qualify it with the table alias, e.g. r.{column} (resoluciones_fts also has numero, "
+                "resumen, tema, texto): select r.numero, r.resumen from resoluciones_fts join "
+                "resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match 'multa'")
     elif "no such table" in low or "no such column" in low:
-        hint = "call describe_schema for the exact table and column names"
+        hint = "call describe_schema for the exact table and column names (views are under `views`)"
+        if "no such column" in low and sql:
+            column = message.split(":", 1)[-1].strip()
+            if re.search(rf"(?<![\w.]){re.escape(column)}\s+match\b", sql, re.I):
+                hint = _FTS_OPERAND_HINT
+            elif conn is not None:
+                try:
+                    hint = _column_hint(conn, sql, column) or hint
+                except sqlite3.Error:
+                    pass
     return ToolError("sqlite_error", message, hint)
 
 
@@ -330,7 +395,7 @@ def _resolve_entity(conn, entity_id, name, tipo=None) -> dict:
 # ---------------------------------------------------------------- tools
 
 def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
-    """Tables, columns, row counts, category values and query-writing notes."""
+    """Tables and views with their columns, row counts, category values and query-writing notes."""
     top_n = _limit(top_n, 25, 200)
     path = _db_path(db_path)
     key = (str(path), top_n)
@@ -362,6 +427,12 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
             if name in _TABLE_NOTES:
                 tables[name]["about"] = _TABLE_NOTES[name]
 
+        views = {}
+        for (name,) in conn.execute("select name from sqlite_master where type = 'view' order by name").fetchall():
+            views[name] = {"columns": ", ".join(c["name"] for c in conn.execute(f'pragma table_info("{name}")'))}
+            if name in _VIEW_NOTES:
+                views[name]["about"] = _VIEW_NOTES[name]
+
         def grouped(sql, params=()):
             return [{"value": row[0], "count": row[1]} for row in conn.execute(sql, params)]
 
@@ -373,6 +444,7 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
                 "select substr(fecha, 1, 4), count(*) from resoluciones group by 1 order by 1"
             ),
             "tables": tables,
+            "views": views,
             "departamentos": [
                 {"value": value, "count": n}
                 for value, n in _merge_variants(
@@ -424,12 +496,31 @@ _TABLE_NOTES = {
     "chunks_vec": "sqlite-vec table, rowid = chunks.id, column embedding float[384] cosine. Prefer search_resoluciones for semantic search.",
     "raw_documents": "everything discovered in the daily indexes, fetched or not (crawl bookkeeping).",
     "pipeline_runs": "job telemetry.",
-    "actos": "STRUCTURED FACTS, one row per resolution (rule-based, `reso facts`): tipo_acto (closed vocabulary: select tipo_acto, count(*) from actos group by 1), subtipo, etapa (proyecto_decreto | promulgacion | directa | delegada), resultado (no_hace_lugar, no_accede, deniega, parcial, hace_lugar, accede, revoca, deja_sin_efecto, prorroga, modifica, sanciona, autoriza, remite_junta, otros), monto + moneda, beneficiario_nombre / beneficiario_entity_id, caso_clave, confianza (alta | media | baja).",
+    "actos": "STRUCTURED FACTS, one row per resolution (rule-based, `reso facts`): tipo_acto (closed vocabulary: select tipo_acto, count(*) from actos group by 1), subtipo, etapa (proyecto_decreto | promulgacion | directa | delegada), resultado (no_hace_lugar, no_accede, deniega, parcial, hace_lugar, accede, revoca, deja_sin_efecto, prorroga, modifica, sanciona, autoriza, remite_junta, otros), monto + moneda, beneficiario_nombre / beneficiario_entity_id, caso_clave, confianza (alta | media | baja). actos has NO numero / fecha / resumen / source_url: select from v_actos (same rows plus those columns), or join resoluciones r on r.id = actos.resolucion_id.",
     "acto_urbanismo": "building-parameter details of actos with tipo_acto = 'excepcion_urbanistica': supera_altura (0/1), regimen_altura ('apartamiento' = departure from the rules | 'decreto_37912' = extra height the Alturas en Avenidas decree allows), altura_reglamentaria_m, altura_propuesta_m, niveles, padrones, precio_compensatorio (UI), exoneracion_pct.",
     "organos": "issuing office per numero suffix (actos.organo_emisor): 'INTENDENTE' for NNNN/YY, else the suffix code such as '1500'.",
     "multas_transito": "one row per traffic fine printed in the bulk fine lists (matricula, articulo, descripcion, categoria, banda_velocidad, monto_ur). No offence date, place, name or C.I. exists in the source: the only date is the resolution's fecha.",
     "multas_transito_docs": "per fine list: rows parsed vs table lines vs highest row number (completo = 1 when they agree).",
     "facts_meta": "internal bookkeeping of the facts tier.",
+}
+
+_PER_RES = "One row per resolution"
+_PER_CASE = ("One row per case (caso_clave); numero_ultimo, resolucion_id_ultimo and source_url are "
+             "the latest resolution of the case (cite that one), numeros lists them all")
+_VIEW_NOTES = {
+    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos.",
+    "v_casos": f"{_PER_CASE}. Dates: fecha_inicio / fecha_fin (no fecha).",
+    "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project.",
+    "v_excepciones_urbanisticas": f"Building-parameter departures. {_PER_CASE}. No numero / fecha: use numero_proyecto / numero_promulgacion / numero_directa and fecha_inicio / fecha_fin. Levels = niveles.",
+    "v_excepciones_altura": "The rows of v_excepciones_urbanisticas with supera_altura = 1 (same columns); split by regimen_altura.",
+    "v_exoneraciones": f"Exemptions from taxes and tasas. {_PER_CASE}. fecha = date of the latest resolution. No numero: numeros / numero_ultimo.",
+    "v_exoneraciones_no_tributarias": "Exemptions from charges that are not tributes (concepto); same columns as v_exoneraciones.",
+    "v_adjudicaciones": f"Awards. {_PER_RES}.",
+    "v_recursos": f"Appeals proper. {_PER_RES}; decision = rechazado | acogido | acogido_parcial | otro.",
+    "v_peticiones": f"Administrative petitions (not appeals). {_PER_RES}; same columns as v_recursos.",
+    "v_multas": f"Administrative fines (not traffic). {_PER_RES}.",
+    "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero_ultimo, source_url = its latest resolution.",
+    "v_multas_por_matricula": "One row per traffic fine; fecha_resolucion is the only date (no fecha). Filter matricula = 'ABC1234'.",
 }
 
 _QUERY_NOTES = [
@@ -438,12 +529,16 @@ _QUERY_NOTES = [
     "Keyword search in SQL: select r.id, r.numero, r.fecha, snippet(resoluciones_fts, 3, '[', ']', ' … ', 24) from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match ? order by bm25(resoluciones_fts) limit 20. Never use LIKE over texto when MATCH can do it.",
     "FTS5 MATCH syntax: tokenizer unicode61 remove_diacritics, so case and accents do not matter ('exoneracion' finds 'Exoneración'). Words separated by spaces are AND-ed; OR and NOT must be uppercase; \"exact phrase\" in double quotes; prefix with * (exonera* finds exonerar, exoneración; there is no stemming, so use prefixes for plurals/conjugations); NEAR(altura excepcion, 15) for proximity; restrict to a column with resumen: term or {resumen tema}: term. Tokens with punctuation (925/26, 2026-0513-98-000166) must go inside double quotes.",
     "Counting by keyword: select count(*) from resoluciones_fts where resoluciones_fts match ?. With filters join resoluciones on rowid = id.",
+    "MATCH rule 1: always write `resoluciones_fts match`, never an alias, a column or `resoluciones` (`f match`, `r.texto match` fail). OK: select count(*) from resoluciones_fts where resoluciones_fts match 'multa'.",
+    "MATCH rule 2: MATCH only in the WHERE of a query selecting FROM resoluciones_fts, never in the SELECT list or a CASE. For several conditions use one subquery per condition: select sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'multa')) as multa, sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'clausura')) as clausura from resoluciones r where r.fecha >= '2026-01-01'.",
+    "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen. OK: select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '\"reiterar el gasto\"' limit 5.",
+    "Joins: join on resolucion_id = resoluciones.id, never on numero (the source publishes a few numbers twice, so numero is not unique). Every per-resolution view carries resolucion_id; per-case views carry resolucion_id_ultimo.",
     "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. The same person or company can exist under several entities (short and full name, with and without S.A.): entity_aliases links them, so to count all resolutions of one use coalesce((select canonical_id from entity_aliases a where a.entity_id = e.id), e.id) as the grouping key, or the entity tools, which do it.",
     "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' are reserved for internal use (none exist now).",
     "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
     "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
     "Counts are only as complete as the crawl: check resoluciones.fecha_min / fecha_max and by_year before stating that something covers 'the last N years'.",
-    "Counting acts ('how many exemptions / awards / appeals / height exceptions'): use the structured facts, not keyword counts. Views (not listed under tables): v_actos (actos + numero, fecha, departamento, tema, resumen, source_url), v_casos (one row per caso_clave), v_decretos, v_excepciones_urbanisticas, v_excepciones_altura (cases whose act lets a building exceed the zone's height; split by regimen_altura), v_exoneraciones (taxes and tasas only), v_exoneraciones_no_tributarias (room hire, vehicle documents, fees), v_adjudicaciones, v_recursos (appeals proper; column decision = rechazado | acogido | acogido_parcial | otro), v_peticiones (administrative petitions, not appeals), v_multas (administrative fines), v_acceso_informacion. Example: select decision, count(*) from v_recursos group by 1.",
+    "Counting acts ('how many exemptions / awards / appeals / height exceptions'): use the structured facts, not keyword counts. Views (their columns are under `views`): v_actos (actos + numero, fecha, departamento, tema, resumen, source_url, tema_norm, departamento_norm), v_casos (one row per caso_clave), v_decretos, v_excepciones_urbanisticas, v_excepciones_altura (cases whose act lets a building exceed the zone's height; split by regimen_altura), v_exoneraciones (taxes and tasas only), v_exoneraciones_no_tributarias (room hire, vehicle documents, fees), v_adjudicaciones, v_recursos (appeals proper; column decision = rechazado | acogido | acogido_parcial | otro), v_peticiones (administrative petitions, not appeals), v_multas (administrative fines), v_acceso_informacion. Example: select decision, count(*) from v_recursos group by 1.",
     "caso_clave groups the resolutions of one case: a decree project sent to the Junta Departamental and its later promulgation share it (same expediente), so count(distinct caso_clave) or the v_casos / v_excepciones_* views count each case once; count(*) over actos would count it twice. etapa_alcanzada = 'proyecto_decreto' means not yet promulgated within the crawled dates.",
     "actos is rule-based: tipo_acto = 'otros' and confianza <> 'alta' mark what the rules could not settle; resultado reflects the main verb of the summary. State the crawled date range with any count.",
     "Traffic fines by plate: select * from v_multas_por_matricula where matricula = 'ABC1234' (uppercase, no spaces or dashes) returns every fine row with numero, fecha_resolucion and source_url. Rankings: v_multas_ranking_anual, v_multas_ranking_mensual, v_multas_totales, v_multas_por_tipo (by categoria and articulo), v_multas_top_matriculas. Their dates are the date the list was approved (fecha_resolucion), never the date of the offence, which the source does not publish; monto_ur is null for unpaid-patente rows (categoria 'patente_deuda'). multas_transito.regimen (also in v_multas_por_matricula and v_multas_por_tipo) is 'transito' for offences against the traffic ordinance and 'sucive_patente' for those unpaid-patente fines, which are a tax-enforcement fine and the largest group: report the two apart. Never join plates to person names or C.I.",
@@ -857,7 +952,8 @@ TOOLS: list[Tool] = [
     Tool(
         "describe_schema",
         "Call this first in a session. Describes the local database of resolutions of the "
-        "Intendencia de Montevideo: tables with columns and row counts, the date range covered, "
+        "Intendencia de Montevideo: tables with columns and row counts, the v_* views with their "
+        "columns, the date range covered, "
         "resolutions per year, the departamento and tema values with counts, entity tipos and "
         "roles with counts, and notes on writing good SQL / FTS5 queries.",
         _obj({"top_n": {"type": "integer", "description": "How many departamento / tema / rol values to list (default 25).", "minimum": 1, "maximum": 200}}),

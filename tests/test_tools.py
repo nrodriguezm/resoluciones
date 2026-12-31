@@ -233,7 +233,7 @@ def test_sql_query_only_survives_without_authorizer(dbfile):
 
 def test_sql_error_is_structured(dbfile):
     e = err(call_tool("sql_query", {"sql": "select nope from resoluciones"}), "sqlite_error")
-    assert "no such column" in e["message"] and "describe_schema" in e["hint"]
+    assert "no such column" in e["message"] and "resoluciones has no column nope" in e["hint"] and "resumen" in e["hint"]
     e = err(call_tool("sql_query", {"sql": "selec 1"}), "sqlite_error")
     assert "syntax error" in e["message"]
     e = err(call_tool("sql_query", {
@@ -241,6 +241,70 @@ def test_sql_error_is_structured(dbfile):
     }), "sqlite_error")
     assert "FTS5" in e["hint"]
     err(call_tool("sql_query", {"sql": "select ?"}), "sqlite_error")       # missing binding
+    e = err(call_tool("sql_query", {"sql": "select x from nope"}), "sqlite_error")
+    assert "no such table" in e["message"] and "describe_schema" in e["hint"]
+
+
+def hint(sql):
+    return err(call_tool("sql_query", {"sql": sql}), "sqlite_error")
+
+
+def test_sql_error_hints_for_full_text_mistakes(dbfile):
+    """The three MATCH mistakes a small model makes: each hint carries the rule and a query that works."""
+    fixes = []
+    # an alias, or the content table, as the left operand
+    for sql in ("select count(*) from resoluciones_fts f where f match 'altura'",
+                "select count(*) from resoluciones r where r match 'altura'",
+                "select count(*) from resoluciones where resoluciones match 'altura'"):
+        e = hint(sql)
+        assert "no such column" in e["message"] and "never an alias" in e["hint"], sql
+        fixes.append(e["hint"].split(": ", 1)[1])
+    # MATCH outside the WHERE of a query over the FTS table
+    for sql in ("select sum(case when resoluciones_fts match 'altura' then 1 else 0 end) from resoluciones_fts",
+                "select count(*) from resoluciones r where r.texto match 'altura'"):
+        e = hint(sql)
+        assert "unable to use function MATCH" in e["message"] and "one subquery per condition" in e["hint"], sql
+        fixes.append(e["hint"].split("condition: ", 1)[1])
+    # a column both tables have
+    e = hint("select resumen from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid "
+             "where resoluciones_fts match 'altura'")
+    assert "ambiguous column name" in e["message"] and "r.resumen" in e["hint"]
+    fixes.append(e["hint"].split("): ", 1)[1])
+    for sql in fixes:                                   # the example in every hint runs
+        ok(call_tool("sql_query", {"sql": sql}))
+    # the same examples are in the notes of describe_schema
+    notes = " ".join(ok(call_tool("describe_schema", {}))["notes"])
+    for needle in ("MATCH rule 1", "MATCH rule 2", "MATCH rule 3", "r.id in (select rowid from resoluciones_fts",
+                   "r.resumen", "never on numero"):
+        assert needle in notes, needle
+
+
+def test_sql_error_hint_lists_the_real_columns(dbfile):
+    e = hint("select levels from v_excepciones_urbanisticas")
+    assert "v_excepciones_urbanisticas has no column levels" in e["hint"] and "niveles" in e["hint"]
+    e = hint("select fecha from v_excepciones_urbanisticas")
+    assert "closest: fecha_inicio, fecha_fin" in e["hint"]
+    e = hint("select a.fecha, a.numero from actos a where a.tipo_acto = 'multa'")       # alias-qualified
+    assert "actos has no column fecha" in e["hint"] and "v_actos" in e["hint"] and "resolucion_id" in e["hint"]
+    e = hint("select nope from resoluciones r join v_multas m on m.resolucion_id = r.id")
+    assert "resoluciones has no column nope" in e["hint"] and "v_multas has no column nope" in e["hint"]
+    assert "monto_ur" in e["hint"] and "departamento_norm" in e["hint"]
+    assert len(e["hint"]) < 2500
+
+
+@pytest.mark.parametrize("sql", [
+    # the guesses that failed in the graded replay; they must run now
+    "select tema_norm, count(*) from v_actos group by 1",
+    "select resolucion_id, source_url from v_multas",
+    "select resolucion_id, source_url from v_recursos",
+    "select numero_ultimo, numeros, source_url from v_exoneraciones",
+    "select fecha_inicio, fecha_fin, niveles, notes, source_url from v_excepciones_urbanisticas",
+    "select expediente, caso_clave, source_url from v_acceso_informacion",
+    "select a.tipo_acto, r.numero, r.fecha from actos a join resoluciones r on r.id = a.resolucion_id",
+    "select m.numero, r.source_url from v_multas m join resoluciones r on r.id = m.resolucion_id",
+])
+def test_columns_a_model_guesses_exist(dbfile, sql):
+    ok(call_tool("sql_query", {"sql": sql}))
     err(call_tool("sql_query", {"sql": "   "}), "invalid_arguments")
     err(call_tool("sql_query", {}), "invalid_arguments")
     err(call_tool("sql_query", {"sql": "select 1", "timeout_s": 999}), "invalid_arguments")
@@ -332,6 +396,15 @@ def test_describe_schema(dbfile):
     notes = " ".join(r["notes"])
     for needle in ("MATCH", "remove_diacritics", "propio", "'_'", "valor_norm"):
         assert needle in notes
+    # every view is listed with its columns, and the whole result fits the host's 60,000-character cut
+    in_db = {row[0] for row in core.connect_ro().execute("select name from sqlite_master where type = 'view'")}
+    assert set(r["views"]) == in_db and {"v_actos", "v_multas", "v_casos", "v_multas_por_matricula"} <= in_db
+    assert set(core._VIEW_NOTES) <= in_db
+    for name in ("v_actos", "v_multas", "v_recursos", "v_adjudicaciones"):
+        assert {"resolucion_id", "numero", "fecha", "source_url", "tema_norm"} <= set(r["views"][name]["columns"].split(", "))
+    assert "resolucion_id_ultimo" in r["views"]["v_exoneraciones"]["columns"]
+    assert "v_actos" in r["tables"]["actos"]["about"] and "NO numero" in r["tables"]["actos"]["about"]
+    assert len(json.dumps(r, ensure_ascii=False)) < 40_000
     assert ok(call_tool("describe_schema", {"top_n": 1}))["departamentos"] == [{"value": "SECRETARIA GENERAL", "count": N_FILLER}]
 
 

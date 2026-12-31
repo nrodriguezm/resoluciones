@@ -102,13 +102,19 @@ create table if not exists multas_transito_docs (
 );
 
 -- ------------------------------------------------------------------ views for the chatbot
+-- Conventions (a deployed bot reads these views: only ever APPEND columns, never rename or remove):
+--  * one row per resolution -> resolucion_id, numero, fecha, source_url, tema_norm, departamento_norm.
+--    Join on resolucion_id = resoluciones.id, never on numero: the source publishes a few numbers twice.
+--  * one row per case -> numero_ultimo, resolucion_id_ultimo and source_url, all three of the latest
+--    resolution of the case (the one to cite), next to the list `numeros` and the dates of the case.
 
 create view if not exists v_actos as
 select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.departamento, r.tema,
        a.organo_emisor, o.nombre as organo_nombre, a.tipo_acto, a.subtipo, a.etapa, a.resultado,
        a.decreto_numero, a.resolucion_origen, a.monto, a.moneda,
        a.beneficiario_nombre, a.beneficiario_rut, a.beneficiario_entity_id, a.licitacion,
-       a.n_personas, a.caso_clave, a.confianza, r.expediente, r.resumen, r.source_url
+       a.n_personas, a.caso_clave, a.confianza, r.expediente, r.resumen, r.source_url,
+       r.tema_norm, r.departamento_norm
 from actos a
 join resoluciones r on r.id = a.resolucion_id
 left join organos o on o.codigo = a.organo_emisor;
@@ -118,9 +124,11 @@ left join organos o on o.codigo = a.organo_emisor;
 create view if not exists v_casos as
 with x as (
   select a.caso_clave, a.resolucion_id, a.tipo_acto, a.subtipo, a.etapa, a.resultado, a.decreto_numero,
-         r.numero, r.fecha,
+         r.numero, r.fecha, r.source_url,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
-         row_number() over (partition by a.caso_clave order by r.fecha, r.id) as rn_first
+         row_number() over (partition by a.caso_clave order by r.fecha, r.id) as rn_first,
+         -- the resolution whose numero is numero_proyecto / numero_promulgacion (max numero of the stage)
+         first_value(a.resolucion_id) over (partition by a.caso_clave, a.etapa order by r.numero desc, r.id desc) as rid_etapa
   from actos a join resoluciones r on r.id = a.resolucion_id
 )
 select caso_clave,
@@ -140,7 +148,11 @@ select caso_clave,
        max(case when etapa = 'proyecto_decreto' then numero end) as numero_proyecto,
        max(case when etapa = 'promulgacion' then numero end) as numero_promulgacion,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
-       group_concat(numero, ', ') as numeros
+       group_concat(numero, ', ') as numeros,
+       max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
+       max(case when rn_last = 1 then source_url end) as source_url,
+       max(case when etapa = 'proyecto_decreto' then rid_etapa end) as resolucion_id_proyecto,
+       max(case when etapa = 'promulgacion' then rid_etapa end) as resolucion_id_promulgacion
 from x
 group by caso_clave;
 
@@ -150,10 +162,13 @@ select c.caso_clave, c.tipo_acto, c.etapa_alcanzada, c.decreto_numero,
        c.numero_proyecto, pr.fecha as fecha_proyecto,
        c.numero_promulgacion, pm.fecha as fecha_promulgacion,
        cast(julianday(pm.fecha) - julianday(pr.fecha) as integer) as dias_en_junta,
-       coalesce(pm.resumen, pr.resumen) as resumen
+       coalesce(pm.resumen, pr.resumen) as resumen,
+       c.resolucion_id_proyecto, c.resolucion_id_promulgacion,
+       coalesce(pm.source_url, pr.source_url) as source_url,     -- of the promulgation, else of the project
+       pr.source_url as source_url_proyecto
 from v_casos c
-left join resoluciones pr on pr.numero = c.numero_proyecto
-left join resoluciones pm on pm.numero = c.numero_promulgacion
+left join resoluciones pr on pr.id = c.resolucion_id_proyecto
+left join resoluciones pm on pm.id = c.resolucion_id_promulgacion
 where c.etapa_alcanzada in ('proyecto_decreto', 'promulgacion')
   and (c.numero_proyecto is not null or c.numero_promulgacion is not null);
 
@@ -161,7 +176,7 @@ where c.etapa_alcanzada in ('proyecto_decreto', 'promulgacion')
 create view if not exists v_excepciones_urbanisticas as
 with x as (
   select a.caso_clave, a.resolucion_id, a.etapa, a.resultado, a.subtipo, a.decreto_numero,
-         r.numero, r.fecha, r.resumen,
+         r.numero, r.fecha, r.resumen, r.source_url,
          u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
          u.supera_altura, u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
@@ -196,7 +211,12 @@ select caso_clave,
        max(case when etapa in ('directa', 'delegada') then numero end) as numero_directa,
        count(*) as n_resoluciones,
        max(case when rn_first = 1 then resumen end) as resumen,
-       max(regimen_altura) as regimen_altura     -- 'apartamiento' | 'decreto_37912' (wins when both appear) | null
+       max(regimen_altura) as regimen_altura,    -- 'apartamiento' | 'decreto_37912' (wins when both appear) | null
+       group_concat(numero, ', ') as numeros,
+       max(case when rn_last = 1 then numero end) as numero_ultimo,
+       max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
+       max(case when rn_last = 1 then source_url end) as source_url,
+       max(notes) as notes                       -- other departures seen (acto_urbanismo.notes): estacionamiento, retiro, FOS ...
 from x
 group by caso_clave;
 
@@ -220,7 +240,7 @@ select * from v_excepciones_urbanisticas where supera_altura = 1;
 -- lets the Intendencia exempt a class of properties) are cases too: read `beneficiario` and `resumen`.
 create view if not exists v_exoneraciones as
 with x as (
-  select a.*, r.numero, r.fecha, r.resumen,
+  select a.*, r.numero, r.fecha, r.resumen, r.source_url,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
   from actos a join resoluciones r on r.id = a.resolucion_id
   where a.tipo_acto = 'exoneracion'
@@ -243,7 +263,10 @@ select caso_clave,
        max(decreto_numero) as decreto_numero,
        count(*) as n_resoluciones,
        group_concat(numero, ', ') as numeros,
-       max(case when rn_last = 1 then resumen end) as resumen
+       max(case when rn_last = 1 then resumen end) as resumen,
+       max(case when rn_last = 1 then numero end) as numero_ultimo,
+       max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
+       max(case when rn_last = 1 then source_url end) as source_url
 from x
 group by caso_clave;
 
@@ -253,7 +276,7 @@ group by caso_clave;
 -- v_exoneraciones except `concepto` in the place of `tributo`.
 create view if not exists v_exoneraciones_no_tributarias as
 with x as (
-  select a.*, r.numero, r.fecha, r.resumen,
+  select a.*, r.numero, r.fecha, r.resumen, r.source_url,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
   from actos a join resoluciones r on r.id = a.resolucion_id
   where a.tipo_acto = 'exoneracion'
@@ -276,7 +299,10 @@ select caso_clave,
        max(decreto_numero) as decreto_numero,
        count(*) as n_resoluciones,
        group_concat(numero, ', ') as numeros,
-       max(case when rn_last = 1 then resumen end) as resumen
+       max(case when rn_last = 1 then resumen end) as resumen,
+       max(case when rn_last = 1 then numero end) as numero_ultimo,
+       max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
+       max(case when rn_last = 1 then source_url end) as source_url
 from x
 group by caso_clave;
 
@@ -284,7 +310,8 @@ group by caso_clave;
 create view if not exists v_adjudicaciones as
 select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.subtipo as procedimiento,
        a.resultado, a.beneficiario_nombre as empresa, a.beneficiario_rut as rut, a.beneficiario_entity_id,
-       a.licitacion, a.monto, a.moneda, a.resolucion_origen, a.caso_clave, a.confianza, r.resumen
+       a.licitacion, a.monto, a.moneda, a.resolucion_origen, a.caso_clave, a.confianza, r.resumen,
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
 from actos a join resoluciones r on r.id = a.resolucion_id
 where a.tipo_acto = 'adjudicacion';
 
@@ -305,7 +332,8 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recur
        case when a.resultado in ('no_hace_lugar', 'no_accede', 'deniega') then 'rechazado'
             when a.resultado in ('hace_lugar', 'accede') then 'acogido'
             when a.resultado = 'parcial' then 'acogido_parcial'
-            else 'otro' end as decision
+            else 'otro' end as decision,
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
 from actos a join resoluciones r on r.id = a.resolucion_id
 where a.tipo_acto = 'recurso' and (a.subtipo is null or a.subtipo not in ('peticion', 'efecto_suspensivo'));
 
@@ -321,7 +349,8 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recur
        case when a.resultado in ('no_hace_lugar', 'no_accede', 'deniega') then 'rechazado'
             when a.resultado in ('hace_lugar', 'accede') then 'acogido'
             when a.resultado = 'parcial' then 'acogido_parcial'
-            else 'otro' end as decision
+            else 'otro' end as decision,
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
 from actos a join resoluciones r on r.id = a.resolucion_id
 where a.tipo_acto = 'recurso' and a.subtipo = 'peticion';
 
@@ -329,14 +358,15 @@ where a.tipo_acto = 'recurso' and a.subtipo = 'peticion';
 create view if not exists v_multas as
 select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.etapa, a.resultado,
        a.subtipo as motivo, a.beneficiario_nombre as infractor, a.beneficiario_rut as rut,
-       a.monto as monto_ur, a.moneda, a.decreto_numero, a.caso_clave, r.resumen
+       a.monto as monto_ur, a.moneda, a.decreto_numero, a.caso_clave, r.resumen,
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
 from actos a join resoluciones r on r.id = a.resolucion_id
 where a.tipo_acto = 'multa';
 
 -- Access-to-information requests, one row per request (expediente).
 create view if not exists v_acceso_informacion as
 with x as (
-  select a.caso_clave, a.resultado, r.numero, r.fecha,
+  select a.caso_clave, a.resultado, a.resolucion_id, r.numero, r.fecha, r.expediente, r.source_url,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
   from actos a join resoluciones r on r.id = a.resolucion_id
   where a.tipo_acto = 'acceso_informacion'
@@ -344,7 +374,11 @@ with x as (
 select caso_clave, substr(max(fecha), 1, 4) as anio, max(fecha) as fecha,
        max(case when rn_last = 1 then resultado end) as resultado,
        max(case when resultado = 'prorroga' then 1 else 0 end) as tuvo_prorroga,
-       count(*) as n_resoluciones, group_concat(numero, ', ') as numeros
+       count(*) as n_resoluciones, group_concat(numero, ', ') as numeros,
+       max(case when rn_last = 1 then numero end) as numero_ultimo,
+       max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
+       max(case when rn_last = 1 then source_url end) as source_url,
+       max(case when rn_last = 1 then expediente end) as expediente
 from x
 group by caso_clave;
 

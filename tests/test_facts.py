@@ -280,3 +280,122 @@ def test_schema_upgrade_adds_the_new_column(conn):
     conn.commit()
     job.run_facts(conn)
     assert conn.execute("select count(*) from v_excepciones_altura where regimen_altura = 'apartamiento'").fetchone()[0] == 2
+
+
+# Columns each view had before the citation / join columns were appended. A deployed bot reads
+# these views: columns may only be added at the end, never renamed, removed or reordered.
+_VIEW_PREFIX = {
+    "v_actos": "resolucion_id numero fecha anio departamento tema organo_emisor organo_nombre tipo_acto subtipo etapa "
+               "resultado decreto_numero resolucion_origen monto moneda beneficiario_nombre beneficiario_rut "
+               "beneficiario_entity_id licitacion n_personas caso_clave confianza expediente resumen source_url",
+    "v_casos": "caso_clave tipo_acto subtipo n_resoluciones fecha_inicio fecha_fin anio etapa_alcanzada resultado "
+               "decreto_numero numero_proyecto numero_promulgacion numero_ultimo numeros",
+    "v_decretos": "caso_clave tipo_acto etapa_alcanzada decreto_numero numero_proyecto fecha_proyecto "
+                  "numero_promulgacion fecha_promulgacion dias_en_junta resumen",
+    "v_excepciones_urbanisticas": "caso_clave anio fecha_inicio fecha_fin etapa_alcanzada resultado tipo_modificacion "
+                                  "supera_altura altura_reglamentaria_m altura_propuesta_m niveles padrones "
+                                  "precio_compensatorio_ui exoneracion_pct decreto_numero numero_proyecto "
+                                  "numero_promulgacion numero_directa n_resoluciones resumen regimen_altura",
+    "v_exoneraciones": "caso_clave anio fecha etapa_alcanzada resultado tributo beneficiario beneficiario_rut "
+                       "monto_estimado moneda decreto_numero n_resoluciones numeros resumen",
+    "v_exoneraciones_no_tributarias": "caso_clave anio fecha etapa_alcanzada resultado concepto beneficiario "
+                                      "beneficiario_rut monto_estimado moneda decreto_numero n_resoluciones numeros resumen",
+    "v_adjudicaciones": "numero fecha anio organo_emisor procedimiento resultado empresa rut beneficiario_entity_id "
+                        "licitacion monto moneda resolucion_origen caso_clave confianza resumen",
+    "v_recursos": "numero fecha anio tipo_recurso resultado recurrente resolucion_impugnada organo_impugnado "
+                  "caso_clave confianza resumen decision",
+    "v_peticiones": "numero fecha anio tipo_recurso resultado recurrente resolucion_impugnada organo_impugnado "
+                    "caso_clave confianza resumen decision",
+    "v_multas": "numero fecha anio organo_emisor etapa resultado motivo infractor rut monto_ur moneda decreto_numero "
+                "caso_clave resumen",
+    "v_acceso_informacion": "caso_clave anio fecha resultado tuvo_prorroga n_resoluciones numeros",
+}
+_PER_RESOLUTION = ("v_actos", "v_adjudicaciones", "v_recursos", "v_peticiones", "v_multas")
+_PER_CASE = ("v_casos", "v_excepciones_urbanisticas", "v_excepciones_altura", "v_exoneraciones",
+             "v_exoneraciones_no_tributarias", "v_acceso_informacion")
+
+
+def _columns(conn, view):
+    return [row[1] for row in conn.execute(f"pragma table_info({view})")]
+
+
+def test_view_columns_are_only_appended(conn):
+    for view, prefix in _VIEW_PREFIX.items():
+        assert _columns(conn, view)[:len(prefix.split())] == prefix.split(), view
+    assert _columns(conn, "v_excepciones_altura") == _columns(conn, "v_excepciones_urbanisticas")
+    for view in _PER_RESOLUTION:
+        assert {"resolucion_id", "numero", "fecha", "source_url", "tema_norm", "departamento_norm"} <= set(_columns(conn, view)), view
+    for view in _PER_CASE:
+        assert {"caso_clave", "numeros", "numero_ultimo", "resolucion_id_ultimo", "source_url"} <= set(_columns(conn, view)), view
+    assert {"resolucion_id_proyecto", "resolucion_id_promulgacion", "source_url", "source_url_proyecto"} <= set(_columns(conn, "v_decretos"))
+    assert "notes" in _columns(conn, "v_excepciones_urbanisticas") and "expediente" in _columns(conn, "v_acceso_informacion")
+
+
+def test_views_carry_the_id_and_link_of_the_resolution_to_cite(conn):
+    _insert(conn, [
+        ("h1", "4501/26", "2026-05-01", "2026-9999-98-000021",
+         "Se accede a la solicitud de acceso a la información pública tramitada por expediente N.º 2026-9999-98-000021.-"),
+        ("h2", "4502/26", "2026-05-02", "2026-9999-98-000022",
+         "Se aplica una multa de UR 54 a la empresa FICTICIA SA, responsable del establecimiento sito en la calle Inventada 1234.-"),
+    ])
+    conn.execute("update resoluciones set tema = 'RECURSOS', tema_norm = 'RECURSOS', departamento = 'Asesoría Jurídica', "
+                 "departamento_norm = 'ASESORIA JURIDICA' where numero = '4302/26'")
+    conn.commit()
+    job.run_facts(conn)
+
+    # per resolution: the id joins back to the same row of resoluciones, and the link is that row's
+    for view in _PER_RESOLUTION:
+        rows = conn.execute(
+            f"select v.numero, v.fecha, v.source_url, r.numero, r.fecha, r.source_url from {view} v "
+            "join resoluciones r on r.id = v.resolucion_id").fetchall()
+        assert len(rows) == conn.execute(f"select count(*) from {view}").fetchone()[0], view
+        assert all(tuple(row[:3]) == tuple(row[3:]) for row in rows), view
+    recurso = conn.execute("select tema_norm, departamento_norm, source_url from v_recursos").fetchone()
+    assert tuple(recurso) == ("RECURSOS", "ASESORIA JURIDICA", "https://example.invalid/f5")
+    assert conn.execute("select tema_norm from v_actos where numero = '4302/26'").fetchone()[0] == "RECURSOS"
+    assert conn.execute("select source_url from v_multas").fetchone()[0] == "https://example.invalid/h2"
+
+    # per case: the link, id and number of the latest resolution (the promulgation of the two-stage case)
+    case = conn.execute("select * from v_excepciones_altura order by fecha_inicio").fetchone()
+    assert sorted(case["numeros"].split(", ")) == ["4101/26", "4250/26"]
+    assert (case["numero_ultimo"], case["source_url"]) == ("4250/26", "https://example.invalid/f2")
+    for view in _PER_CASE:
+        rows = conn.execute(
+            f"select v.numero_ultimo, v.source_url, r.numero, r.source_url from {view} v "
+            "join resoluciones r on r.id = v.resolucion_id_ultimo").fetchall()
+        assert len(rows) == conn.execute(f"select count(*) from {view}").fetchone()[0], view
+        assert all(tuple(row[:2]) == tuple(row[2:]) for row in rows), view
+    exo = conn.execute("select numeros, numero_ultimo, source_url from v_exoneraciones").fetchone()
+    assert tuple(exo) == ("88/26/2000", "88/26/2000", "https://example.invalid/f6")
+    acceso = conn.execute("select caso_clave, expediente, source_url from v_acceso_informacion").fetchone()
+    assert tuple(acceso) == ("EXP:2026-9999-98-000021", "2026-9999-98-000021", "https://example.invalid/h1")
+    decreto = conn.execute("select * from v_decretos where numero_promulgacion = '4250/26'").fetchone()
+    assert (decreto["source_url"], decreto["source_url_proyecto"]) == ("https://example.invalid/f2", "https://example.invalid/f1")
+
+
+def test_a_number_published_twice_does_not_duplicate_the_case(conn):
+    """The source sometimes publishes one numero as two documents: views join on the id, not on numero."""
+    _insert(conn, [("f1bis", "4101/26", "2026-02-02", "2026-9999-98-000001", PROYECTO)])
+    job.run_facts(conn)
+    rows = conn.execute("select numero_proyecto, resolucion_id_proyecto, numero_promulgacion from v_decretos "
+                        "where caso_clave = 'EXP:2026-9999-98-000001'").fetchall()
+    assert len(rows) == 1 and (rows[0]["numero_proyecto"], rows[0]["numero_promulgacion"]) == ("4101/26", "4250/26")
+    assert conn.execute("select numero from resoluciones where id = ?", (rows[0]["resolucion_id_proyecto"],)).fetchone()[0] == "4101/26"
+    assert conn.execute("select count(*) from v_actos where numero = '4101/26'").fetchone()[0] == 2
+    assert conn.execute("select count(distinct resolucion_id) from v_actos where numero = '4101/26'").fetchone()[0] == 2
+
+
+def test_existing_database_gets_the_new_view_columns(conn):
+    """A database whose views were created by an older facts.sql: `reso facts` recreates them."""
+    job.run_facts(conn)
+    conn.execute("drop view v_multas")
+    conn.execute("create view v_multas as select r.numero, r.fecha, r.resumen from actos a "
+                 "join resoluciones r on r.id = a.resolucion_id where a.tipo_acto = 'multa'")
+    conn.execute("update facts_meta set value = 'older' where key = 'views_sha'")
+    conn.commit()
+    conn.close()
+    again = db.connect()                       # connect() alone keeps the old view ('if not exists')
+    assert "source_url" not in _columns(again, "v_multas")
+    job.run_facts(again)
+    assert {"resolucion_id", "source_url", "tema_norm"} <= set(_columns(again, "v_multas"))
+    again.close()

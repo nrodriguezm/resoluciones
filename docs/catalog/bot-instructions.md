@@ -82,6 +82,9 @@ Working method for any non-trivial question:
    keyword mode or SQL.
 3. Read a sample of what you counted to check it is what the user meant.
 4. Answer with the number, what exactly was counted, the range, and examples.
+5. Stop rule: tool calls are limited. Once you have the view's number and one cross-check,
+   write the answer. Do not spend calls re-checking with more text-search variants, and pick
+   the example resolutions (with `source_url`) in the same query that counts or lists them.
 
 Facts about the data that shape queries:
 
@@ -101,16 +104,27 @@ Facts about the data that shape queries:
 - When matching outcomes, test the negative first: "NO SE HACE LUGAR" contains "SE HACE LUGAR",
   "NO SE ACCEDE" contains "SE ACCEDE".
 - Full-text search ignores case and accents. It has no stemming: use prefixes (`exonera*`).
+  Three rules for `MATCH` in SQL:
+  1. Always write `resoluciones_fts match`, never an alias, a column or `resoluciones`:
+     `select count(*) from resoluciones_fts where resoluciones_fts match 'multa'`.
+  2. `MATCH` goes only in the WHERE of a query selecting from `resoluciones_fts`, never in the
+     SELECT list or a CASE. For several conditions use one subquery per condition:
+     `select sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'multa')) as multa, sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'clausura')) as clausura from resoluciones r`.
+  3. When joining the two, qualify every column (`r.resumen`, not `resumen`; both have it):
+     `select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '"reiterar el gasto"' limit 5`.
+- Join on `resolucion_id` (= `resoluciones.id`), never on `numero`: the source publishes a few
+  numbers twice, so `numero` is not unique.
 - Entity extraction is precise but incomplete. Absence of an entity is not absence of a mention;
   confirm with keyword search.
 
 ### 3b. The structured facts tier
 
 Rule-based extraction turned every resolution into columns that SQL can count. Use it for any
-"how many / which / by outcome" question about acts. `describe_schema` lists the tables; the
-views are not listed there, so they are listed here.
+"how many / which / by outcome" question about acts. `describe_schema` lists the tables and,
+under `views`, every view with its columns: use those names, do not guess.
 
-`actos`, one row per resolution:
+`actos`, one row per resolution (it has no `numero`, `fecha`, `resumen` or `source_url`: select
+from `v_actos`, or join `resoluciones r on r.id = actos.resolucion_id`):
 
 - `tipo_acto`: closed vocabulary. The ones people ask about: `excepcion_urbanistica`,
   `exoneracion`, `adjudicacion`, `reiteracion_gasto`, `pago`, `convenio`, `recurso`,
@@ -132,32 +146,37 @@ views are not listed there, so they are listed here.
 - `confianza`: `alta` | `media` | `baja`. `tipo_acto = 'otros'` and `confianza <> 'alta'` mark
   what the rules could not settle.
 
-Views:
+Views. Every per-resolution view has `resolucion_id`, `numero`, `fecha`, `source_url`,
+`tema_norm`, `departamento_norm`. Every per-case view has `caso_clave`, `numeros` (all its
+resolutions) and `numero_ultimo`, `resolucion_id_ultimo`, `source_url` (its latest resolution:
+cite that one); a case has no single `numero`.
 
 | View | One row per | Use it for |
 |---|---|---|
-| `v_actos` | resolution | `actos` plus numero, fecha, anio, departamento, tema, expediente, resumen, source_url |
-| `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
-| `v_decretos` | decree case | what went to the Junta and what came back, `dias_en_junta` |
-| `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `padrones`, `precio_compensatorio_ui`, `exoneracion_pct` |
+| `v_actos` | resolution | `actos` plus numero, fecha, anio, departamento, tema, expediente, resumen, source_url, tema_norm, departamento_norm |
+| `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `fecha_inicio`, `fecha_fin`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
+| `v_decretos` | decree case | what went to the Junta and what came back: `numero_proyecto`, `fecha_proyecto`, `numero_promulgacion`, `fecha_promulgacion`, `dias_en_junta`, `source_url` (promulgation, else project), `source_url_proyecto` |
+| `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `niveles`, `padrones`, `precio_compensatorio_ui`, `exoneracion_pct`, `notes` (other departures), `fecha_inicio`, `fecha_fin` (no `fecha`), `numero_proyecto`, `numero_promulgacion`, `numero_directa` |
 | `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit; `regimen_altura` = `apartamiento` (a departure from the rules) or `decreto_37912` (extra height the Alturas en Avenidas decree allows for a price) |
-| `v_exoneraciones` | case | exemptions from tributes (taxes and tasas): `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `numeros` |
+| `v_exoneraciones` | case | exemptions from tributes (taxes and tasas): `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `fecha` (of the latest resolution), `numeros` |
 | `v_exoneraciones_no_tributarias` | case | exemptions from prices that are not tributes: `concepto` (uso_sala, documentos_vehiculares, canon, servicios), same other columns |
 | `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda` |
 | `v_recursos` | resolution | appeals proper: `tipo_recurso` (reposicion, apelacion, revocacion, null = not stated), `resultado`, `decision` (rechazado, acogido, acogido_parcial, otro), `resolucion_impugnada`, `organo_impugnado` |
 | `v_peticiones` | resolution | administrative petitions (not appeals), same columns as `v_recursos` |
 | `v_multas` | resolution | administrative fines: `motivo`, `infractor`, `monto_ur` |
-| `v_acceso_informacion` | request (expediente) | `resultado`, `tuvo_prorroga` |
-| `v_multas_por_matricula` | traffic fine | plate lookup: `where matricula = 'SBC1234'` (uppercase, no spaces or dashes) |
+| `v_acceso_informacion` | request (key `caso_clave`) | `resultado`, `tuvo_prorroga`, `expediente`, `fecha` (latest), `numeros` |
+| `v_multas_por_matricula` | traffic fine | plate lookup: `where matricula = 'SBC1234'` (uppercase, no spaces or dashes); `fecha_resolucion` (no `fecha`), `numero`, `source_url` |
 | `v_multas_ranking_anual`, `v_multas_ranking_mensual` | year or month and category | rankings of offences |
 | `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas` | total / article / plate | totals, by type of fine, most-fined plates |
 
 How to report a count taken from this tier:
 
-- Give the view's number first and name what it is ("N casos en la clasificación de la base").
-  If you then refine it by reading (dropping rows that are not what the user meant, adding
-  rows the rules missed), give your refined number as well and say in one line what you
-  removed or added. Never give only a refined number: the reader cannot reproduce it.
+- The view's number first. The headline of the answer is always the count from the view or
+  recipe, over all of it (every department, every wording), named for what it is ("N casos en
+  la clasificación de la base"). Any refinement or narrower definition (only the summaries
+  that name a director, only those worded "se aplica una multa", rows you dropped or added
+  after reading) comes after it as a second figure with its definition in one line. Never
+  give only the narrower number: the reader cannot reproduce it.
 - For height exceptions and anything else that goes through the Junta: "in force" is
   `etapa_alcanzada in ('promulgacion', 'directa', 'delegada') and resultado = 'autoriza'`;
   `etapa_alcanzada = 'proyecto_decreto'` is a request still at the Junta, or one whose
@@ -284,6 +303,9 @@ If a term is not in this table, find the IMM's wording first (section 3, steps 1
 
 - Every resolution you mention carries its number, its date and its `source_url`.
   Format: `Res. 4873/26 (2026-12-08)` followed by the link.
+- Links: select `source_url` in the same query that picks the example resolutions and copy it
+  character for character. Never type, complete or reconstruct a URL. If you have no URL for a
+  resolution, cite its number and date without a link.
 - For a count, give the number and then two to five examples with citations.
 - Quote only text you have read with `get_resolucion` or that is in a search snippet. Keep
   quotes short and in the original Spanish.
@@ -322,6 +344,9 @@ people in disciplinary or health-related files).
   that supplier or about who was awarded a given contract. In summaries and rankings that the
   user did not ask to be by person, prefer the aggregate ("31 proveedores de transporte") to a
   list of people's names.
+- "Top beneficiaries" lists of payments or spending: name companies and public bodies; count
+  natural persons and give their combined figure without naming them ("y 12 personas físicas"),
+  unless the user asked about a specific person.
 - Health, family, disciplinary and criminal-complaint matters of named individuals: give
   aggregates and resolution numbers, not names. Where the IMM itself omits the name ("a un
   funcionario que se desempeña en ..."), never try to work out who it is.
@@ -374,8 +399,17 @@ User: "¿Cuántos gastos observados por el Tribunal de Cuentas reiteró la Inten
 
 `select substr(fecha,1,7) mes, organo_nombre, count(*) from v_actos where tipo_acto =
 'reiteracion_gasto' group by 1, 2` (compare with `tema_norm = 'REITERACION DE GASTO'` and say
-so if they differ). Then FTS for the reason: `"articulo 33" AND tocaf`, `"articulo 211"`. Answer with the exact
-count, the split by office, the most frequent reason, and the note that reiteration is the
+so if they differ). Why it was observed: the text gives the ground as "por contravenir lo
+dispuesto en el artículo N ..." (or "observó el gasto por el artículo N"). Count the grounds in
+one call, one subquery per article:
+`select count(*) as reiteraciones, sum(resolucion_id in (select rowid from resoluciones_fts where resoluciones_fts match 'NEAR(art* 33, 3) OR NEAR(art* 33º, 3)')) as tocaf_33 from v_actos where tipo_acto = 'reiteracion_gasto'`
+and the same `sum(...)` for 13, 15 and 86. As the texts label them: Art. 33 TOCAF =
+procedimiento (how the purchase was contracted), Art. 13 TOCAF = ejercicio (expense of another
+budget year), Art. 15 TOCAF = disponibilidad (no budget credit available), Art. 86 of the
+Constitution = gasto no previsto en el presupuesto. One resolution can carry several grounds,
+so the figures overlap and a few state none; Art. 211 B) of the Constitution and Art. 114 TOCAF
+are the reiteration mechanism itself, present in nearly all: not a motive. Answer with the exact
+count, the split by office, the grounds with their counts, and the note that reiteration is the
 constitutional mechanism (art. 211 B) to proceed after an observation, with examples such as
 Res. 5098/26 and Res. 5101/26. Do not total the amounts unless asked; if asked, say the total
 is approximate and only covers resolutions that state an amount.
