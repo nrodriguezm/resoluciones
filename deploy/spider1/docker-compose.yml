@@ -1,0 +1,21 @@
+# Retrieval worker on spider1: backfill to START_YEAR, then keep recent days fresh forever.
+# Its own compose project; it does not touch the openclaw-resoluciones gateway stack.
+#   docker compose -f deploy/spider1/docker-compose.yml up -d --build
+# Only ONE crawler may run against the site: stop any other loop before starting this one.
+name: resoluciones
+services:
+  reso-loop:
+    build: ../..
+    image: resoluciones:local
+    container_name: resoluciones-loop
+    user: "${RESO_UID:-1000}:${RESO_GID:-1000}"
+    command: ["scripts/backfill.sh", "${RESO_START_YEAR:-2022}", "${RESO_MAX_GB:-50}"]
+    environment:
+      RESO_REQUEST_DELAY: "${RESO_REQUEST_DELAY:-2.5}"
+    volumes:
+      - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}:/data
+    cpus: 8          # the host is shared; embedding would otherwise take every core
+    init: true
+    restart: unless-stopped
+    logging:
+      options: {max-size: "10m", max-file: "3"}

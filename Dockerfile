@@ -1,0 +1,14 @@
+# One image for the pipeline workers (retrieval loop, MCP server, web explorer).
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+ENV UV_FROZEN=1 UV_NO_SYNC=1 UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/app/.venv PYTHONUNBUFFERED=1 HOME=/tmp \
+    RESO_DATA_DIR=/data TZ=America/Montevideo
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY pipeline ./pipeline
+RUN UV_NO_SYNC=0 uv sync --frozen --no-dev
+COPY scripts ./scripts
+COPY docs ./docs
+CMD ["scripts/backfill.sh", "2022", "50"]
