@@ -1,7 +1,7 @@
 """`reso facts`: structured facts per resolution (what the act is, its stage, outcome, amount,
 beneficiary, case key), the building-parameter details and the traffic-fine rows.
 
-Writes only its own tables (pipeline/sql/facts.sql): organos, actos, acto_urbanismo,
+Writes only its own tables (pipeline/sql/facts.sql): organos, actos, acto_urbanismo, acto_motivos,
 multas_transito, multas_transito_docs, acto_partes, facts_meta. A resolution is pending while it has no
 `actos` row written by the current extractor version from its current payload, so new
 resolutions, re-parsed ones and a version bump are all picked up by the next run.
@@ -29,6 +29,8 @@ _ADDED_COLUMNS = [
     ("acto_urbanismo", "regimen_altura", "text"),
     ("multas_transito", "regimen", "text"),
     ("multas_transito", "dudosa", "integer not null default 0"),
+    ("actos", "accion", "text"),
+    ("actos", "motivo", "text"),
 ]
 
 
@@ -70,6 +72,7 @@ def _delete(conn, resolucion_id: int) -> None:
     conn.execute("delete from multas_transito where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from multas_transito_docs where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from acto_urbanismo where resolucion_id = ?", (resolucion_id,))
+    conn.execute("delete from acto_motivos where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from actos where resolucion_id = ?", (resolucion_id,))
 
 
@@ -92,13 +95,16 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     conn.execute(
         "insert into actos (resolucion_id, organo_emisor, tipo_acto, subtipo, etapa, resultado, decreto_numero, "
         "resolucion_origen, monto, moneda, beneficiario_entity_id, beneficiario_nombre, beneficiario_rut, licitacion, "
-        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (rid, acto.organo_emisor, acto.tipo_acto, acto.subtipo, acto.etapa, acto.resultado, acto.decreto_numero,
          acto.resolucion_origen, acto.monto, acto.moneda, entity_id, acto.beneficiario_nombre, acto.beneficiario_rut,
          acto.licitacion, n_personas, acto.caso_clave, acto.confianza, ";".join(acto.reglas), VERSION,
-         row["payload_hash"], 0 if has_entities else 1),
+         row["payload_hash"], 0 if has_entities else 1, acto.accion, acto.motivo),
     )
+    if acto.motivos:
+        conn.executemany("insert or ignore into acto_motivos (resolucion_id, motivo) values (?, ?)",
+                         [(rid, motivo) for motivo in acto.motivos])
     conn.execute(
         "insert or ignore into organos (codigo, nombre, fuente) values (?, ?, 'datos')",
         (acto.organo_emisor, (row["departamento"] or acto.organo_emisor).title()),
@@ -144,6 +150,13 @@ def link(conn) -> dict:
         "    and p.caso_clave <> actos.caso_clave)"
     )
     casos = cur.rowcount
+    # The lifting or amendment of a closure states no reason: it takes the one of the closure it names.
+    conn.execute(
+        "update actos set motivo = (select c.motivo from actos c join resoluciones cr on cr.id = c.resolucion_id "
+        "  where c.tipo_acto = 'clausura' and c.accion = 'clausura' and ltrim(cr.numero, '0') = actos.resolucion_origen "
+        "  order by cr.id desc limit 1) "
+        "where tipo_acto = 'clausura' and accion <> 'clausura' and motivo is null and resolucion_origen is not null"
+    )
     # Acts classified before `reso entities` had seen the resolution: reprocess them on the next run.
     cur = conn.execute(
         "update actos set extractor = extractor || '?' where sin_entidades = 1 "
@@ -265,7 +278,7 @@ def run_facts(conn, limit: int | None = None, rebuild: bool = False) -> dict:
     with db.pipeline_run(conn, "facts") as metrics:
         started = time.monotonic()
         if rebuild:
-            for table in ("multas_transito", "multas_transito_docs", "acto_urbanismo", "actos"):
+            for table in ("multas_transito", "multas_transito_docs", "acto_urbanismo", "acto_motivos", "actos"):
                 conn.execute(f"delete from {table}")
             conn.commit()
         sql = (

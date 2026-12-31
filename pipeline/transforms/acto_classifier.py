@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v2').
+"""Rule-based classification of what a resolution does (extractor 'facts-v3').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v2"
+EXTRACTOR = "facts-v3"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -96,6 +96,9 @@ class Acto:
     confianza: str = "baja"
     reglas: list[str] = field(default_factory=list)
     urbanismo: Urbanismo | None = None
+    accion: str | None = None           # what is done to the closure / the transport permit (ACCIONES)
+    motivo: str | None = None           # why: closure reason, fine motive, grounds of an observed expense (joined)
+    motivos: list[str] = field(default_factory=list)    # reiteracion_gasto: one code per ground (MOTIVOS_GASTO)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -232,7 +235,7 @@ _LABEL_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("OBRAS", "urbanismo_otros", "obras", r"^OBRAS?$|^IAO$|^DEMOLICION|^SERVIDUMBRE|^ESTUDIO DE IMPACTO"),
     ("LLAMADO", "llamado_concurso", None, r"^LLAMADOS?$|^BASES$|^LISTAS? DE PRELACION|^TRIBUNAL(?:ES)? DE CONCURSO"),
     ("REGLAMENTACION", "reglamentacion", None, r"^REGLAMENT|^TARIFAS?$|^NORMATIVA$|^PROTOCOLOS?$"),
-    ("REVOCACION STX", "permiso_transporte", "taxi", r"\bSTX\b|^PERMISOS? DE TAXI"),
+    ("REVOCACION STX", "permiso_transporte", "taxi", r"\bSTX\b|\bSRE\b|^PERMISOS? DE (?:TAXI|REMIS)"),
 ]]
 
 # (name, tipo, subtipo, regex over the whole normalized summary). First match wins.
@@ -249,7 +252,8 @@ _SUMMARY_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("reitera gasto", "reiteracion_gasto", None, r"\bREITERA\w* (?:LA TOTALIDAD DEL |EL |LOS |UN |LA TOTALIDAD DE LOS )?(?:GASTO|PAGO)"),
     ("denuncia", "accion_judicial", None, r"\bDENUNCIA (?:PENAL|ANTE)|ESPIROMETRIA|ORDEN DE ALLANAMIENTO|ACCIONES? JUDICIAL"),
     ("disciplina", "sumario", None,
-     r"\bSUMARIO|INVESTIGACION ADMINISTRATIVA|\bSE SANCIONA A|SUSPENSION,? SIN GOCE|UNIDAD DE INSTRUCCION ESPECIALIZADA|\bDESTITU"),
+     r"\bSUMARIO|INVESTIGACION ADMINISTRATIVA|\bSE SANCIONA A|SUSPENSION,? SIN GOCE|UNIDAD DE INSTRUCCION ESPECIALIZADA|\bDESTITU"
+     r"|PROCEDIMIENTO DISCIPLINARIO"),
     ("clausura", "clausura", None, r"\bSE CLAUSURA\b|\bCLAUSURAR\b|LEVANTA\w* (?:DE )?(?:LA )?CLAUSURA"),
     ("multa", "multa", None, r"\b(?:APLICA\w*|IMPONE\w*) (?:UNA? |LAS? )?MULTAS?\b|\bMULTAS? DE (?:UR\b|U\.R|\d|\$)"),
     ("viabilidad", "viabilidad_uso", None, r"VIABILIDAD(?:ES)? DE USOS?"),
@@ -265,7 +269,8 @@ _SUMMARY_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("nomenclatura", "nomenclatura", None,
      r"DESIGNA\w* CON (?:EL NOMBRE|LOS NOMBRES)|\bNOMENCLATURA (?:URBANA|DE (?:LAS? )?(?:CALLES?|VIAS?|ESPACIOS?))"
      r"|COMISION (?:ESPECIAL )?DE NOMENCLATURA|\bCON EL NOMBRE DE\b"),
-    ("taxi", "permiso_transporte", "taxi", r"PERMISO\w* (?:DE |PARA )?(?:LA PRESTACION|TAXI)|\bSTX\b"),
+    ("taxi", "permiso_transporte", "taxi",
+     r"PERMISO\w* (?:DE |PARA )?(?:LA PRESTACION|TAXI|REMIS)|\bSTX\b|\bSRE \d{3,4}\b"),
     ("exoneracion", "exoneracion", None, r"\bEXONERA(?!\w* DE RESPONSABILIDAD)"),
     ("prescripcion", "prescripcion", None, r"\bPRESCRIPCION"),
     ("adjudicacion", "adjudicacion", None,
@@ -375,8 +380,12 @@ _SUBTIPO_RULES = {
               ("espectaculos_publicos", r"ESPECTACULOS PUBLICOS|\bEVENTO"),
               ("falta_permiso", r"FALTA DE (?:PERMISO|HABILITACION)|SIN (?:PERMISO|HABILITACION)|NO CONTAR CON"),
               ("obras_via_publica", r"VIA PUBLICA|REMOCION|BARRERA|PASAJE PEATONAL"),
-              ("contrato", r"PLIEGO|LICITACION|CONTRAT"), ("publicidad", r"PUBLICI|CARTEL")],
+              ("contrato", r"PLIEGO|LICITACION|CONTRAT"), ("publicidad", r"PUBLICI|CARTEL"),
+              ("inspeccion_anual", r"INSPECCION (?:ANUAL|OBLIGATORIA|20\d\d)")],     # transport permits (taxi, remise ...)
     "clausura": [("preventiva", r"PREVENTIVA"), ("definitiva", r"DEFINITIVA")],
+    # the kind of vehicle of the permit; 'taxi' stays the default of the rules that name no other
+    "permiso_transporte": [("remise", r"\bREMIS|\bSRE\b"), ("taxi", r"TAXI|\bSTX\b"),
+                           ("escolar", r"TRANSPORTE ESCOLAR|\bSES \d"), ("ambulancia", r"AMBULANCIA|\bSAM \d")],
     "convenio": [("cesion_creditos", r"CESION DE CREDITOS"), ("comodato", r"COMODATO"),
                  ("donacion", r"DONACION"), ("concesion_uso", r"CONCESION DE USO"),
                  ("arrendamiento", r"ARRENDAMIENTO"), ("mutuo_disenso", r"MUTUO DISENSO"),
@@ -440,6 +449,10 @@ def _subtipo(tipo: str, summary: str, tema: str, default: str | None) -> str | N
     for subtipo, pattern in _SUBTIPO_RULES.get(tipo, ()):
         if pattern.search(summary) or (tipo == "multas_transito_lote" and pattern.search(tema)):
             return subtipo
+    if tipo == "permiso_transporte":        # 'Modificar la Resolución ...' filed under PERMISO REMISE
+        for subtipo, pattern in _SUBTIPO_RULES[tipo]:
+            if pattern.search(tema):
+                return subtipo
     return default
 
 
@@ -731,6 +744,136 @@ def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     return u
 
 
+# --------------------------------------------------------------------------- action and motive
+
+# accion, by tipo_acto. First match wins; 'otros' when none does.
+ACCIONES = {
+    "clausura": ("clausura", "levantamiento", "modificacion", "prorroga", "otros"),
+    "permiso_transporte": ("transferencia", "formalizacion", "continuidad", "vigencia", "revocacion", "sancion",
+                           "vehiculo", "subsidio", "modificacion", "otros"),
+}
+_ACCION_RULES = {
+    "clausura": [
+        ("levantamiento", r"LEVANTA\w* (?:DE )?(?:LA )?CLAUSURA|SIN EFECTO (?:LA )?CLAUSURA"),
+        ("modificacion", r"^(?:SE )?(?:MODIFICA|RECTIFICA|AMPLIA)(?:R|N)?\b"),
+        ("prorroga", r"\bPR?ORROGA"),
+        ("clausura", r"\bSE CLAUSURAN?\b|\bCLAUSURAR\b"),
+    ],
+    "permiso_transporte": [
+        # a correction of an earlier resolution is not a new transfer or revocation
+        ("modificacion", r"^(?:SE )?(?:MODIFICA|RECTIFICA|AMPLIA)(?:R|N)?\b"),
+        ("sancion", r"\bSANCION(?!AD[OA] EL)|\bMULTA|\bSUSPEN(?:DE|SION)"),
+        ("revocacion", r"\bREVOCA|\bCADUC|\bDAR DE BAJA\b[^.]{0,60}\bPERMISO"),
+        ("formalizacion", r"\bFORMALIZA\w* (?:LA )?TRANSFERENCIA"),
+        ("transferencia", r"\bTRANSFERENCIA|\bTRANSFERIR\b|\bSE TRANSFIERE"),
+        ("continuidad", r"\bCONTINUIDAD\b"),          # the heirs or co-holders keep the permit
+        ("vigencia", r"\bVIGENCIA DEL PERMISO|\bMANT\w+ (?:LA )?VIGENCIA"),
+        ("subsidio", r"\bSUBSIDIO|\bEL PAGO DE\b"),
+        ("vehiculo", r"SUSTITUCION DEL? VEHICULO|\bDESAFECTA|DEPOSITO DE (?:LAS? )?(?:MATRICULAS?|CHAPAS?)|\bAFECTAR\b"),
+    ],
+}
+_ACCION_RULES = {t: [(a, re.compile(p)) for a, p in rules] for t, rules in _ACCION_RULES.items()}
+
+
+def _accion(tipo: str, body: str) -> str | None:
+    """`body` is the normalized summary without its label. None for the kinds of act that have no action."""
+    rules = _ACCION_RULES.get(tipo)
+    if rules is None:
+        return None
+    for accion, pattern in rules:
+        if pattern.search(body):
+            return accion
+    return "otros"
+
+
+# Why an establishment is closed. Read in the summary and the RESULTANDO (the reports that ask for the closure).
+# Order matters: the specific habilitation or risk first, the generic 'no habilitation' last.
+MOTIVOS_CLAUSURA = ("habilitacion_alimentaria", "espectaculos_publicos", "ruidos_molestos", "seguridad",
+                    "uso_no_autorizado", "falta_habilitacion", "otros")
+_MOTIVO_CLAUSURA_RULES = [(m, re.compile(p)) for m, p in [
+    ("habilitacion_alimentaria", r"\bRUNAEV\b|REGULACION ALIMENTARIA|BROMATOLOG|REGISTRO UNICO NACIONAL DE ALIMENTOS"),
+    ("espectaculos_publicos", r"ESPECTACULOS? PUBLICOS?"),
+    ("ruidos_molestos", r"RUIDOS? MOLESTOS?|\bACUSTIC|\bSONOR"),
+    ("seguridad", r"\bRIESGO|\bPELIGRO|\bINCENDIO|\bMAL ESTADO\b|\bRUINOS|\bDERRUMBE|GAS LICUADO"),
+    ("uso_no_autorizado", r"VIABILIDAD DE USO|USO DEL SUELO|NORMATIVA DE CARGAS|USO NO (?:AUTORIZADO|ADMITIDO)"
+                          r"|USO PREFERENTE|INCOMPATIBILIDAD DE LA ACTIVIDAD"),
+    ("falta_habilitacion", r"\bHABILITACI|DOCUMENTACION (?:HABILITANTE|REQUERIDA)|\bSIN (?:LOS? )?PERMISOS?\b|CLANDESTIN"),
+]]
+_RESULTANDO_RE = re.compile(r"\bRESULTANDO\b(?P<part>.*?)(?:\bCONSIDERANDO\b|\bRESUELVE\b|$)", re.S)
+
+
+def _motivo_clausura(summary: str, texto: str) -> str:
+    found = _RESULTANDO_RE.search(texto[:9000])
+    text = summary + "\n" + norm_text(found.group("part") if found else "")
+    for motivo, pattern in _MOTIVO_CLAUSURA_RULES:
+        if pattern.search(text):
+            return motivo
+    return "otros"
+
+
+# Legal ground of an observed expense: the article(s) the Tribunal de Cuentas' delegate cites when observing.
+# Art. 211 B of the Constitution and Art. 114 TOCAF, cited to reiterate, are the mechanism and never a ground:
+# 211 counts only where the observation itself invokes it ('principio de ejecución').
+MOTIVOS_GASTO = ("tocaf_33", "tocaf_13", "tocaf_15", "tocaf_otro", "constitucion_86", "constitucion_211_ejecucion",
+                 "digesto_d30", "observacion_previa", "no_indicado")
+# 'observó el gasto', 'dispuso observar', 'es observable', 'gasto observado por' (with the typos the texts have:
+# 'obervó'), and 'por contravenir lo dispuesto en ...' wherever it stands
+_OBSERVA_RE = re.compile(r"(?i)\bobs?erv(?:[oó]|a|an|ar|aron|able|ad[oa]s?|aci[oó]n|aciones)\b|\bcontraven\w+")
+_INFRINGE_RE = re.compile(r"(?i)contraven|principio\s+de\s+ejecuci[oó]n|\bapart(?:ado|[aá]ndose)|\bincumpl")
+# 'gasto observado de acuerdo a lo previsto en el artículo 211 ...': the reiteration clause, not the ground
+_MECANISMO_RE = re.compile(
+    r"(?i)^\w+,?\s+(?:de\s+conformidad|de\s+acuerdo|al\s+amparo|conforme|seg[uú]n|en\s+virtud\s+de\s+lo\s+(?:previsto|dispuesto))"
+)
+_MOTIVO_END_RE = re.compile(r"(?i);|\bCONSIDERANDO\b|\bRESUELVE\b|\breiter|\bal\s+amparo\s+de\b")
+_ART_N = r"(?:D\.\s?)?\d{1,3}(?![\d.:,]\d)"
+_ART_RE = re.compile(
+    r"(?i)\bart(?:[ií]culos?|s?\b\.?)\s*(?:N\S{0,3}\s*)?(?P<list>" + _ART_N + r"(?:\s?[º°])?(?:\s*\([^)]{0,40}\))?"
+    r"(?:\s*(?:,|y|e)\s+(?:(?:el|los)\s+)?(?:art\S*\s*)?(?:N\S{0,3}\s*)?" + _ART_N + r"(?:\s?[º°])?(?:\s*\([^)]{0,40}\))?)*)"
+)
+_OBS_PREVIA_RE = re.compile(
+    r"(?i)\bya\s+observad[oa]|\bobservad[oa]\s+(?:oportunamente|anteriormente|previamente)"
+    r"|deriva\s+de\s+un\s+(?:contrato|procedimiento|gasto)[^;]{0,80}?\bobservad"
+)
+
+
+def motivos_gasto(texto: str | None) -> list[str]:
+    """The grounds the text gives for the observation, as codes of MOTIVOS_GASTO (['no_indicado'] when none)."""
+    text = (texto or "").replace("\u00a0", " ")
+    found: list[str] = []
+
+    def add(code: str) -> None:
+        if code not in found:
+            found.append(code)
+
+    for m in _OBSERVA_RE.finditer(text):
+        clause = text[m.start(): m.start() + 700]
+        if _MECANISMO_RE.match(clause):
+            continue
+        end = _MOTIVO_END_RE.search(clause, m.end() - m.start())
+        clause = clause[: end.start()] if end else clause
+        infringe = _INFRINGE_RE.search(clause)
+        if _OBS_PREVIA_RE.search(clause):
+            add("observacion_previa")
+        for art in _ART_RE.finditer(clause):
+            for raw in re.findall(_ART_N, art.group("list")):
+                number = re.sub(r"\s", "", raw).upper()
+                if number == "211" and infringe:        # the observation itself invokes it
+                    add("constitucion_211_ejecucion")
+                if number in ("211", "114"):
+                    continue
+                if number.startswith("D."):
+                    if number == "D.30":        # Digesto, Vol. III: hiring outside the staff rules
+                        add("digesto_d30")
+                elif number == "86":
+                    add("constitucion_86")
+                elif number in ("33", "13", "15"):
+                    add(f"tocaf_{number}")
+                else:
+                    add("tocaf_otro")
+    order = {code: i for i, code in enumerate(MOTIVOS_GASTO)}
+    return sorted(found, key=order.__getitem__) or ["no_indicado"]
+
+
 # --------------------------------------------------------------------------- public API
 
 def caso_clave(expediente: str | None, decreto: str | None, numero: str | None) -> str:
@@ -778,6 +921,15 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
     reglas.append(rule)
 
     acto = Acto(organo_emisor=organo, tipo_acto=tipo, subtipo=subtipo, etapa=etapa, resultado=resultado)
+    acto.accion = _accion(tipo, body)
+    if tipo == "clausura":
+        if acto.accion == "clausura":       # a lifting or an amendment takes the reason of its closure (facts.link)
+            acto.motivo = _motivo_clausura(summary, texto)
+    elif tipo == "multa":
+        acto.motivo = subtipo
+    elif tipo == "reiteracion_gasto":
+        acto.motivos = motivos_gasto(texto)
+        acto.motivo = ",".join(acto.motivos)
 
     if etapa == "promulgacion":
         m = _DECRETO_RE.search(summary) or _DECRETO_RE.search(norm_text(texto[:1500]))
@@ -791,6 +943,7 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
     if acto.resolucion_origen is None and (
         resultado in ("modifica", "deja_sin_efecto", "revoca", "prorroga")
         or tipo in ("reiteracion_gasto", "recurso") or "deja_sin_efecto" in rule
+        or acto.accion in ("levantamiento", "modificacion", "prorroga")
     ):
         for m in _RES_CITE_RE.finditer(summary):
             cited = norm_resolucion(m.group("n"))

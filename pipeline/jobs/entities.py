@@ -139,10 +139,45 @@ def pending_ids(conn, limit: int | None = None) -> list[int]:
     return [row[0] for row in conn.execute(sql, params)]
 
 
-def run_entities(conn, limit: int | None = None, rebuild: bool = False) -> dict:
+def changed_ids(conn) -> list[int]:
+    """Resolutions whose stored mentions differ from what the extractor finds now (after a rule fix).
+
+    Reads and extracts everything, writes nothing: the caller re-stores only these, so the entities
+    of every other resolution keep their ids (and their aliases, actors and act parties).
+    """
+    stored: dict[int, set] = {}
+    for rid, tipo, valor, rol in conn.execute(
+            "select re.resolucion_id, e.tipo, e.valor_norm, re.rol from resolucion_entities re "
+            "join entities e on e.id = re.entity_id where re.extractor = ?", (EXTRACTOR,)):
+        stored.setdefault(rid, set()).add((tipo, valor, rol))
+    ids = [row[0] for row in conn.execute(
+        "select resolucion_id from entity_extractions where extractor = ? order by 1", (EXTRACTOR,))]
+    changed = []
+    for rid in ids:
+        row = conn.execute(
+            "select texto, resumen, firmante, expediente, numero from resoluciones where id = ?", (rid,)).fetchone()
+        if row is None:
+            continue
+        mentions = extract_entities(row["texto"], resumen=row["resumen"], firmante=row["firmante"],
+                                    expediente=row["expediente"], numero=row["numero"])
+        if {(m.tipo, m.valor_norm, m.rol) for m in mentions} != stored.get(rid, set()):
+            changed.append(rid)
+    return changed
+
+
+def run_entities(conn, limit: int | None = None, rebuild: bool = False, recheck: bool = False) -> dict:
     with db.pipeline_run(conn, "entities") as metrics:
         migrated = migrate_extractions(conn)
         refreshed = db.refresh_derived(conn)
+        rechecked = None
+        if recheck and not rebuild:
+            rechecked = changed_ids(conn)
+            for start in range(0, len(rechecked), BATCH):      # pending again: the loop below re-extracts them
+                part = rechecked[start:start + BATCH]
+                conn.execute(
+                    f"update entity_extractions set payload_hash = 'recheck' where extractor = ? "
+                    f"and resolucion_id in ({','.join('?' * len(part))})", (EXTRACTOR, *part))
+                conn.commit()
         if rebuild:
             conn.execute("delete from resolucion_entities where extractor = ?", (EXTRACTOR,))
             conn.execute("delete from entity_extractions where extractor = ?", (EXTRACTOR,))
@@ -177,6 +212,8 @@ def run_entities(conn, limit: int | None = None, rebuild: bool = False) -> dict:
             extractor=EXTRACTOR, rebuild=rebuild, resolutions=resolutions, mentions=mentions_total,
             without_mentions=empty, reprocessed=reprocessed, por_tipo=dict(sorted(per_tipo.items())),
         )
+        if rechecked is not None:
+            metrics["rechecked_changed"] = len(rechecked)
         if any(migrated.values()):
             metrics["migrated"] = migrated
         if any(refreshed.values()):
@@ -193,7 +230,7 @@ def summary_line(m: dict) -> str:
 def _run(args) -> int:
     conn = db.connect()
     try:
-        metrics = run_entities(conn, limit=args.limit, rebuild=args.rebuild)
+        metrics = run_entities(conn, limit=args.limit, rebuild=args.rebuild, recheck=args.recheck)
     finally:
         conn.close()
     print(summary_line(metrics))
@@ -205,4 +242,7 @@ def register(subparsers):
     parser.add_argument("--limit", type=int, metavar="N", help="process at most N resolutions this run")
     parser.add_argument("--rebuild", action="store_true",
                         help=f"delete the '{EXTRACTOR}' mentions first and extract everything again")
+    parser.add_argument("--recheck", action="store_true",
+                        help="after a rule fix: extract everything again in memory and re-store only the "
+                             "resolutions whose mentions changed (entity ids of the rest are kept)")
     parser.set_defaults(func=_run)

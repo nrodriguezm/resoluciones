@@ -343,6 +343,13 @@ def test_views_carry_the_id_and_link_of_the_resolution_to_cite(conn):
     conn.commit()
     job.run_facts(conn)
 
+    # a height case links both of its resolutions: the latest one and the project that states the figures
+    for view in ("v_excepciones_altura", "v_excepciones_urbanisticas"):
+        case = conn.execute(f"select * from {view} where numero_proyecto = '4101/26'").fetchone()
+        assert case["source_url_proyecto"] == "https://example.invalid/f1" and case.keys()[-1] == "source_url_proyecto"
+        assert conn.execute(f"select count(*) from {view} where numero_proyecto is null "
+                            "and source_url_proyecto is not null").fetchone()[0] == 0
+
     # per resolution: the id joins back to the same row of resoluciones, and the link is that row's
     for view in _PER_RESOLUTION:
         rows = conn.execute(

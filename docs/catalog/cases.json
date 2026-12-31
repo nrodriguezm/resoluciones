@@ -119,7 +119,7 @@
       "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
       "min_cited": 2,
       "coverage_caveat": true,
-      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too."
+      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too. Why it was observed (facts-v3): select motivo, count(*) from v_gasto_observado_motivos group by 1; the counts overlap, an act can state several grounds."
     },
     {
       "id": "12-pagos",
@@ -148,7 +148,8 @@
       "title": "Closures of establishments",
       "question": "¿Qué locales fueron clausurados y por qué?",
       "recipe": {"sql": "select numero, fecha, subtipo, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'clausura' order by fecha"},
-      "min_cited": 3
+      "min_cited": 3,
+      "notes": "What was done and why (facts-v3): select accion, motivo, count(*) from v_actos where tipo_acto = 'clausura' group by 1, 2."
     },
     {
       "id": "15-contrataciones",
@@ -202,7 +203,8 @@
       "question": "¿Qué permisos de taxi se transfirieron o revocaron?",
       "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 120) as resumen from v_actos where tipo_acto = 'permiso_transporte' order by fecha"},
       "required_numeros": ["5039/26"],
-      "min_cited": 2
+      "min_cited": 2,
+      "notes": "Preferred since facts-v3: select subtipo, accion, count(*) from v_actos where tipo_acto = 'permiso_transporte' group by 1, 2 (accion = transferencia | formalizacion | revocacion ...; subtipo = taxi | remise). The text pattern on resumen (TRANSFERENCIA) stays valid as a cross-check."
     },
     {
       "id": "21-multas-transito",

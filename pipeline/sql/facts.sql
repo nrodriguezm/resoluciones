@@ -37,13 +37,29 @@ create table if not exists actos (
   extractor       text not null,          -- extractor version that wrote the row
   payload_hash    text,                   -- resoluciones.payload_hash the row was derived from
   sin_entidades   integer not null default 0,  -- 1 = entities were not extracted yet when this ran (beneficiary link retried later)
-  created_at      text not null default (datetime('now'))
+  created_at      text not null default (datetime('now')),
+  accion          text,                   -- clausura: clausura | levantamiento | modificacion | prorroga | otros. permiso_transporte:
+                                          -- transferencia | formalizacion | continuidad | vigencia | revocacion | sancion | vehiculo
+                                          -- | subsidio | modificacion | otros. null for the other kinds of act
+  motivo          text                    -- why. clausura: acto_classifier.MOTIVOS_CLAUSURA (a lifting takes it from its closure).
+                                          -- multa: same as subtipo. reiteracion_gasto: its acto_motivos joined with ','
 );
 create index if not exists actos_tipo on actos(tipo_acto, etapa, resultado);
 create index if not exists actos_caso on actos(caso_clave);
 create index if not exists actos_beneficiario on actos(beneficiario_entity_id);
 create index if not exists actos_origen on actos(resolucion_origen);
 create index if not exists actos_extractor on actos(extractor);
+
+-- Legal grounds of an observed expense (tipo_acto = 'reiteracion_gasto'): one row per act and ground the text states
+-- for the observation of the Tribunal de Cuentas (acto_classifier.MOTIVOS_GASTO). Every reiteration has at least one
+-- row ('no_indicado' when the text names none), and one act can have several.
+create table if not exists acto_motivos (
+  resolucion_id integer not null references actos(resolucion_id) on delete cascade,
+  motivo        text not null,      -- tocaf_33 | tocaf_13 | tocaf_15 | tocaf_otro | constitucion_86
+                                    -- | constitucion_211_ejecucion | digesto_d30 | observacion_previa | no_indicado
+  primary key (resolucion_id, motivo)
+);
+create index if not exists acto_motivos_motivo on acto_motivos(motivo);
 
 -- Building-parameter cases (tipo_acto = 'excepcion_urbanistica').
 create table if not exists acto_urbanismo (
@@ -130,9 +146,10 @@ create unique index if not exists acto_partes_principal on acto_partes(resolucio
 --  * actor_id, actor_nombre, actor_tipo, actor_ranking (appended to v_actos, v_adjudicaciones, v_multas): the party of
 --    the act as ONE actor whatever the spelling (tables actores / acto_partes). actor_ranking is the actor's name, or
 --    '(personas físicas)' for every natural person: rankings group on it. Null when the act has no linked party.
+--  * anio is an INTEGER (cast of the year of fecha): anio = 2026 and anio = '2026' both match.
 
 create view if not exists v_actos as
-select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.departamento, r.tema,
+select a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.departamento, r.tema,
        a.organo_emisor, o.nombre as organo_nombre, a.tipo_acto, a.subtipo, a.etapa, a.resultado,
        a.decreto_numero, a.resolucion_origen, a.monto, a.moneda,
        a.beneficiario_nombre, a.beneficiario_rut, a.beneficiario_entity_id, a.licitacion,
@@ -140,7 +157,8 @@ select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.depa
        r.tema_norm, r.departamento_norm,
        case when be.tipo = 'persona' then 1
             else coalesce(be.posible_persona_fisica, ac.posible_persona_fisica, 0) end as posible_persona_fisica,
-       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
+       a.accion, a.motivo
 from actos a
 join resoluciones r on r.id = a.resolucion_id
 left join organos o on o.codigo = a.organo_emisor
@@ -148,6 +166,27 @@ left join entities be on be.id = a.beneficiario_entity_id
 left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
 left join actor_entities ae on ae.entity_id = ap.entity_id
 left join actores ac on ac.actor_id = ae.actor_id;
+
+-- Why spending was observed: one row per reiteration (tipo_acto = 'reiteracion_gasto') and legal ground the text gives
+-- for the observation. motivo: tocaf_33 (procedimiento: how it was contracted) | tocaf_13 (ejercicio: expense of another
+-- budget year) | tocaf_15 (disponibilidad: no budget credit) | tocaf_otro (another TOCAF article) | constitucion_86 (not
+-- foreseen in the budget) | constitucion_211_ejecucion (principio de ejecución: spent before the control) | digesto_d30
+-- | observacion_previa (extends a contract that was already observed) | no_indicado (the text names none).
+-- An act can state several grounds, so the counts per motivo overlap: count(distinct resolucion_id) is the number of acts.
+-- Art. 211 B of the Constitution and Art. 114 TOCAF as the reiteration mechanism are never a motivo.
+create view if not exists v_gasto_observado_motivos as
+select m.motivo, a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio,
+       a.organo_emisor, o.nombre as organo_nombre, a.motivo as motivos, a.monto, a.moneda,
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
+       r.resumen, r.source_url, r.tema_norm, r.departamento_norm
+from acto_motivos m
+join actos a on a.resolucion_id = m.resolucion_id
+join resoluciones r on r.id = a.resolucion_id
+left join organos o on o.codigo = a.organo_emisor
+left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+left join actor_entities ae on ae.entity_id = ap.entity_id
+left join actores ac on ac.actor_id = ae.actor_id
+where a.tipo_acto = 'reiteracion_gasto';
 
 -- One row per real-world case: every resolution that shares a caso_clave, with the stage it reached
 -- and the outcome of its latest resolution.
@@ -167,7 +206,7 @@ select caso_clave,
        count(*) as n_resoluciones,
        min(fecha) as fecha_inicio,
        max(fecha) as fecha_fin,
-       substr(max(fecha), 1, 4) as anio,
+       cast(substr(max(fecha), 1, 4) as integer) as anio,
        case max(case etapa when 'promulgacion' then 3 when 'directa' then 2 when 'delegada' then 2
                            when 'proyecto_decreto' then 1 else 0 end)
          when 3 then 'promulgacion'
@@ -218,7 +257,7 @@ with x as (
     and a.tipo_acto in ('excepcion_urbanistica', 'promulgacion', 'proyecto_decreto')
 )
 select caso_clave,
-       substr(max(fecha), 1, 4) as anio,
+       cast(substr(max(fecha), 1, 4) as integer) as anio,
        min(fecha) as fecha_inicio,
        max(fecha) as fecha_fin,
        case max(case etapa when 'promulgacion' then 3 when 'directa' then 2 when 'delegada' then 2
@@ -246,7 +285,11 @@ select caso_clave,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
-       max(notes) as notes                       -- other departures seen (acto_urbanismo.notes): estacionamiento, retiro, FOS ...
+       max(notes) as notes,                      -- other departures seen (acto_urbanismo.notes): estacionamiento, retiro, FOS ...
+       -- link of numero_proyecto (the resolution that states the heights and the price), to cite next to source_url
+       substr(max(case when etapa = 'proyecto_decreto' then numero || char(1) || source_url end),
+              instr(max(case when etapa = 'proyecto_decreto' then numero || char(1) || source_url end), char(1)) + 1)
+         as source_url_proyecto
 from x
 group by caso_clave;
 
@@ -279,7 +322,7 @@ with x as (
     and (a.subtipo is null or a.subtipo not in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa'))
 )
 select caso_clave,
-       substr(max(fecha), 1, 4) as anio,
+       cast(substr(max(fecha), 1, 4) as integer) as anio,
        max(fecha) as fecha,
        case max(case etapa when 'promulgacion' then 3 when 'directa' then 2 when 'delegada' then 2
                            when 'proyecto_decreto' then 1 else 0 end)
@@ -318,7 +361,7 @@ with x as (
     and a.subtipo in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa')
 )
 select caso_clave,
-       substr(max(fecha), 1, 4) as anio,
+       cast(substr(max(fecha), 1, 4) as integer) as anio,
        max(fecha) as fecha,
        case max(case etapa when 'promulgacion' then 3 when 'directa' then 2 when 'delegada' then 2
                            when 'proyecto_decreto' then 1 else 0 end)
@@ -344,7 +387,7 @@ group by caso_clave;
 
 -- Awards and their extensions, one row per resolution.
 create view if not exists v_adjudicaciones as
-select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.subtipo as procedimiento,
+select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.organo_emisor, a.subtipo as procedimiento,
        a.resultado, a.beneficiario_nombre as empresa, a.beneficiario_rut as rut, a.beneficiario_entity_id,
        a.licitacion, a.monto, a.moneda, a.resolucion_origen, a.caso_clave, a.confianza, r.resumen,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
@@ -365,7 +408,7 @@ where a.tipo_acto = 'adjudicacion';
 -- acogido_parcial (parcial) | otro (the act revokes or amends an earlier decision on an appeal, or the summary does
 -- not state the outcome). "Appeals rejected" = decision = 'rechazado'.
 create view if not exists v_recursos as
-select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recurso, a.resultado,
+select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.subtipo as tipo_recurso, a.resultado,
        a.beneficiario_nombre as recurrente, a.resolucion_origen as resolucion_impugnada,
        case when a.resolucion_origen like '%/%/%'
             then substr(a.resolucion_origen, instr(a.resolucion_origen, '/') + 4)
@@ -384,7 +427,7 @@ where a.tipo_acto = 'recurso' and (a.subtipo is null or a.subtipo not in ('petic
 -- Administrative petitions (peticiones administrativas, art. 318 of the Constitution), one row per resolution.
 -- They ask for a decision; they do not challenge one, so they are not appeals. Same columns as v_recursos.
 create view if not exists v_peticiones as
-select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recurso, a.resultado,
+select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.subtipo as tipo_recurso, a.resultado,
        a.beneficiario_nombre as recurrente, a.resolucion_origen as resolucion_impugnada,
        case when a.resolucion_origen like '%/%/%'
             then substr(a.resolucion_origen, instr(a.resolucion_origen, '/') + 4)
@@ -402,7 +445,7 @@ where a.tipo_acto = 'recurso' and a.subtipo = 'peticion';
 
 -- Administrative fines (not traffic), one row per resolution.
 create view if not exists v_multas as
-select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.etapa, a.resultado,
+select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.organo_emisor, a.etapa, a.resultado,
        a.subtipo as motivo, a.beneficiario_nombre as infractor, a.beneficiario_rut as rut,
        a.monto as monto_ur, a.moneda, a.decreto_numero, a.caso_clave, r.resumen,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
@@ -423,7 +466,7 @@ with x as (
   from actos a join resoluciones r on r.id = a.resolucion_id
   where a.tipo_acto = 'acceso_informacion'
 )
-select caso_clave, substr(max(fecha), 1, 4) as anio, max(fecha) as fecha,
+select caso_clave, cast(substr(max(fecha), 1, 4) as integer) as anio, max(fecha) as fecha,
        max(case when rn_last = 1 then resultado end) as resultado,
        max(case when resultado = 'prorroga' then 1 else 0 end) as tuvo_prorroga,
        count(*) as n_resoluciones, group_concat(numero, ', ') as numeros,
@@ -458,7 +501,7 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as 
             when a.tipo_acto = 'accion_judicial' then 'judicial'
             else 'otros' end as grupo,
        a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
-       r.fecha, substr(r.fecha, 1, 4) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
+       r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
@@ -477,7 +520,7 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as 
        ac.posible_persona_fisica, ac.nombre_ranking as actor_ranking,
        ap.rol, ap.principal, 'personal' as grupo,
        a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
-       r.fecha, substr(r.fecha, 1, 4) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
+       r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
@@ -521,7 +564,7 @@ from multas_transito m join resoluciones r on r.id = m.resolucion_id;
 
 -- Fines per year of the resolution and category, ranked inside each year.
 create view if not exists v_multas_ranking_anual as
-select substr(r.fecha, 1, 4) as anio_resolucion, m.categoria,
+select cast(substr(r.fecha, 1, 4) as integer) as anio_resolucion, m.categoria,
        count(*) as n_multas, count(distinct m.matricula) as n_matriculas,
        round(sum(m.monto_ur), 2) as total_ur,
        sum(case when m.monto_ur is null then 1 else 0 end) as n_sin_monto,

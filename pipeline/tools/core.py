@@ -231,7 +231,7 @@ _FTS_NEAR_RE = re.compile(r'fts5: syntax error near "(.*)"', re.S)
 _CODE_COLUMNS = (
     "tipo_acto subtipo etapa etapa_alcanzada resultado motivo procedimiento tipo_recurso decision "
     "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza "
-    "grupo actor_tipo"
+    "grupo actor_tipo accion"
 ).split()
 _CODE_WRAPPED_RE = re.compile(
     r"\b(?:reso_norm|upper)\s*\(\s*(?:\w+\.)?(" + "|".join(_CODE_COLUMNS) + r")\s*\)", re.I)
@@ -336,6 +336,51 @@ def _ambiguous_hint(conn, sql: str | None, column: str) -> str:
     return hint
 
 
+_ALIAS_STOP = frozenset(
+    "on where join left right inner outer full cross natural group order limit using union having as select "
+    "window except intersect".split()
+)
+_ALIAS_RE = re.compile(r'\b(?:from|join)\s+"?(\w+)"?(?:\s+(?:as\s+)?(\w+))?|,\s*"?(\w+)"?\s+(?:as\s+)?(\w+)\b|\)\s*(?:as\s+)?(\w+)|\b(\w+)\s+as\s*\(', re.I)
+
+
+def _undefined_alias_hint(conn, sql: str, column: str) -> str | None:
+    """For 'no such column: r.numero' when the query defines no table or alias `r`: say so, and which it does define."""
+    if "." not in column:
+        return None
+    qualifier, bare = (part.strip('"`[] ') for part in column.rsplit(".", 1))
+    relations = {row[0].lower(): row[0] for row in conn.execute(
+        "select name from sqlite_master where type in ('table', 'view')")}
+    defined: dict[str, str] = {}             # qualifier usable in the query -> the relation it stands for ('' unknown)
+    flat = re.sub(r"'(?:[^']|'')*'", "''", sql)
+    for table, alias, table2, alias2, sub_alias, cte in _ALIAS_RE.findall(flat):
+        if cte:
+            defined[cte.lower()] = ""
+        if sub_alias and sub_alias.lower() not in _ALIAS_STOP:
+            defined.setdefault(sub_alias.lower(), "")
+        for name, short in ((table, alias), (table2, alias2)):
+            if not name or name.lower() not in relations and name.lower() not in defined:
+                continue
+            if short and short.lower() not in _ALIAS_STOP:
+                defined[short.lower()] = relations.get(name.lower(), name)
+            else:
+                defined[name.lower()] = relations.get(name.lower(), name)
+    if qualifier.lower() in defined or not defined:
+        return None
+    listed = ", ".join(f"{alias} ({name})" if name and name.lower() != alias else alias for alias, name in defined.items())
+    hint = (f"the alias {qualifier} is not defined in this query: no table or view is named or aliased {qualifier} in its "
+            f"FROM / JOIN. Defined here: {listed}")
+    owners = [alias for alias, name in defined.items() if name and bare.lower() in (
+        row[1].lower() for row in conn.execute(f'pragma table_info("{name}")'))]
+    if "" in defined.values():      # subqueries or CTEs: which scope has the column cannot be told from here
+        pass
+    elif owners:
+        hint += f". {bare} exists in {', '.join(owners)}: write {owners[0]}.{bare}"
+    elif qualifier.lower() == "r":
+        first = next(iter(defined))
+        hint += f". To use resoluciones as r add: join resoluciones r on r.id = {first}.resolucion_id"
+    return hint
+
+
 _COLUMN_HINT_RELATIONS = 3
 
 
@@ -407,7 +452,7 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
                 hint = fts_column
             elif conn is not None:
                 try:
-                    hint = _column_hint(conn, sql, column) or hint
+                    hint = _undefined_alias_hint(conn, sql, column) or _column_hint(conn, sql, column) or hint
                 except sqlite3.Error:
                     pass
     return ToolError("sqlite_error", message, hint)
@@ -678,6 +723,14 @@ _CODE_VALUE_SPECS = (
      "select banda_velocidad, count(*) from multas_transito group by 1"),
     ("regimen", "multas_transito, v_multas_por_matricula, v_multas_por_tipo",
      "select regimen, count(*) from multas_transito group by 1"),
+    ("accion_clausura", "v_actos.accion where tipo_acto = 'clausura'",
+     "select accion, count(*) from actos where tipo_acto = 'clausura' group by 1"),
+    ("motivo_clausura", "v_actos.motivo where tipo_acto = 'clausura' (null: its closure is not loaded)",
+     "select motivo, count(*) from actos where tipo_acto = 'clausura' group by 1"),
+    ("accion_permiso_transporte", "v_actos.accion where tipo_acto = 'permiso_transporte' (subtipo = taxi | remise ...)",
+     "select accion, count(*) from actos where tipo_acto = 'permiso_transporte' group by 1"),
+    ("motivo_gasto_observado", "v_gasto_observado_motivos.motivo (one row per reiteration and ground; counts overlap)",
+     "select motivo, count(*) from acto_motivos group by 1"),
 )
 _ACTOR_CODE_SPECS = (
     ("grupo", "v_actor_actos, v_actor_resumen, v_actor_resumen_anual",
@@ -735,7 +788,7 @@ _TABLE_NOTES = {
     "resoluciones_fts": "FTS5 index over numero, resumen, tema, texto; rowid = resoluciones.id.",
     "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
     "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
-    "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
+    "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix, espacios = same name spaced differently). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
     "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
     "actor_entities": "entity_id -> actor_id for every persona / organizacion entity and for the RUT entity of an actor (via = how it was linked). No C.I. entities.",
     "acto_partes": "which entity each act (actos.resolucion_id) is about and in which capacity (rol); principal = 1 for the party of the act. Read it through v_actor_actos.",
@@ -746,6 +799,7 @@ _TABLE_NOTES = {
     "raw_documents": "everything discovered in the daily indexes, fetched or not (crawl bookkeeping).",
     "pipeline_runs": "job telemetry.",
     "actos": "STRUCTURED FACTS, one row per resolution (rule-based, `reso facts`): tipo_acto (closed vocabulary: select tipo_acto, count(*) from actos group by 1), subtipo, etapa (proyecto_decreto | promulgacion | directa | delegada), resultado (no_hace_lugar, no_accede, deniega, parcial, hace_lugar, accede, revoca, deja_sin_efecto, prorroga, modifica, sanciona, autoriza, remite_junta, otros), monto + moneda, beneficiario_nombre / beneficiario_entity_id, caso_clave, confianza (alta | media | baja). actos has NO numero / fecha / resumen / source_url: select from v_actos (same rows plus those columns), or join resoluciones r on r.id = actos.resolucion_id.",
+    "acto_motivos": "legal grounds of each observed expense (reiteracion_gasto), one row per act and ground. Read it through v_gasto_observado_motivos.",
     "acto_urbanismo": "building-parameter details of actos with tipo_acto = 'excepcion_urbanistica': supera_altura (0/1), regimen_altura ('apartamiento' = departure from the rules | 'decreto_37912' = extra height the Alturas en Avenidas decree allows), altura_reglamentaria_m, altura_propuesta_m, niveles, padrones, precio_compensatorio (UI), exoneracion_pct.",
     "organos": "issuing office per numero suffix (actos.organo_emisor): 'INTENDENTE' for NNNN/YY, else the suffix code such as '1500'.",
     "multas_transito": "one row per traffic fine printed in the bulk fine lists (matricula, articulo, descripcion, categoria, banda_velocidad, monto_ur). No offence date, place, name or C.I. exists in the source: the only date is the resolution's fecha.",
@@ -757,7 +811,8 @@ _PER_RES = "One row per resolution"
 _PER_CASE = ("One row per case (caso_clave); numero_ultimo, resolucion_id_ultimo and source_url are "
              "the latest resolution of the case (cite that one), numeros lists them all")
 _VIEW_NOTES = {
-    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos.",
+    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos. accion = what a closure or transport-permit act does (tipo_acto = 'clausura': clausura | levantamiento ...; 'permiso_transporte': transferencia | formalizacion | revocacion ...); motivo = why (closure reason; fine motive; grounds of an observed expense joined with ','). anio is an integer in every view.",
+    "v_gasto_observado_motivos": "Why spending was observed: one row per reiteration and legal ground (motivo: tocaf_33 procedimiento, tocaf_13 ejercicio, tocaf_15 disponibilidad, constitucion_86, constitucion_211_ejecucion ...). select motivo, count(*) from v_gasto_observado_motivos group by 1. An act can state several, so the counts overlap; count(distinct resolucion_id) = acts.",
     "v_casos": f"{_PER_CASE}. Dates: fecha_inicio / fecha_fin (no fecha).",
     "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project.",
     "v_excepciones_urbanisticas": f"Building-parameter departures. {_PER_CASE}. No numero / fecha: use numero_proyecto / numero_promulgacion / numero_directa and fecha_inicio / fecha_fin. Levels = niveles.",

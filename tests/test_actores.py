@@ -245,7 +245,10 @@ ACTOR_COLUMNS = ["actor_id", "actor_nombre", "actor_tipo", "actor_ranking"]
 
 def test_views_group_one_company_under_all_its_names(conn):
     for view in ("v_actos", "v_adjudicaciones", "v_multas"):
-        assert [row[1] for row in conn.execute(f"pragma table_info({view})")][-4:] == ACTOR_COLUMNS, view
+        columns = [row[1] for row in conn.execute(f"pragma table_info({view})")]
+        at = columns.index("actor_id")
+        assert columns[at:at + 4] == ACTOR_COLUMNS, view
+        assert columns[at + 4:] == (["accion", "motivo"] if view == "v_actos" else []), view   # appended later, last
     by_name = dict(conn.execute("select beneficiario_nombre, count(*) from v_actos where tipo_acto = 'reiteracion_gasto' group by 1"))
     assert by_name == {"Bordados Quimera": 1, "Taller Quimera": 1}                  # the split the raw name gives
     by_actor = conn.execute("select actor_ranking, count(distinct actor_id), count(*) from v_actos "
@@ -268,7 +271,10 @@ def test_actor_summary_per_group_and_currency(conn):
                         (RUT_HILADOS,)).fetchone()[:] == (2, 50.0)
     years = conn.execute("select anio, sum(n_actos) from v_actor_resumen_anual where actor_id = ? group by 1 order by 1",
                          (quimera,)).fetchall()
-    assert [tuple(row) for row in years] == [("2044", 3), ("2045", 2)]
+    assert [tuple(row) for row in years] == [(2044, 3), (2045, 2)]              # anio is an integer in every view
+    for literal in ("2044", "'2044'"):                                           # ... and matches both spellings
+        assert conn.execute(f"select sum(n_actos) from v_actor_resumen_anual where actor_id = ? and anio = {literal}",
+                            (quimera,)).fetchone()[0] == 3
     banco = conn.execute("select grupo, rol, principal from v_actor_actos where actor_id = ?",
                          (actor_of(conn, 15)["actor_id"],)).fetchall()
     assert [tuple(row) for row in banco] == [("convenios", "cesionario", 0)]

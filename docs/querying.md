@@ -276,6 +276,10 @@ call_tool("count_resoluciones", {"query": "licitación adjudic*", "match": "raw"
 
 ## Structured facts
 
+After a fix to the entity rules that keeps the extractor version, `uv run reso entities --recheck`
+re-stores only the resolutions whose mentions changed (entity ids, aliases and actors of the rest are
+kept); run `reso aliases` and `reso facts` after it.
+
 `uv run reso facts` (rule-based, no model; `--limit N`, `--rebuild`) classifies every resolution
 and stores what it *is*, so counts do not depend on keyword luck. It runs after `reso entities`
 in the crawl loop and only reprocesses resolutions that are new, re-parsed, or classified by an
@@ -300,8 +304,19 @@ older rule version.
   (typically the later "reiteración de gasto"), so filter by `tipo_acto` first.
 - `confianza` is `baja` for `tipo_acto = 'otros'` and `media` when only the tema or no clear verb
   decided. `reglas` says which rules fired.
+- `accion` and `motivo` (facts-v3). Closures: `accion` = clausura | levantamiento | modificacion |
+  prorroga | otros, `motivo` = falta_habilitacion | habilitacion_alimentaria | ruidos_molestos |
+  espectaculos_publicos | seguridad | uso_no_autorizado | otros (a lifting takes it from the closure it
+  names; null when that one is not loaded). Transport permits: `subtipo` = taxi | remise, `accion` =
+  transferencia | formalizacion | continuidad | vigencia | revocacion | sancion | vehiculo | subsidio |
+  modificacion | otros. Fines: `motivo` = `subtipo`. Reiterations: `motivo` = their grounds joined with
+  a comma, one row each in `acto_motivos` / `v_gasto_observado_motivos` (tocaf_33, tocaf_13, tocaf_15,
+  tocaf_otro, constitucion_86, constitucion_211_ejecucion, digesto_d30, observacion_previa,
+  no_indicado): `select motivo, count(*) from v_gasto_observado_motivos group by 1`.
+- `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
+  `anio = '2026'` both match.
 
-Views: `v_actos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`,
+Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`,
 `v_exoneraciones`, `v_exoneraciones_no_tributarias`, `v_adjudicaciones`, `v_recursos`, `v_peticiones`,
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
@@ -352,7 +367,7 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 | `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha` |
 | `v_actor_resumen_anual` | the same and `anio` | the same |
 
-`v_actos`, `v_adjudicaciones` and `v_multas` end with `actor_id`, `actor_nombre`, `actor_tipo`,
+`v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,
 `actor_ranking` (`actor_ranking` = the canonical name, or `(personas físicas)` for every natural
 person). Amounts are per `moneda` and are never added across currencies.
 

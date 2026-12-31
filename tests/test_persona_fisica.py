@@ -198,7 +198,8 @@ def test_views_and_tools_expose_the_flag(conn):
     for view in VIEWS_WITH_FLAG:        # appended: the last column, until the actor columns came after it
         columns = [row[1] for row in conn.execute(f"pragma table_info({view})")]
         if view in VIEWS_WITH_ACTOR:
-            assert columns[-5:] == ["posible_persona_fisica", *ACTOR_COLUMNS], view
+            at = columns.index("posible_persona_fisica")
+            assert columns[at:at + 5] == ["posible_persona_fisica", *ACTOR_COLUMNS], view
         else:
             assert columns[-1] == "posible_persona_fisica", view
     rows = dict(conn.execute("select resolucion_id, posible_persona_fisica from v_actos"))

@@ -182,6 +182,9 @@ def norm_persona(name: str) -> str:
     return " ".join(tokens)
 
 
+_COLON_MILLIONS_RE = re.compile(r"^(\d{1,3}(?::\d{3})+),(\d{3})(?=,|$)")
+
+
 def norm_monto(currency: str, number: str) -> str | None:
     """('$', '1.283. 293, 00') -> 'UYU 1283293.00'. '.' and ':' group thousands, ',' is decimal."""
     cur = norm_text(currency).replace(".", "")
@@ -189,6 +192,8 @@ def norm_monto(currency: str, number: str) -> str | None:
            "UR": "UR", "UI": "UI", "UNIDADES REAJUSTABLES": "UR",
            "UNIDADES INDEXADAS": "UI"}.get(cur)
     number = re.sub(r"\s", "", number)
+    # old notation with ':' for the millions and ',' for the thousands: '20:097,792,00' is 20 097 792.00
+    number = _COLON_MILLIONS_RE.sub(r"\1.\2", number)
     whole, _, dec = number.partition(",")
     if not dec and re.search(r"\.\d{1,2}$", whole) and not re.search(r"\.\d{3}$", whole):
         whole, _, dec = whole.rpartition(".")
@@ -310,7 +315,10 @@ _MATRICULA_CUE_RE = re.compile(
 _MATRICULA_MVD_RE = re.compile(r"(?<![\w/])(?P<plate>S[A-Z]{2}[ ]?\d{4})(?![\w/])")
 _MATRICULA_NOT = {"SIR"}
 
-_MONEY_NUM = r"\d{1,3}(?:[ ]?[.:][ ]?\d{3})+(?:[ ]?,[ ]?(?:\d{2}|[oO]{2}))?(?!\d)|\d+(?:,(?:\d{1,2}|[oO]{2}))?(?!\d)"
+# First alternative: ':' for the millions with ',' for the thousands ('20:097,792,00'), an old notation that the
+# general form would cut at the first comma.
+_MONEY_NUM = (r"\d{1,3}(?::\d{3})+,\d{3}(?:,(?:\d{2}|[oO]{2}))?(?!\d)"
+              r"|\d{1,3}(?:[ ]?[.:][ ]?\d{3})+(?:[ ]?,[ ]?(?:\d{2}|[oO]{2}))?(?!\d)|\d+(?:,(?:\d{1,2}|[oO]{2}))?(?!\d)")
 _MONTO_RES = [
     re.compile(rf"(?P<cur>U\$S|US\$|USD|(?<![A-Za-z])\$|€)[ ]?(?P<num>{_MONEY_NUM})"),
     re.compile(rf"(?<![\w.])(?P<cur>U\.?R\.?|U\.?I\.?)\)?[ ]+(?P<num>{_MONEY_NUM})"),
@@ -417,7 +425,7 @@ _TABLE_ROW_RE = re.compile(
     re.M,
 )
 _PLACE_BEFORE_RE = re.compile(
-    r"(?i:\b(?:calles?|avenida|avda?|bvar|bulevar|camino|cno|rambla|plaza|plazoleta|parque|pasaje"
+    r"(?i:\b(?:calles?|avenidas?|avdas?|avd|av|bvar|bv|bulevar|camino|cno|ramblas?|rbla|plaza|plazoleta|parque|pasaje"
     r"|ruta|esquina|esq|hospital|escuela|liceo|policl[ií]nica|teatro|sala|estadio|senda|espacio"
     r"|continuaci[oó]n|monumento|biblioteca|museo|barrio|complejo)\b\.?[^,;()]{0,30}$)"
 )

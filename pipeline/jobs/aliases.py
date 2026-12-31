@@ -20,6 +20,9 @@ such variants, conservatively and only on hard evidence, in this order:
 4. 'sufijo'   an organization and the same name with a legal suffix (SA, SAS, SRL, LTDA), when
               exactly one suffixed form exists. Also 'X S', what is left of 'X S.A.' when the
               source breaks the suffix.
+5. 'espacios' two organizations whose names differ only in where the spaces are ('RYK INGENIEROS SRL' and
+              'R Y K INGENIEROS SRL', an acronym written 'ABC' and 'A B C'), with the same legal suffix or none.
+              Not when a removed space would join two digits.
 
 There is no fuzzy matching anywhere: every link is an exact identifier or an exact word
 subsequence backed by a second piece of evidence.
@@ -55,7 +58,7 @@ from pipeline.transforms.entity_extractor import IMM_RUT, norm_persona
 from pipeline.transforms.html_parser import SIGNER_SEP
 from pipeline.transforms.normalize import norm
 
-METHODS = ("ci", "rut", "firmante", "sufijo")
+METHODS = ("ci", "rut", "firmante", "sufijo", "espacios")
 LEGAL_SUFFIXES = ("SA", "SAS", "SRL", "LTDA")       # the canonical forms written by norm_org
 _NAME_PARTICLES = frozenset({"DE", "DEL", "LA", "LAS", "LOS", "DA", "DI", "DOS", "Y"})
 # Words that do not tell two offices apart: 'Director General del Departamento de Cultura' and
@@ -232,6 +235,20 @@ def _suffix_links(conn, skipped: Counter) -> list[Link]:
     return links
 
 
+_DIGITS_APART_RE = re.compile(r"\d \d")
+
+
+def _spacing_links(conn) -> list[Link]:
+    """Same letters and digits in the same order, same legal suffix (or none): only the spacing differs."""
+    forms: dict[tuple[str, str | None], list[int]] = defaultdict(list)
+    for row in conn.execute("select id, valor_norm from entities where tipo = 'organizacion' order by id"):
+        stem, suffix = split_suffix(row["valor_norm"])
+        if len(stem.replace(" ", "")) >= 3 and not _DIGITS_APART_RE.search(stem):
+            forms[(stem.replace(" ", ""), suffix)].append(row["id"])
+    return [Link(ids[0], other, "espacios", "mismo nombre con otro espaciado")
+            for ids in forms.values() if len(ids) > 1 for other in ids[1:]]
+
+
 # ---------------------------------------------------------------- groups
 
 def build_links(conn) -> tuple[list[Link], Counter]:
@@ -245,6 +262,7 @@ def build_links(conn) -> tuple[list[Link], Counter]:
     links += _shared_identifier(conn, "organizacion", "rut", "rut", "RUT", names, skipped)
     links += _signer_links(conn, names, skipped)
     links += _suffix_links(conn, skipped)
+    links += _spacing_links(conn)
     return links, skipped
 
 
