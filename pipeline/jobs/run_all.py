@@ -1,4 +1,4 @@
-"""`reso run`: crawl -> parse -> entities -> aliases -> embed, in order. Each stage is idempotent."""
+"""`reso run`: crawl -> parse -> entities -> aliases -> facts -> embed -> classify, in order. Each stage is idempotent."""
 
 
 def register(subparsers):
@@ -20,9 +20,9 @@ def run(args) -> int:
         crawl += ["--to", args.date_to]
     if args.limit:
         crawl += ["--limit", str(args.limit)]
-    stages = [crawl, ["parse"], ["entities"], ["aliases"]]
+    stages = [crawl, ["parse"], ["entities"], ["aliases"], ["facts"]]
     if not args.skip_embed:
-        stages.append(["embed"])
+        stages += [["embed"], ["classify"]]   # classify confirms with embedding neighbours
     for argv in stages:
         print(f"== reso {' '.join(argv)}", flush=True)
         code = main(argv)

@@ -17,7 +17,7 @@ Lotus Domino "gestar" site, ISO-8859-1 HTML.
 
 ```bash
 uv sync
-uv run reso run --from 2026-12-21 --to 2026-12-29     # crawl -> parse -> entities -> embed
+uv run reso run --from 2026-12-21 --to 2026-12-29     # crawl -> parse -> entities -> aliases -> facts -> embed -> classify
 uv run reso search "permisos para taxis" --depto MOVILIDAD
 uv run reso topics
 uv run reso entity "nombre o empresa"
@@ -37,7 +37,9 @@ Data lives in `data/` (gitignored): `data/raw/YYYY/MM/<unid>.html`, `data/resolu
 | Parse | `reso parse` | raw HTML | `resoluciones` (+ FTS) |
 | Entities | `reso entities` | `resoluciones.texto` | `entities` (+ trigram name index), `resolucion_entities`, `entity_extractions` |
 | Aliases | `reso aliases` | `entities`, `resolucion_entities`, `resoluciones.firmante` | `entity_aliases` |
+| Facts | `reso facts` | `resoluciones` | `actos`, `acto_urbanismo`, `multas_transito`, `v_*` views |
 | Embed | `reso embed` | `resoluciones` | `chunks`, `chunks_vec` |
+| Classify | `reso classify` | `actos`, embeddings | `cls_labels` |
 | Search | `reso search / topics / entity / related / stats` | all | nothing |
 
 Every stage is idempotent, resumable, and logs a row to `pipeline_runs`.
@@ -53,6 +55,22 @@ Data quality, applied on the way in:
 - Schema changes are additive and applied by `pipeline/db.py` on connect; stored derived
   columns are refreshed in small batches by the parse and entities jobs.
 Schema: `pipeline/sql/schema.sql`. Settings and env overrides: `pipeline/config/settings.py`.
+
+## Asking questions
+
+| Way in | Command | Doc |
+|---|---|---|
+| SQL | `reso sql "select ..."` (read-only) | `docs/querying.md` |
+| Tools / MCP | `reso tool`, `reso mcp [--http]` | `docs/querying.md` |
+| Chat | `reso ask "..."`, `reso telegram` | `docs/chatbot.md`, `docs/catalog/` |
+| Web explorer | `reso web` (http://127.0.0.1:8787/) | `docs/web.md` |
+| Alerts | `reso watch`, `reso digest` | `docs/alerts.md` |
+| Catalog replay | `reso eval` | `docs/alerts.md` |
+
+The retrieval loop is `scripts/backfill.sh [START_YEAR] [MAX_GB]`: it walks months backwards, runs
+every stage, and then keeps the recent days fresh. It waits when the site's bot protection answers.
+
+Roadmap: `docs/plan.md`. Deployment study (not executed): `docs/deploy-spider1.md`.
 
 ## Privacy
 
