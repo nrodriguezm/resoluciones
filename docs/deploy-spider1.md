@@ -15,7 +15,11 @@ in this document (MCP server, gateway, Telegram) is still a study and has not be
 Also installed (2026-12-31): `resoluciones-mcp`, the query tools over MCP with a bearer token, C.I.
 masking and a result cap (`docs/querying.md`). It is published on spider1's loopback only
 (`127.0.0.1:8791`); the token is in `~/resoluciones/deploy/spider1/.env` on the host. The chat bot is
-hosted elsewhere (omnius on Cloud Run) and will reach it through a tunnel that does not exist yet.
+hosted elsewhere (omnius on Cloud Run) and reaches it through a Tailscale Funnel on the host
+(`sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8791`; off with `--https=8443 off`), at
+`https://<spider1 tailnet name>:8443/mcp`. Checked from outside the tailnet on 2026-12-31: 401
+without the token, 200 with it, no redirect. Port 443 of that name is a tailnet-only serve for the
+gateway and was left as it is.
 
 Both containers are in a separate compose project and do not touch the `openclaw-resoluciones` gateway stack.
 The copy of the data on the workstation is a frozen snapshot from the moment of the move; **do not
