@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Resoluciones de la Intendencia de Montevideo</h1>
+{% if schema.error %}
+<div class="box warn"><strong>No hay base de datos.</strong> {{ schema.error.message }}. Ejecutar <code>uv run reso run</code> primero.</div>
+{% else %}
+<form class="search big" action="/buscar" method="get" role="search">
+  <label for="q" class="sr">Buscar en las resoluciones</label>
+  <input id="q" name="q" type="search" placeholder="Buscar por tema, palabras, número, empresa…" autofocus>
+  <button type="submit">Buscar</button>
+</form>
+
+<section class="tiles">
+  <div class="tile"><span class="k">Resoluciones con texto</span><span class="v">{{ schema.resoluciones.count|num }}</span></div>
+  <div class="tile"><span class="k">Desde</span><span class="v">{{ schema.resoluciones.fecha_min or '—' }}</span></div>
+  <div class="tile"><span class="k">Hasta</span><span class="v">{{ schema.resoluciones.fecha_max or '—' }}</span></div>
+  <div class="tile"><span class="k">Con índice semántico</span><span class="v">{{ schema.semantic_index.resoluciones_embedded|num }}</span></div>
+</section>
+
+<section>
+<h2>Cobertura por mes</h2>
+<p class="muted">Fecha de aprobación. Un mes es <strong>completo</strong> cuando todas las resoluciones listadas en los índices diarios
+ya recorridos fueron descargadas y parseadas; <strong>parcial</strong> cuando falta descargar o parsear alguna. Un mes que no aparece no fue recorrido:
+cualquier conteo de la aplicación vale solo para lo que figura aquí.</p>
+{% if months %}
+<figure>{{ chart }}<figcaption>Resoluciones parseadas por mes de aprobación (* = mes parcial).</figcaption></figure>
+<div class="scroll"><table>
+  <thead><tr><th>Mes</th><th class="n">Listadas</th><th class="n">Descargadas</th><th class="n">Parseadas</th><th class="n">Días con resoluciones</th><th>Rango</th><th>Estado</th></tr></thead>
+  <tbody>
+  {% for m in months %}
+  <tr><td><a href="/buscar?{{ qs(desde=m.mes ~ '-01', hasta=m.mes ~ '-31') }}">{{ m.mes }}</a></td>
+      <td class="n">{{ m.listadas|num }}</td><td class="n">{{ m.descargadas|num }}</td><td class="n">{{ m.parseadas|num }}</td>
+      <td class="n">{{ m.dias_con_resoluciones }}</td><td>{{ m.desde }} a {{ m.hasta }}</td>
+      <td>{% if m.completo %}<span class="badge ok">✓ completo</span>{% else %}<span class="badge warn">◐ parcial: faltan {{ (m.listadas - m.parseadas)|num }}</span>{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% else %}<p class="empty">Todavía no hay resoluciones descargadas.</p>{% endif %}
+</section>
+
+<section>
+<h2>Explorar</h2>
+<div class="cards">
+  <a class="card" href="/gasto-observado"><h3>Gasto observado</h3><p>Gastos observados por el Tribunal de Cuentas y reiterados: por mes, motivo, departamento y beneficiario.</p><span class="count">{{ by_tipo.get('reiteracion_gasto', 0)|num }} reiteraciones</span></a>
+  <a class="card" href="/adjudicaciones"><h3>Adjudicaciones</h3><p>Empresa, monto, procedimiento y departamento; ordenable por monto.</p><span class="count">{{ by_tipo.get('adjudicacion', 0)|num }} actos</span></a>
+  <a class="card" href="/excepciones"><h3>Excepciones urbanísticas</h3><p>Casos de altura y otros apartamientos, con etapa alcanzada y resultado.</p><span class="count">{{ by_tipo.get('excepcion_urbanistica', 0)|num }} actos</span></a>
+  <a class="card" href="/multas"><h3>Multas de tránsito</h3><p>Búsqueda por matrícula y rankings por año, mes, categoría y artículo.</p><span class="count">{{ by_tipo.get('multas_transito_lote', 0)|num }} listados</span></a>
+  <a class="card" href="/temas"><h3>Temas</h3><p>Árbol de departamentos y temas, y tipos de acto, con conteos.</p></a>
+  <a class="card" href="/entidades"><h3>Entidades</h3><p>Empresas, unidades, expedientes, padrones y normas, por nombre.</p></a>
+  <a class="card" href="/consulta"><h3>Consulta SQL</h3><p>SQL de solo lectura con el esquema y ejemplos; API JSON para otros programas.</p></a>
+  {% if ask_enabled %}<a class="card" href="/preguntar"><h3>Preguntar</h3><p>Pregunta en lenguaje natural al asistente (15 a 30 s).</p></a>{% endif %}
+</div>
+</section>
+
+<section>
+<h2>Filas por tabla</h2>
+<div class="scroll"><table class="narrow">
+  <thead><tr><th>Tabla</th><th class="n">Filas</th></tr></thead>
+  <tbody>{% for name, rows in tables %}<tr><td><code>{{ name }}</code></td><td class="n">{{ rows|num }}</td></tr>{% endfor %}</tbody>
+</table></div>
+</section>
+{% endif %}
+{% endblock %}

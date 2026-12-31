@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, oficial %}
+{% block title %}Multas de tránsito{% endblock %}
+{% block content %}
+<h1>Multas de tránsito</h1>
+<div class="box warn">
+  <strong>Qué son estos datos y qué no son.</strong>
+  <ul>
+    <li>Son las multas que una oficina dejó firmes <em>en bloque</em> en una resolución. La <strong>fecha es la de aprobación de la resolución, no la de la infracción</strong>, que la fuente no publica.</li>
+    <li>Los listados <strong>no traen lugar, conductor, nombre, cédula ni estado de pago</strong>. No se puede geolocalizar ni saber si se pagó.</li>
+    <li><strong>Cobertura actual:</strong>
+      {% if has_data %}{{ total.n_resoluciones }} listados, de {{ cobertura|length }} fecha(s) de resolución: {% for c in cobertura %}{{ c.fecha_resolucion }} ({{ c.listados }} listados, {{ c.filas|num }} filas{% if c.completos != c.listados %}, {{ c.listados - c.completos }} con tabla incompleta{% endif %}){{ '; ' if not loop.last }}{% endfor %}.
+      {% else %}no hay ningún listado de multas descargado.{% endif %}
+      Que una matrícula <strong>no aparezca no significa que no tenga multas</strong>.</li>
+  </ul>
+</div>
+
+<section>
+  <h2>Buscar por matrícula</h2>
+  <form class="filters" action="/multas" method="get">
+    <div class="row">
+      <label>Matrícula <input name="matricula" value="{{ raw }}" placeholder="ABC1234" required pattern="[A-Za-z0-9 \-]{3,12}" autocapitalize="characters"></label>
+      <button type="submit">Buscar</button>
+    </div>
+  </form>
+  {% if lookup is not none %}
+    {% if lookup %}
+    <p><span class="badge ok">exacto</span> <strong>{{ lookup|length }}</strong> fila(s) para la matrícula <strong>{{ plate }}</strong> en los listados descargados.</p>
+    <div class="scroll"><table>
+      <thead><tr><th>Resolución</th><th>Fecha de la resolución</th><th>Artículo</th><th>Descripción</th><th>Categoría</th><th class="n">UR</th><th>Descargos</th><th>Fila</th><th></th></tr></thead>
+      <tbody>{% for m in lookup %}<tr><td>{{ reso_link(m.numero, m.resolucion_id) }}</td><td>{{ m.fecha_resolucion }}</td><td>{{ m.articulo or '—' }}</td><td>{{ m.descripcion }}</td>
+        <td>{{ m.categoria }}{% if m.banda_velocidad %} ({{ m.banda_velocidad }}){% endif %}</td><td class="n">{% if m.monto_ur is none %}<span title="25% de la patente anual, no impreso">s/d</span>{% else %}{{ m.monto_ur|num }}{% endif %}</td>
+        <td>{{ m.descargos or '—' }}</td><td>{{ m.fila }}</td><td>{{ oficial(m.source_url) }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    {% else %}
+    <p class="empty">La matrícula <strong>{{ plate or raw }}</strong> no figura en los listados descargados. Eso <strong>no</strong> quiere decir que no tenga multas: solo están las fechas indicadas arriba.</p>
+    {% endif %}
+  {% endif %}
+</section>
+
+{% if has_data %}
+<section>
+  <h2>Totales</h2>
+  <div class="tiles">
+    <div class="tile"><span class="k">Multas</span><span class="v">{{ total.n_multas|num }}</span></div>
+    <div class="tile"><span class="k">Matrículas distintas</span><span class="v">{{ total.n_matriculas|num }}</span></div>
+    <div class="tile"><span class="k">Total impreso</span><span class="v">{{ total.total_ur|num }} UR</span></div>
+    <div class="tile"><span class="k">Sin monto (patente)</span><span class="v">{{ total.n_sin_monto|num }}</span></div>
+  </div>
+  <div class="scroll"><table>
+    <thead><tr><th>Nivel</th><th>Período de la resolución</th><th class="n">Multas</th><th class="n">Matrículas</th><th class="n">Listados</th><th class="n">Total UR</th><th class="n">Sin monto</th></tr></thead>
+    <tbody>{% for r in totales %}<tr><td>{{ r.nivel }}</td><td>{{ r.periodo_resolucion }}</td><td class="n">{{ r.n_multas|num }}</td><td class="n">{{ r.n_matriculas|num }}</td><td class="n">{{ r.n_resoluciones }}</td><td class="n">{{ r.total_ur|num }}</td><td class="n">{{ r.n_sin_monto|num }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+
+<div class="cols">
+<section>
+  <h2>Por año de la resolución</h2>
+  <figure>{{ chart_anio }}</figure>
+  <div class="scroll"><table><thead><tr><th>Año</th><th>Puesto</th><th>Categoría</th><th class="n">Multas</th><th class="n">Matrículas</th><th class="n">Total UR</th></tr></thead>
+  <tbody>{% for r in anual %}<tr><td>{{ r.anio_resolucion }}</td><td>{{ r.puesto }}</td><td>{{ r.categoria }}</td><td class="n">{{ r.n_multas|num }}</td><td class="n">{{ r.n_matriculas|num }}</td><td class="n">{{ r.total_ur|num }}</td></tr>{% endfor %}</tbody></table></div>
+</section>
+<section>
+  <h2>Por mes de la resolución</h2>
+  <figure>{{ chart_mes }}</figure>
+  <div class="scroll"><table><thead><tr><th>Mes</th><th>Puesto</th><th>Categoría</th><th class="n">Multas</th><th class="n">Matrículas</th><th class="n">Total UR</th></tr></thead>
+  <tbody>{% for r in mensual %}<tr><td>{{ r.mes_resolucion }}</td><td>{{ r.puesto }}</td><td>{{ r.categoria }}</td><td class="n">{{ r.n_multas|num }}</td><td class="n">{{ r.n_matriculas|num }}</td><td class="n">{{ r.total_ur|num }}</td></tr>{% endfor %}</tbody></table></div>
+</section>
+</div>
+{% if cobertura|length < 2 %}<p class="muted">Con una sola fecha de listados, los rankings por año y por mes muestran el mismo día: no son una serie.</p>{% endif %}
+
+<div class="cols">
+<section>
+  <h2>Por categoría</h2>
+  <figure>{{ chart_cat }}</figure>
+  <details><summary>Ver como tabla</summary><table class="narrow"><thead><tr><th>Categoría</th><th class="n">Multas</th><th class="n">Total UR</th><th class="n">Artículos</th></tr></thead>
+  <tbody>{% for r in categorias %}<tr><td>{{ r.categoria }}</td><td class="n">{{ r.n_multas|num }}</td><td class="n">{{ r.total_ur|num }}</td><td class="n">{{ r.articulos }}</td></tr>{% endfor %}</tbody></table></details>
+</section>
+<section>
+  <h2>Por artículo (20 más frecuentes)</h2>
+  <figure>{{ chart_art }}</figure>
+  <details><summary>Ver como tabla</summary><div class="scroll"><table><thead><tr><th>Artículo</th><th>Descripción</th><th>Categoría</th><th class="n">Multas</th><th class="n">Matrículas</th><th class="n">Total UR</th><th class="n">UR mín–máx</th></tr></thead>
+  <tbody>{% for r in articulos %}<tr><td>{{ r.articulo or '—' }}</td><td>{{ r.descripcion }}</td><td>{{ r.categoria }}{% if r.banda_velocidad %} ({{ r.banda_velocidad }}){% endif %}</td><td class="n">{{ r.n_multas|num }}</td><td class="n">{{ r.n_matriculas|num }}</td><td class="n">{{ r.total_ur|num }}</td><td class="n">{{ r.ur_min|num }}–{{ r.ur_max|num }}</td></tr>{% endfor %}</tbody></table></div></details>
+</section>
+</div>
+
+<section>
+  <h2>Matrículas con más multas</h2>
+  <p class="muted">Solo dentro de los listados descargados. Una matrícula identifica un vehículo, no a una persona: aquí nunca se cruza con nombres.</p>
+  <div class="cols">
+  <figure>{{ chart_top }}</figure>
+  <div class="scroll"><table><thead><tr><th>Puesto</th><th>Matrícula</th><th class="n">Multas</th><th class="n">Listados</th><th class="n">Total UR</th><th>Categorías</th></tr></thead>
+  <tbody>{% for r in top %}<tr><td>{{ r.puesto }}</td><td><a href="/multas?{{ qs(matricula=r.matricula) }}">{{ r.matricula }}</a></td><td class="n">{{ r.n_multas }}</td><td class="n">{{ r.n_resoluciones }}</td><td class="n">{{ r.total_ur|num }}</td><td>{{ r.categorias }}</td></tr>{% endfor %}</tbody></table></div>
+  </div>
+</section>
+{% else %}
+<p class="empty">No hay listados de multas para este período: los rankings aparecerán cuando el crawl encuentre resoluciones con listados de multas.</p>
+{% endif %}
+{% endblock %}

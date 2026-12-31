@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, oficial, badge %}
+{% block title %}{{ e.nombre }}{% endblock %}
+{% block content %}
+<p class="crumbs">{{ TIPO_LABELS.get(e.tipo, e.tipo) }}</p>
+<h1>{{ e.nombre }}</h1>
+<p><span class="badge ok">exacto</span> <strong>{{ found.total|num }}</strong> resoluciones la mencionan en lo descargado{% if found.truncated %} (se muestran las {{ found.returned }} más nuevas){% endif %}.
+<span class="muted">Las entidades se extraen con reglas conservadoras: puede haber menciones en el texto que no figuren aquí; conviene cruzar con la <a href="/buscar?{{ qs(q='"' ~ e.nombre ~ '"', modo='keyword') }}">búsqueda de texto</a>.</span></p>
+{% if e.tipo == 'matricula' %}<p><a href="/multas?{{ qs(matricula=e.valor_norm) }}">Ver las multas de tránsito de esta matrícula</a></p>{% endif %}
+{% if variantes %}<p class="muted">También aparece como: {% for v in variantes %}{{ v.nombre }}{{ ', ' if not loop.last }}{% endfor %}.</p>{% endif %}
+
+{% if actor and actor.resumen %}
+<section>
+  <h2>Actos sobre este actor</h2>
+  <p class="muted">{{ ACTOR_TIPOS.get(actor.tipo, actor.tipo)|capitalize }}{% if actor.rut %} · RUT {{ actor.rut }}{% endif %}{% if actor.n_variantes > 1 %} · {{ actor.n_variantes }} formas del nombre reunidas{% endif %}.
+  <strong>{{ actor.actos_total|num }}</strong> actos clasificados lo tienen como parte, bajo cualquiera de sus grafías.</p>
+  <div class="scroll"><table class="narrow"><thead><tr><th>Grupo</th><th>En calidad de</th><th>Moneda</th><th class="n">Actos</th><th class="n">Total</th><th>Primero</th><th>Último</th></tr></thead>
+  <tbody>{% for g in actor.resumen %}<tr><td>{{ ACTOR_GRUPOS.get(g.grupo, g.grupo) }}</td><td>{{ g.rol }}</td><td>{{ g.moneda or 'sin monto' }}</td><td class="n">{{ g.n_actos|num }}</td><td class="n">{{ g.total|num if g.total is not none else '' }}</td><td>{{ g.primera_fecha }}</td><td>{{ g.ultima_fecha }}</td></tr>{% endfor %}</tbody></table></div>
+  <p class="muted small">Un acto es una resolución clasificada por reglas (<a href="/consulta?{{ qs(sql='select grupo, rol, tipo_acto, subtipo, resultado, monto, moneda, fecha, numero, source_url from v_actor_actos where actor_id = ' ~ actor.actor_id ~ ' order by fecha desc') }}">ver los actos</a>). Los totales son por moneda y no se suman entre sí; la misma compra puede resolverse varias veces (adjudicación, pago, reiteración). No incluye actos de personal ni multas de tránsito por matrícula.</p>
+</section>
+{% endif %}
+
+<div class="cols">
+<section>
+  <h2>Roles</h2>
+  {% if roles %}<table class="narrow"><thead><tr><th>Rol</th><th class="n">Resoluciones (de las mostradas)</th></tr></thead>
+  <tbody>{% for rol, n in roles %}<tr><td>{{ rol }}</td><td class="n">{{ n }}</td></tr>{% endfor %}</tbody></table>
+  {% else %}<p class="empty">Sin roles registrados.</p>{% endif %}
+</section>
+<section>
+  <h2>Entidades relacionadas</h2>
+  {% if related %}
+  <div class="scroll"><table><thead><tr><th>Entidad</th><th>Tipo</th><th class="n">En común</th><th class="n">Sus resoluciones</th><th class="n">Lift</th></tr></thead>
+  <tbody>{% for x in related %}<tr><td><a href="/entidad/{{ x.id }}">{{ x.nombre }}</a></td><td>{{ x.tipo }}</td><td class="n">{{ x.compartidas }}</td><td class="n">{{ x.resoluciones }}</td><td class="n">{{ x.lift|num }}</td></tr>{% endfor %}</tbody></table></div>
+  <p class="muted small">«Lift»: cuántas veces más aparecen juntas que si fueran independientes. Con pocas semanas de datos destaca plantillas y alias antes que relaciones reales.</p>
+  {% else %}<p class="empty">No hay entidades asociadas más allá del azar en lo descargado.</p>{% endif %}
+</section>
+</div>
+
+<section>
+  <h2>Resoluciones</h2>
+  {% if found.resoluciones %}
+  <ol class="results compact">
+  {% for r in found.resoluciones %}
+    <li><div class="head">{{ reso_link(r.numero, r.id) }} <span class="muted">· {{ r.fecha }} · {{ r.departamento }} › {{ r.tema }}</span>
+        {% for rol in r.roles %}{{ badge(rol, 'soft') }}{% endfor %}</div>
+      <div class="resumen">{{ r.resumen }}</div>
+      {% if r.contexto %}<div class="snip">… {{ r.contexto }} …</div>{% endif %}
+      <div class="links">{{ oficial(r.source_url) }}</div></li>
+  {% endfor %}
+  </ol>
+  {% else %}<p class="empty">Ninguna resolución descargada menciona esta entidad.</p>{% endif %}
+</section>
+{% endblock %}

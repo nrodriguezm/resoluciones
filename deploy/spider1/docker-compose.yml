@@ -1,0 +1,44 @@
+# Retrieval worker on spider1: backfill to START_YEAR, then keep recent days fresh forever.
+# Its own compose project; it does not touch the openclaw-resoluciones gateway stack.
+#   docker compose -f deploy/spider1/docker-compose.yml up -d --build
+# Only ONE crawler may run against the site: stop any other loop before starting this one.
+name: resoluciones
+services:
+  reso-loop:
+    build: ../..
+    image: resoluciones:local
+    container_name: resoluciones-loop
+    user: "${RESO_UID:-1000}:${RESO_GID:-1000}"
+    command: ["scripts/backfill.sh", "${RESO_START_YEAR:-2022}", "${RESO_MAX_GB:-50}"]
+    environment:
+      RESO_REQUEST_DELAY: "${RESO_REQUEST_DELAY:-2.5}"
+    volumes:
+      - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}:/data
+    cpus: 8          # the host is shared; embedding would otherwise take every core
+    init: true
+    restart: unless-stopped
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+  # Query tools over MCP (streamable HTTP) for the chat bot. Published on spider1's loopback
+  # only; a tunnel carries it to the bot. Needs deploy/spider1/.env (never committed) with
+  #   RESO_MCP_TOKEN=<32+ random characters>      RESO_MCP_ALLOWED_HOSTS=<tunnel hostname>
+  reso-mcp:
+    image: resoluciones:local
+    container_name: resoluciones-mcp
+    user: "${RESO_UID:-1000}:${RESO_GID:-1000}"
+    command: ["uv", "run", "reso", "mcp", "--http", "0.0.0.0:8765"]
+    environment:
+      RESO_MCP_TOKEN: "${RESO_MCP_TOKEN:?set RESO_MCP_TOKEN in deploy/spider1/.env}"
+      RESO_MCP_ALLOWED_HOSTS: "reso-mcp,${RESO_MCP_ALLOWED_HOSTS:-}"
+      # The bot cuts tool results at 60,000 characters: answer with the explicit error before that.
+      RESO_MCP_MAX_RESULT_CHARS: "${RESO_MCP_MAX_RESULT_CHARS:-60000}"
+    volumes:
+      - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}:/data
+    ports:
+      - "127.0.0.1:${RESO_MCP_PORT:-8791}:8765"
+    cpus: 4
+    init: true
+    restart: unless-stopped
+    logging:
+      options: {max-size: "10m", max-file: "3"}

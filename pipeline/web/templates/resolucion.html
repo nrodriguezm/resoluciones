@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, oficial, badge, entity_link %}
+{% block title %}Resolución {{ r.numero }}{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/buscar?{{ qs(departamento=r.departamento) }}">{{ r.departamento }}</a> › <a href="/buscar?{{ qs(departamento=r.departamento, tema=r.tema) }}">{{ r.tema }}</a></p>
+<h1>Resolución {{ r.numero }}</h1>
+<p class="lead">{{ r.resumen }}</p>
+<p>{{ oficial(r.source_url) }}</p>
+{% if r.note %}<p class="muted">{{ r.note }}</p>{% endif %}
+
+<div class="cols">
+<section>
+  <h2>Datos</h2>
+  <dl class="meta">
+    <dt>Fecha de aprobación</dt><dd>{{ r.fecha or '—' }}</dd>
+    <dt>Expediente</dt><dd>{{ r.expediente or '—' }}</dd>
+    <dt>Departamento</dt><dd>{{ r.departamento or '—' }}</dd>
+    <dt>Tema</dt><dd>{{ r.tema or '—' }}</dd>
+    <dt>Firmante</dt><dd>{{ r.firmante or '—' }}</dd>
+  </dl>
+</section>
+<section>
+  <h2>Hechos estructurados</h2>
+  {% if acto %}
+  <dl class="meta">
+    <dt>Tipo de acto</dt><dd><a href="/buscar?{{ qs(tipo_acto=acto.tipo_acto) }}">{{ acto.tipo_acto }}</a>{% if acto.subtipo %} · {{ acto.subtipo }}{% endif %}</dd>
+    <dt>Resultado</dt><dd>{{ acto.resultado }}</dd>
+    <dt>Etapa</dt><dd>{{ ETAPAS.get(acto.etapa, acto.etapa) }}</dd>
+    <dt>Órgano emisor</dt><dd>{{ acto.organo_nombre or acto.organo_emisor }}</dd>
+    {% if acto.monto is not none %}<dt>Monto</dt><dd>{{ acto.moneda }} {{ acto.monto|num }}</dd>{% endif %}
+    {% if acto.beneficiario_nombre %}<dt>Beneficiario / parte</dt><dd>{{ entity_link(acto.beneficiario_entity_id, acto.beneficiario_nombre) }}</dd>{% endif %}
+    {% if acto.licitacion %}<dt>Licitación / compra</dt><dd>{{ acto.licitacion }}</dd>{% endif %}
+    {% if acto.decreto_numero %}<dt>Decreto</dt><dd>{{ acto.decreto_numero }}</dd>{% endif %}
+    {% if acto.resolucion_origen %}<dt>Resolución de origen</dt><dd>{{ reso_link(acto.resolucion_origen) }}</dd>{% endif %}
+    {% if acto.n_personas %}<dt>Personas alcanzadas</dt><dd>{{ acto.n_personas }}</dd>{% endif %}
+    <dt>Confianza de la clasificación</dt><dd>{{ acto.confianza }} <span class="muted small">(por reglas, sin modelo)</span></dd>
+  </dl>
+  {% if urb %}
+  <h3>Urbanismo</h3>
+  <dl class="meta">
+    <dt>Tipo de modificación</dt><dd>{{ urb.tipo_modificacion or '—' }}</dd>
+    <dt>Supera la altura</dt><dd>{{ 'sí' if urb.supera_altura else 'no consta' }}</dd>
+    <dt>Altura reglamentaria</dt><dd>{% if urb.altura_reglamentaria_m is not none %}{{ urb.altura_reglamentaria_m|num }} m{% else %}no consta en el texto{% endif %}</dd>
+    <dt>Altura propuesta</dt><dd>{% if urb.altura_propuesta_m is not none %}{{ urb.altura_propuesta_m|num }} m{% else %}no consta en el texto{% endif %}</dd>
+    {% if urb.niveles %}<dt>Niveles</dt><dd>{{ urb.niveles }}</dd>{% endif %}
+    <dt>Padrones</dt><dd>{{ urb.padrones or '—' }}</dd>
+    {% if urb.precio_compensatorio is not none %}<dt>Precio compensatorio</dt><dd>UI {{ urb.precio_compensatorio|num }}</dd>{% endif %}
+    {% if urb.exoneracion_pct is not none %}<dt>Exoneración</dt><dd>{{ urb.exoneracion_pct|num }} %</dd>{% endif %}
+    {% if urb.notes %}<dt>Otros apartamientos</dt><dd>{{ urb.notes }}</dd>{% endif %}
+  </dl>
+  {% endif %}
+  {% if caso %}
+  <h3>Mismo caso</h3>
+  <ul class="plain">{% for c in caso %}<li>{{ reso_link(c.numero, c.id) }} · {{ c.fecha }} · {{ c.tipo_acto }} · {{ ETAPAS.get(c.etapa, c.etapa) }} · {{ c.resultado }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if n_multas %}<p>Este listado contiene <strong>{{ n_multas|num }}</strong> multas de tránsito: ver <a href="/multas">Multas de tránsito</a>.</p>{% endif %}
+  {% else %}<p class="empty">Esta resolución todavía no fue clasificada (<code>reso facts</code>).</p>{% endif %}
+</section>
+</div>
+
+<section>
+  <h2>Entidades mencionadas</h2>
+  {% if groups %}
+  {% for g in groups %}
+  <h3>{{ g.label }} <span class="muted small">({{ g.total }})</span></h3>
+  <ul class="chips">
+    {% for e in g['items'] %}<li><a href="/entidad/{{ e.id }}">{{ e.nombre }}</a>{% if e.roles %} <span class="muted small">{{ e.roles|join(', ') }}</span>{% endif %}</li>{% endfor %}
+    {% if g.total > g['items']|length %}<li class="muted">y {{ g.total - g['items']|length }} más</li>{% endif %}
+  </ul>
+  {% endfor %}
+  {% else %}<p class="empty">No se extrajeron entidades de esta resolución.</p>{% endif %}
+  {% if n_ci %}<p class="muted small">{{ n_ci }} número(s) de cédula detectados y ocultados.</p>{% endif %}
+</section>
+
+<section>
+  <h2>Resoluciones relacionadas</h2>
+  {% if related %}
+  <ul class="results compact">
+  {% for x in related %}
+    <li><div class="head">{{ reso_link(x.numero, x.id) }} <span class="muted">· {{ x.fecha }} · {{ x.tema }}</span></div>
+      <div class="resumen">{{ x.resumen }}</div>
+      <div class="muted small">Por qué:
+        {% if x.why.shared_entities %}comparten {% for e in x.why.shared_entities %}{{ e.nombre }} ({{ e.tipo }}{% if e.vinculo and e.vinculo != 'mención compartida' %}, {{ e.vinculo }}{% endif %}){{ ', ' if not loop.last }}{% endfor %}{% endif %}
+        {% if x.why.similarity %}{{ '; ' if x.why.shared_entities }}similitud de texto {{ x.why.similarity }}{% endif %}
+        {% for k, v in x.why.items() if k not in ('shared_entities', 'similarity') and v %}; {{ k }}: {{ v }}{% endfor %}
+      </div></li>
+  {% endfor %}
+  </ul>
+  {% else %}<p class="empty">No se encontraron resoluciones relacionadas en lo descargado.</p>{% endif %}
+</section>
+
+<section>
+  <h2>Texto completo</h2>
+  {% if r.texto_truncated %}<p class="muted">Texto cortado a {{ r.texto|length|num }} de {{ r.texto_chars|num }} caracteres; el resto está en el sitio oficial.</p>{% endif %}
+  <div class="texto">{{ texto }}</div>
+  <p>{{ oficial(r.source_url) }}</p>
+</section>
+{% endblock %}

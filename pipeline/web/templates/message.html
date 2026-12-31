@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<h1>{{ title }}</h1>
+<p>{{ message }}</p>
+{% if candidates %}
+<ul>{% for c in candidates %}<li>{{ reso_link(c.numero, c.id) }} · {{ c.fecha }} · {{ c.resumen }}</li>{% endfor %}</ul>
+{% endif %}
+<p><a href="/buscar">Ir a la búsqueda</a></p>
+{% endblock %}

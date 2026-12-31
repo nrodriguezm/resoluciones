@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Preguntar{% endblock %}
+{% block content %}
+<h1>Preguntar al asistente</h1>
+{% if ask_enabled %}
+<p class="muted">La pregunta se envía a un modelo de lenguaje (el motor configurado en <code>pipeline/chat</code>), que consulta esta base con las mismas herramientas.
+<strong>A diferencia del resto de la aplicación, esto sí sale de esta máquina.</strong> Tarda entre 15 y 30 segundos.</p>
+<form id="ask-form" class="filters">
+  <label for="ask-q">Pregunta</label>
+  <textarea id="ask-q" rows="3" required placeholder="¿Cuántas reiteraciones de gasto hubo en diciembre y por qué motivo?"></textarea>
+  <div class="row"><button type="submit" id="ask-btn">Preguntar</button> <span id="ask-wait" class="spinner" hidden>Consultando… <span id="ask-secs">0</span> s</span></div>
+</form>
+<div id="ask-error" class="box error" hidden></div>
+<div id="ask-answer" class="texto" hidden></div>
+<details id="ask-tools" class="calc" hidden><summary>Cómo se calculó</summary><ol id="ask-tools-list"></ol></details>
+{% else %}
+<p class="empty">Desactivado. Para habilitarlo, iniciar con <code>RESO_WEB_ASK=1 uv run reso web</code>. Las preguntas se envían a un modelo de lenguaje externo.</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}{% if ask_enabled %}<script src="/static/ask.js"></script>{% endif %}{% endblock %}

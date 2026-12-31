@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "resoluciones": {
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/resoluciones", "reso", "mcp"]
+    }
+  }
+}

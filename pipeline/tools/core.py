@@ -1,0 +1,1549 @@
+"""Query tools shared by the CLI, the MCP server and any chat agent.
+
+Every tool is a plain function taking and returning JSON-serializable values, and is listed in
+TOOLS with a description and a JSON schema written for a language model. `call_tool(name,
+arguments)` is the single entry point: it validates the arguments, runs the tool and turns any
+failure into `{"error": {"type", "message", "hint"}}` so a model can correct itself.
+
+Nothing here writes. Each call opens its own read-only connection (`file:...?mode=ro`), which
+is cheap and makes the tools safe to call from any thread while the crawler keeps writing.
+`sql_query` adds an authorizer, `pragma query_only`, a time limit and output caps on top.
+
+Three query styles:
+- logic: `sql_query`, `count_resoluciones`, `list_topics` (exact counts and aggregations)
+- text: `search_resoluciones` mode 'keyword', `count_resoluciones` with a query (FTS5)
+- semantic: `search_resoluciones` mode 'semantic' / 'hybrid' (vectors)
+"""
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import os
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import quote
+
+import sqlite_vec
+
+from pipeline.config import settings
+from pipeline.search import query as q
+from pipeline.transforms import embedder as embedder_mod
+
+SQL_TIMEOUT_SECONDS = float(os.getenv("RESO_SQL_TIMEOUT", "10"))
+SQL_MAX_ROWS = 200            # default row cap of sql_query
+SQL_MAX_ROWS_HARD = 2000      # the most a caller may ask for
+SQL_MAX_CELL_CHARS = 2000     # longer text cells are cut
+SQL_MAX_VALUE_BYTES = 5_000_000   # SQLITE_LIMIT_LENGTH: no string/blob larger than this
+SEARCH_MAX_LIMIT = 50
+DEFAULT_MIN_SIMILARITY = 0.6
+SIMILARITY_STEPS = (0.4, 0.5, 0.6, 0.7)
+SCHEMA_CACHE_SECONDS = 60
+CODE_VALUES_MAX = 40          # distinct values listed per code column in describe_schema
+
+
+class ToolError(Exception):
+    """A failure the caller can act on. Becomes {"error": {...}} in call_tool."""
+
+    def __init__(self, type_: str, message: str, hint: str | None = None, **extra):
+        super().__init__(message)
+        self.type = type_
+        self.message = message
+        self.hint = hint
+        self.extra = extra
+
+    def to_dict(self) -> dict:
+        error = {"type": self.type, "message": self.message}
+        if self.hint:
+            error["hint"] = self.hint
+        error.update(self.extra)
+        return {"error": error}
+
+
+# ---------------------------------------------------------------- connections
+
+def _db_path(db_path=None) -> Path:
+    return Path(db_path) if db_path else Path(settings.DB_PATH)
+
+
+def connect_ro(db_path=None) -> sqlite3.Connection:
+    """Read-only connection with sqlite-vec loaded. Never creates or migrates the file."""
+    path = _db_path(db_path)
+    if not path.exists():
+        raise ToolError(
+            "no_database", f"database not found: {path}",
+            "run `reso run` (or `reso crawl` + `reso parse`) first, or set RESO_DB_PATH",
+        )
+    uri = f"file:{quote(str(path.resolve()))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=15, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    conn.execute("pragma busy_timeout = 15000")
+    conn.create_function("reso_norm", 1, q.norm, deterministic=True)
+    return conn
+
+
+# ---------------------------------------------------------------- sql_query
+
+_READ_PRAGMAS = frozenset(
+    "table_info table_xinfo table_list index_list index_info index_xinfo foreign_key_list "
+    "database_list compile_options function_list module_list pragma_list collation_list "
+    "freelist_count".split()
+)
+# data_version is read by FTS5 itself on every MATCH.
+_READ_PRAGMAS_NO_ARG = frozenset({"page_count", "page_size", "data_version"})
+_DENIED_FUNCTIONS = frozenset(
+    "load_extension fts3_tokenizer readfile writefile edit vec_npy_file "
+    "vec_static_blob_from_raw sqlite_compileoption_set".split()
+)
+
+
+def _authorizer(action, arg1, arg2, dbname, source):
+    """Allow reading and nothing else. Anything not listed is denied."""
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        return sqlite3.SQLITE_DENY if (arg2 or "").lower() in _DENIED_FUNCTIONS else sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = (arg1 or "").lower()
+        if name in _READ_PRAGMAS or (name in _READ_PRAGMAS_NO_ARG and arg2 is None):
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _harden(conn: sqlite3.Connection) -> None:
+    conn.execute("pragma query_only = on")
+    conn.execute("pragma trusted_schema = off")
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+    conn.set_authorizer(_authorizer)
+
+
+def _cell(value, max_chars: int) -> tuple[Any, bool]:
+    if isinstance(value, (bytes, memoryview)):
+        return f"<blob {len(value)} bytes>", True
+    if isinstance(value, str) and len(value) > max_chars:
+        return f"{value[:max_chars]} … [+{len(value) - max_chars} chars]", True
+    if isinstance(value, float) and value != value:   # NaN is not JSON
+        return None, False
+    return value, False
+
+
+_SQL_HINT = (
+    "one read-only statement: SELECT, WITH ... SELECT, EXPLAIN QUERY PLAN or a read-only "
+    "PRAGMA such as pragma table_info(resoluciones). Call describe_schema for the tables."
+)
+
+
+def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
+              max_cell_chars: int = SQL_MAX_CELL_CHARS, timeout_s: float | None = None,
+              db_path=None) -> dict:
+    """Run one read-only SQL statement. See TOOLS for the model-facing description."""
+    if not isinstance(sql, str) or not sql.strip():
+        raise ToolError("invalid_arguments", "sql must be a non-empty string", _SQL_HINT)
+    if params is None:
+        params = []
+    if not isinstance(params, (list, tuple, dict)):
+        raise ToolError("invalid_arguments", "params must be a list (for ?) or an object (for :name)")
+    max_rows = max(1, min(int(max_rows), SQL_MAX_ROWS_HARD))
+    timeout_s = SQL_TIMEOUT_SECONDS if timeout_s is None else float(timeout_s)
+
+    conn = connect_ro(db_path)
+    try:
+        _harden(conn)
+        deadline = time.monotonic() + timeout_s
+        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
+        started = time.perf_counter()
+        try:
+            cur = conn.execute(sql, params)
+            if cur.description is None:
+                raise ToolError("not_allowed", "the statement returns no rows; only queries are allowed", _SQL_HINT)
+            columns = [d[0] for d in cur.description]
+            fetched = cur.fetchmany(max_rows + 1)
+        except ToolError:
+            raise
+        except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError) as exc:
+            raise _sql_error(exc, timeout_s, sql=sql, conn=conn, params=params) from None
+        truncated = len(fetched) > max_rows
+        rows, cells_truncated = [], False
+        for row in fetched[:max_rows]:
+            out = []
+            for value in row:
+                value, cut = _cell(value, max_cell_chars)
+                cells_truncated = cells_truncated or cut
+                out.append(value)
+            rows.append(out)
+        result = {
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": truncated,
+            "cells_truncated": cells_truncated,
+            "query_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
+        if truncated:
+            result["note"] = (
+                f"only the first {max_rows} rows are returned and more exist: aggregate "
+                "(count/group by), add a LIMIT with ORDER BY, or raise max_rows"
+            )
+        if not rows:
+            note = _code_column_note(sql)
+            if note:
+                result["note"] = note
+        return result
+    finally:
+        conn.set_progress_handler(None, 0)
+        conn.close()
+
+
+_FTS_OPERAND_HINT = (
+    "the left operand of MATCH must be the FTS table's own name, never an alias, a column or "
+    "`resoluciones`: select count(*) from resoluciones_fts where resoluciones_fts match 'multa'"
+)
+_FTS_CONTEXT_HINT = (
+    "MATCH only works in the WHERE of a query that selects FROM resoluciones_fts (not in the "
+    "SELECT list, a CASE, or against resoluciones / texto). For several conditions use one "
+    "subquery per condition: select sum(r.id in (select rowid from resoluciones_fts where "
+    "resoluciones_fts match 'multa')), sum(r.id in (select rowid from resoluciones_fts where "
+    "resoluciones_fts match 'clausura')) from resoluciones r"
+)
+_FTS_SYNTAX_HINT = (
+    "FTS5 MATCH syntax: words are AND-ed, use OR / NOT / NEAR(a b, 10), \"a phrase\", "
+    "prefix*; put terms containing - / . inside double quotes"
+)
+_FTS_NOT_HINT = (
+    "NOT is a binary operator in FTS5: write `a NOT b`, never `a AND NOT b` or `a OR NOT b`, and "
+    "never start the expression with NOT. Several exclusions: `a NOT (b OR c)`. "
+    "OK: resoluciones_fts match 'multa NOT transito'"
+)
+_FTS_END_HINT = (
+    "the FTS5 expression ends too early: an AND / OR / NOT with nothing after it, an unclosed "
+    "parenthesis or an unclosed double quote"
+)
+_FTS_NEAR_RE = re.compile(r'fts5: syntax error near "(.*)"', re.S)
+# Lowercase codes with underscores, in actos / multas_transito / acto_urbanismo and the views over them.
+_CODE_COLUMNS = (
+    "tipo_acto subtipo etapa etapa_alcanzada resultado motivo procedimiento tipo_recurso decision "
+    "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza "
+    "grupo actor_tipo accion"
+).split()
+_CODE_WRAPPED_RE = re.compile(
+    r"\b(?:reso_norm|upper)\s*\(\s*(?:\w+\.)?(" + "|".join(_CODE_COLUMNS) + r")\s*\)", re.I)
+_CODE_LITERAL_RE = re.compile(
+    r"(?<![\w.(])(?:\w+\.)?\b(" + "|".join(_CODE_COLUMNS) + r")\s*(?:=|==|like|in\s*\()\s*'([^']*)'", re.I)
+
+
+def _code_column_note(sql: str) -> str | None:
+    """For a query that returned nothing: did it compare a code column with free text?"""
+    column = None
+    wrapped = _CODE_WRAPPED_RE.search(sql)
+    if wrapped:
+        column = wrapped.group(1)
+    else:
+        for found in _CODE_LITERAL_RE.finditer(sql):
+            value = found.group(2).replace("%", "")
+            if value != value.lower() or " " in value.strip():
+                column = found.group(1)
+                break
+    if column is None:
+        return None
+    return (
+        f"0 rows. {column.lower()} is a code column: its values are lowercase codes with underscores "
+        "(e.g. 'ruidos_molestos', 'no_hace_lugar'), listed in describe_schema under code_values. "
+        "Compare it literally, without reso_norm() / upper() and without spaces or capitals, e.g. "
+        f"motivo = 'ruidos_molestos'. To see the values: select {column.lower()}, count(*) from <the same "
+        "table or view> group by 1."
+    )
+
+
+def _fts_hint(message: str, text: str) -> str:
+    """The hint for an 'fts5: syntax error near "X"' message; `text` = the query's string values."""
+    found = _FTS_NEAR_RE.search(message)
+    near = found.group(1) if found else None
+    if near is None:
+        return _FTS_SYNTAX_HINT
+    if near.upper() == "NOT":
+        return _FTS_NOT_HINT
+    if near == "":
+        return _FTS_END_HINT
+    if near in ("AND", "OR") or near.isalnum():
+        return _FTS_SYNTAX_HINT
+    # punctuation outside double quotes: name the term of the query that carries it
+    unquoted = re.sub(r'"[^"]*"', " ", text or "")
+    term = re.search(r"[\w]+(?:" + re.escape(near) + r"[\w]*)+", unquoted)
+    example = term.group(0) if term and any(ch.isdigit() or ch.isalpha() for ch in term.group(0)) else "D.2808"
+    return (
+        f"a term with {near!r} or other punctuation (. / - , : º) must go inside double quotes in FTS5. "
+        f"Quote it: \"{example}\", i.e. resoluciones_fts match '\"{example}\"' "
+        "(more: \"925/26\", \"37.912\", \"2026-0513-98-000166\")"
+    )
+
+
+def _fts_column_hint(sql: str, text: str, column: str) -> str | None:
+    """'no such column: 0513' raised by MATCH: an unquoted a-b or a:b inside the FTS expression."""
+    if not re.search(r"\bmatch\b", sql, re.I) or not re.fullmatch(r"\w+", column):
+        return None
+    term = re.search(r"[\w]+(?:[-:][\w]+)*?[-:]" + re.escape(column) + r"(?!\w)(?:[-:][\w]+)*"
+                     r"|(?<!\w)" + re.escape(column) + r"(?:[-:][\w]+)+", re.sub(r'"[^"]*"', " ", text))
+    if term is None:
+        return None
+    return (
+        "in an FTS5 expression - and : are operators (a - b excludes, a: b restricts to column a), so an "
+        f"unquoted term that contains them is read as a column name. Quote it: \"{term.group(0)}\", i.e. "
+        f"resoluciones_fts match '\"{term.group(0)}\"'"
+    )
+
+
+def _query_relations(conn, sql: str) -> list[str]:
+    """Tables and views the query names (views first), by word match against sqlite_master."""
+    words = set(re.findall(r"\w+", sql.lower()))
+    return [
+        row[0] for row in conn.execute(
+            "select name from sqlite_master where type in ('table', 'view') order by type desc, name")
+        if row[0].lower() in words
+    ]
+
+
+def _ambiguous_hint(conn, sql: str | None, column: str) -> str:
+    """For 'ambiguous column name: X': which of the relations in the query have X."""
+    bare = column.split(".")[-1].strip('"`[] ')
+    generic = (f"more than one table or view in the query has a column {bare}: write it with its table "
+               f"name or alias in front, e.g. r.{bare}, everywhere it appears (select, where, group by, order by)")
+    if conn is None or not sql:
+        return generic
+    try:
+        owners = [
+            name for name in _query_relations(conn, sql)
+            if bare.lower() in (row[1].lower() for row in conn.execute(f'pragma table_info("{name}")'))
+        ]
+    except sqlite3.Error:
+        return generic
+    if len(owners) < 2:
+        return generic
+    hint = (f"{bare} exists in {', '.join(owners)}, all named in this query: say which one you mean by "
+            f"writing the table name or its alias in front, e.g. {owners[0]}.{bare}, everywhere it appears "
+            "(select, where, group by, order by)")
+    if "resoluciones_fts" in owners:
+        hint += (". resoluciones_fts shares numero, resumen, tema, texto with resoluciones (MATCH rule 3): select r.numero, "
+                 "r.resumen from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid "
+                 "where resoluciones_fts match 'multa'")
+    return hint
+
+
+_ALIAS_STOP = frozenset(
+    "on where join left right inner outer full cross natural group order limit using union having as select "
+    "window except intersect".split()
+)
+_ALIAS_RE = re.compile(r'\b(?:from|join)\s+"?(\w+)"?(?:\s+(?:as\s+)?(\w+))?|,\s*"?(\w+)"?\s+(?:as\s+)?(\w+)\b|\)\s*(?:as\s+)?(\w+)|\b(\w+)\s+as\s*\(', re.I)
+
+
+def _undefined_alias_hint(conn, sql: str, column: str) -> str | None:
+    """For 'no such column: r.numero' when the query defines no table or alias `r`: say so, and which it does define."""
+    if "." not in column:
+        return None
+    qualifier, bare = (part.strip('"`[] ') for part in column.rsplit(".", 1))
+    relations = {row[0].lower(): row[0] for row in conn.execute(
+        "select name from sqlite_master where type in ('table', 'view')")}
+    defined: dict[str, str] = {}             # qualifier usable in the query -> the relation it stands for ('' unknown)
+    flat = re.sub(r"'(?:[^']|'')*'", "''", sql)
+    for table, alias, table2, alias2, sub_alias, cte in _ALIAS_RE.findall(flat):
+        if cte:
+            defined[cte.lower()] = ""
+        if sub_alias and sub_alias.lower() not in _ALIAS_STOP:
+            defined.setdefault(sub_alias.lower(), "")
+        for name, short in ((table, alias), (table2, alias2)):
+            if not name or name.lower() not in relations and name.lower() not in defined:
+                continue
+            if short and short.lower() not in _ALIAS_STOP:
+                defined[short.lower()] = relations.get(name.lower(), name)
+            else:
+                defined[name.lower()] = relations.get(name.lower(), name)
+    if qualifier.lower() in defined or not defined:
+        return None
+    listed = ", ".join(f"{alias} ({name})" if name and name.lower() != alias else alias for alias, name in defined.items())
+    hint = (f"the alias {qualifier} is not defined in this query: no table or view is named or aliased {qualifier} in its "
+            f"FROM / JOIN. Defined here: {listed}")
+    owners = [alias for alias, name in defined.items() if name and bare.lower() in (
+        row[1].lower() for row in conn.execute(f'pragma table_info("{name}")'))]
+    if "" in defined.values():      # subqueries or CTEs: which scope has the column cannot be told from here
+        pass
+    elif owners:
+        hint += f". {bare} exists in {', '.join(owners)}: write {owners[0]}.{bare}"
+    elif qualifier.lower() == "r":
+        first = next(iter(defined))
+        hint += f". To use resoluciones as r add: join resoluciones r on r.id = {first}.resolucion_id"
+    return hint
+
+
+_COLUMN_HINT_RELATIONS = 3
+
+
+def _column_hint(conn, sql: str, column: str) -> str | None:
+    """For 'no such column': the real columns of the tables / views the query names."""
+    bare = column.split(".")[-1].strip('"`[] ').lower()
+    names = _query_relations(conn, sql)
+    parts = []
+    for name in names[:_COLUMN_HINT_RELATIONS]:
+        columns = [row[1] for row in conn.execute(f'pragma table_info("{name}")')]
+        if not columns or bare in (c.lower() for c in columns):
+            continue
+        close = [c for c in columns if bare in c.lower()]
+        close += [c for c in difflib.get_close_matches(bare, columns, n=3, cutoff=0.7) if c not in close]
+        part = f"{name} has no column {bare}"
+        if close:
+            part += f" (closest: {', '.join(close)})"
+        if name == "actos" and bare in _RESOLUCION_ONLY:
+            part += ("; actos has no numero / fecha / resumen / source_url: select from v_actos, or "
+                     "join resoluciones r on r.id = actos.resolucion_id")
+        parts.append(part + f". Its columns: {', '.join(columns)}")
+    return ". ".join(parts) if parts else None
+
+
+_RESOLUCION_ONLY = frozenset(
+    "numero fecha anio resumen source_url texto expediente departamento tema departamento_norm "
+    "tema_norm firmante".split()
+)
+
+
+def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | None = None,
+               conn=None, params=None) -> ToolError:
+    message = str(exc)
+    low = message.lower()
+    values = params.values() if isinstance(params, dict) else (params or ())
+    # where an FTS expression can be: the string literals of the statement and its text parameters
+    text = " ".join([*re.findall(r"'((?:[^']|'')*)'", sql or ""),
+                     *(value for value in values if isinstance(value, str))])
+    if "interrupted" in low:
+        return ToolError(
+            "timeout", f"query stopped after {timeout_s:g} s",
+            "make it cheaper: filter on fecha/departamento/tema, use resoluciones_fts MATCH "
+            "instead of LIKE over texto, avoid unbounded recursion",
+        )
+    if "not authorized" in low or "authorization denied" in low or "prohibited" in low or "readonly" in low or "read-only" in low \
+            or "too many attached" in low:
+        return ToolError("not_allowed", message, _SQL_HINT)
+    if "one statement at a time" in low:
+        return ToolError("multiple_statements", message, "send a single statement, without ';' in the middle")
+    hint = None
+    if "fts5: syntax error" in low:
+        hint = _fts_hint(message, text)
+    elif "fts5" in low or "unterminated string" in low or fts:
+        hint = _FTS_SYNTAX_HINT
+    elif "unable to use function match" in low:
+        hint = _FTS_CONTEXT_HINT
+    elif "ambiguous column name" in low:
+        hint = _ambiguous_hint(conn, sql, message.split(":", 1)[-1].strip())
+    elif "no such table" in low or "no such column" in low:
+        hint = "call describe_schema for the exact table and column names (views are under `views`)"
+        if "no such column" in low and fts and not sql:
+            hint = _fts_column_hint("match", text, message.split(":", 1)[-1].strip()) or _FTS_SYNTAX_HINT
+        elif "no such column" in low and sql:
+            column = message.split(":", 1)[-1].strip()
+            fts_column = _fts_column_hint(sql, text, column)
+            if re.search(rf"(?<![\w.]){re.escape(column)}\s+match\b", sql, re.I):
+                hint = _FTS_OPERAND_HINT
+            elif fts_column:
+                hint = fts_column
+            elif conn is not None:
+                try:
+                    hint = _undefined_alias_hint(conn, sql, column) or _column_hint(conn, sql, column) or hint
+                except sqlite3.Error:
+                    pass
+    return ToolError("sqlite_error", message, hint)
+
+
+# ---------------------------------------------------------------- helpers
+
+def _iso(value, name: str) -> str | None:
+    if value in (None, ""):
+        return None
+    try:
+        return dt.date.fromisoformat(str(value)).isoformat()
+    except ValueError:
+        raise ToolError("invalid_arguments", f"{name} must be an ISO date yyyy-mm-dd, got {value!r}") from None
+
+
+def _limit(value, default: int, maximum: int) -> int:
+    try:
+        return max(1, min(int(value), maximum))
+    except (TypeError, ValueError):
+        return default
+
+
+def _merge_variants(pairs) -> list[tuple]:
+    """Sum (label, count) pairs whose labels differ only in case/accents.
+
+    The breakdowns are computed on the canonical columns (departamento_norm / tema_norm), so
+    the labels arrive merged already; this only guards and sorts (by count, largest first).
+    """
+    merged: dict = {}
+    for label, n in pairs:
+        key = q.norm(label) if label is not None else None
+        entry = merged.setdefault(key, [label, 0, 0])
+        entry[1] += n
+        if n > entry[2]:
+            entry[0], entry[2] = label, n
+    return sorted(((e[0], e[1]) for e in merged.values()), key=lambda item: (-item[1], str(item[0])))
+
+
+def _has_vectors(conn) -> bool:
+    return conn.execute("select exists(select 1 from chunks where embedding_model is not null)").fetchone()[0] == 1
+
+
+def _filters(conn, departamento, tema, entity, date_from, date_to):
+    q._prepare(conn)
+    return q._filters(conn, departamento or None, tema or None, entity or None,
+                      _iso(date_from, "date_from"), _iso(date_to, "date_to"))
+
+
+def _applied(conn, departamento, tema, entity, date_from, date_to) -> dict:
+    """The filters as they were understood, so the reader can see what was counted."""
+    out: dict = {}
+    if departamento:
+        out["departamento"] = q._resolve_category(conn, "departamento", departamento)
+    if tema:
+        out["tema"] = q._resolve_category(conn, "tema", tema)
+    if entity:
+        out["entity"] = entity
+    if date_from:
+        out["date_from"] = date_from
+    if date_to:
+        out["date_to"] = date_to
+    return out
+
+
+def _resolve_resolucion(conn, numero_or_id) -> dict:
+    text = str(numero_or_id).strip()
+    found = q.find_resolucion(conn, text)
+    if found:
+        return found
+    rows = conn.execute(
+        "select id, numero, fecha, departamento, tema, resumen, expediente, source_url "
+        "from resoluciones where expediente = ? order by fecha desc, id desc limit 10",
+        (text,),
+    ).fetchall()
+    if len(rows) == 1:
+        return dict(rows[0])
+    if rows:
+        raise ToolError(
+            "ambiguous", f"{len(rows)} resolutions belong to expediente {text}",
+            "call again with one of the ids", candidates=[dict(r) for r in rows],
+        )
+    raise ToolError(
+        "not_found", f"no resolution with numero, id or expediente {text!r}",
+        "numero looks like '925/26/5110' or '5678/26'; use search_resoluciones to find it",
+    )
+
+
+_RUT_ONLY_RE = re.compile(r"(?:RUT\W*)?(?:\d\W?){12}", re.I)
+
+
+def _resolve_rut(conn, rut) -> dict:
+    """The entity that stands for the actor with this RUT (12 digits, any punctuation)."""
+    digits = re.sub(r"\D", "", str(rut))
+    if len(digits) != 12:
+        raise ToolError("invalid_arguments", f"a RUT has 12 digits, got {rut!r}",
+                        "pass the number as printed, e.g. '216605180015' or '21 660518 0015'")
+    actors = q.actors_by_rut(conn, digits)
+    if len(actors) > 1:
+        raise ToolError("ambiguous", f"{len(actors)} actors carry RUT {digits} in the source",
+                        "call again with actor_id", candidates=actors)
+    if actors:
+        entity = q.get_entity(conn, actors[0]["entity_id"] or actors[0]["actor_id"])
+        if entity is not None:
+            return entity
+    row = conn.execute("select id from entities where tipo = 'rut' and valor_norm = ?", (digits,)).fetchone()
+    if row is None:
+        raise ToolError("not_found", f"no resolution loaded mentions RUT {digits}",
+                        "search_resoluciones in keyword mode with the number in double quotes also finds "
+                        "RUTs written with dots or spaces")
+    return q.get_entity(conn, row[0])
+
+
+def _resolve_entity(conn, entity_id, name, tipo=None, rut=None, actor_id=None) -> dict:
+    if actor_id is not None:
+        actor = q.get_actor(conn, int(actor_id))
+        entity = q.get_entity(conn, actor["entity_id"] or actor["actor_id"]) if actor else None
+        if entity is None:
+            raise ToolError("not_found", f"no actor with id {actor_id}", "use find_entities: its rows carry actor_id")
+        return entity
+    if entity_id is not None:
+        entity = q.get_entity(conn, int(entity_id))
+        if entity is None:
+            raise ToolError("not_found", f"no entity with id {entity_id}", "use find_entities")
+        return entity
+    if rut not in (None, ""):
+        return _resolve_rut(conn, rut)
+    if not name or not str(name).strip():
+        raise ToolError("invalid_arguments", "give entity_id, actor_id, rut or name")
+    if _RUT_ONLY_RE.fullmatch(str(name).strip()):
+        return _resolve_rut(conn, name)
+    matches = q.find_entities(conn, str(name), tipo=tipo, limit=15)
+    if not matches:
+        raise ToolError("not_found", f"no entity matching {name!r}",
+                        "try fewer words, or search_resoluciones in keyword mode for the name")
+    wanted = q.norm(name)
+    exact = [
+        m for m in matches
+        if wanted in (m["valor_norm"], q.norm(m["nombre"]),
+                      *(q.norm(v["nombre"]) for v in m.get("variantes", [])))
+    ]
+    if len({m.get("actor_id", ("e", m["id"])) for m in exact}) == 1:
+        return q.get_entity(conn, exact[0]["id"]) or exact[0]
+    if len(matches) == 1:
+        return q.get_entity(conn, matches[0]["id"]) or matches[0]
+    raise ToolError("ambiguous", f"{len(matches)}+ entities match {name!r}",
+                    "call again with entity_id", candidates=matches)
+
+
+def _actor_block(conn, entity: dict, actos_limit: int = 0, personal: bool = False) -> dict | None:
+    actor = q.actor_of(conn, entity["id"])
+    return q.actor_block(conn, actor, actos_limit=actos_limit, personal=personal) if actor else None
+
+
+# ---------------------------------------------------------------- tools
+
+def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
+    """Tables and views with their columns, row counts, category values and query-writing notes."""
+    top_n = _limit(top_n, 25, 200)
+    path = _db_path(db_path)
+    key = (str(path), top_n)
+    cached = _schema_cache.get(key)
+    if cached and time.monotonic() - cached[0] < SCHEMA_CACHE_SECONDS:
+        return cached[1]
+    conn = connect_ro(db_path)
+    try:
+        tables = {}
+        names = [
+            (row["name"], row["sql"] or "")
+            for row in conn.execute(
+                "select name, sql from sqlite_master where type = 'table' "
+                "and name not like 'sqlite_%' order by name"
+            )
+        ]
+        virtual = {name for name, sql in names if sql.lower().startswith("create virtual")}
+        for name, _sql in names:
+            if any(name.startswith(v + "_") for v in virtual):
+                continue   # shadow tables of FTS5 / vec0
+            columns = [
+                f"{c['name']} {c['type']}".strip() + (" PK" if c["pk"] else "")
+                for c in conn.execute(f'pragma table_info("{name}")')
+            ]
+            tables[name] = {
+                "columns": columns,
+                "rows": conn.execute(f'select count(*) from "{name}"').fetchone()[0],
+            }
+            if name in _TABLE_NOTES:
+                tables[name]["about"] = _TABLE_NOTES[name]
+
+        views = {}
+        for (name,) in conn.execute("select name from sqlite_master where type = 'view' order by name").fetchall():
+            views[name] = {"columns": ", ".join(c["name"] for c in conn.execute(f'pragma table_info("{name}")'))}
+            if name in _VIEW_NOTES:
+                views[name]["about"] = _VIEW_NOTES[name]
+
+        def grouped(sql, params=()):
+            return [{"value": row[0], "count": row[1]} for row in conn.execute(sql, params)]
+
+        dates = conn.execute("select min(fecha), max(fecha), count(*) from resoluciones").fetchone()
+        result = {
+            "database": str(path),
+            "resoluciones": {"count": dates[2], "fecha_min": dates[0], "fecha_max": dates[1]},
+            "by_year": grouped(
+                "select substr(fecha, 1, 4), count(*) from resoluciones group by 1 order by 1"
+            ),
+            "tables": tables,
+            "views": views,
+            "departamentos": [
+                {"value": value, "count": n}
+                for value, n in _merge_variants(
+                    tuple(row) for row in conn.execute(
+                        "select departamento_norm, count(*) from resoluciones group by 1"
+                    )
+                )[:top_n]
+            ],
+            "temas_total": conn.execute("select count(distinct tema_norm) from resoluciones").fetchone()[0],
+            "temas_top": grouped(
+                "select tema_norm, count(*) from resoluciones group by 1 order by 2 desc limit ?", (top_n,)
+            ),
+            "entity_tipos": grouped(
+                "select tipo, count(*) from entities where tipo not like '\\_%' escape '\\' "
+                "group by 1 order by 2 desc"
+            ),
+            "entity_roles": grouped(
+                "select rol, count(*) from resolucion_entities where rol not like '\\_%' escape '\\' "
+                "group by 1 order by 2 desc limit ?",
+                (top_n,),
+            ),
+            "code_values": _code_values(conn),
+            "semantic_index": {
+                "embedded_chunks": conn.execute(
+                    "select count(*) from chunks where embedding_model is not null"
+                ).fetchone()[0],
+                "resoluciones_embedded": conn.execute(
+                    "select count(distinct resolucion_id) from chunks where embedding_model is not null"
+                ).fetchone()[0],
+            },
+            "notes": _QUERY_NOTES,
+        }
+    finally:
+        conn.close()
+    _schema_cache[key] = (time.monotonic(), result)
+    return result
+
+
+_schema_cache: dict = {}
+
+_CODE_VALUES_ABOUT = (
+    "Every value stored in the code columns of the facts tables and views (most frequent first). They "
+    "are literal codes: compare with = or in (...), exactly as written here (motivo = 'ruidos_molestos'), "
+    "never through reso_norm() or upper() and never with spaces or accents."
+)
+# (key, where the column is, SQL returning value + count). subtipo is listed per tipo_acto below.
+_CODE_VALUE_SPECS = (
+    ("tipo_acto", "actos, v_actos, v_casos, v_decretos", "select tipo_acto, count(*) from actos group by 1"),
+    ("etapa", "actos, v_actos; etapa_alcanzada in the per-case views has the same values",
+     "select etapa, count(*) from actos group by 1"),
+    ("resultado", "actos and every view with resultado", "select resultado, count(*) from actos group by 1"),
+    ("confianza", "actos, v_actos and other views", "select confianza, count(*) from actos group by 1"),
+    ("moneda", "actos and the views with monto", "select moneda, count(*) from actos group by 1"),
+    ("tipo_modificacion", "acto_urbanismo, v_excepciones_urbanisticas, v_excepciones_altura",
+     "select tipo_modificacion, count(*) from acto_urbanismo group by 1"),
+    ("regimen_altura", "acto_urbanismo, v_excepciones_urbanisticas, v_excepciones_altura",
+     "select regimen_altura, count(*) from acto_urbanismo group by 1"),
+    ("categoria", "multas_transito, v_multas_por_matricula, v_multas_por_tipo, v_multas_ranking_*",
+     "select categoria, count(*) from multas_transito group by 1"),
+    ("banda_velocidad", "multas_transito, v_multas_por_matricula, v_multas_por_tipo (exceso_velocidad only)",
+     "select banda_velocidad, count(*) from multas_transito group by 1"),
+    ("regimen", "multas_transito, v_multas_por_matricula, v_multas_por_tipo",
+     "select regimen, count(*) from multas_transito group by 1"),
+    ("accion_clausura", "v_actos.accion where tipo_acto = 'clausura'",
+     "select accion, count(*) from actos where tipo_acto = 'clausura' group by 1"),
+    ("motivo_clausura", "v_actos.motivo where tipo_acto = 'clausura' (null: its closure is not loaded)",
+     "select motivo, count(*) from actos where tipo_acto = 'clausura' group by 1"),
+    ("accion_permiso_transporte", "v_actos.accion where tipo_acto = 'permiso_transporte' (subtipo = taxi | remise ...)",
+     "select accion, count(*) from actos where tipo_acto = 'permiso_transporte' group by 1"),
+    ("motivo_gasto_observado", "v_gasto_observado_motivos.motivo (one row per reiteration and ground; counts overlap)",
+     "select motivo, count(*) from acto_motivos group by 1"),
+)
+_ACTOR_CODE_SPECS = (
+    ("grupo", "v_actor_actos, v_actor_resumen, v_actor_resumen_anual",
+     "select grupo, count(*) from v_actor_actos group by 1"),
+    ("rol", "v_actor_actos, v_actor_resumen, acto_partes", "select rol, count(*) from acto_partes group by 1"),
+    ("actor_tipo", "actores.tipo, actor_tipo in the views", "select tipo, count(*) from actores group by 1"),
+)
+_SUBTIPO_ALIASES = (
+    "actos.subtipo / v_actos.subtipo, by tipo_acto. The views rename it: v_multas.motivo (multa), "
+    "v_adjudicaciones.procedimiento (adjudicacion), v_recursos.tipo_recurso and v_peticiones.tipo_recurso "
+    "(recurso), v_exoneraciones.tributo and v_exoneraciones_no_tributarias.concepto (exoneracion). "
+    "null when the act has no subtype"
+)
+
+
+def _capped(pairs) -> list:
+    """Values by count (largest first), nulls dropped, at most CODE_VALUES_MAX of them."""
+    values = [value for value, _ in sorted(
+        ((v, n) for v, n in pairs if v is not None), key=lambda item: (-item[1], str(item[0])))]
+    if len(values) > CODE_VALUES_MAX:
+        return [*values[:CODE_VALUES_MAX], f"... and {len(values) - CODE_VALUES_MAX} more"]
+    return values
+
+
+def _code_values(conn) -> dict:
+    """Distinct values of the enumerated columns, so a model compares them literally."""
+    out: dict = {"about": _CODE_VALUES_ABOUT}
+    try:
+        for key, where, sql in _CODE_VALUE_SPECS:
+            values = _capped(tuple(row) for row in conn.execute(sql))
+            if values:
+                out[key] = {"in": where, "values": values}
+        by_tipo: dict[str, list] = {}
+        for tipo, subtipo, n in conn.execute(
+                "select tipo_acto, subtipo, count(*) from actos where subtipo is not null group by 1, 2"):
+            by_tipo.setdefault(tipo, []).append((subtipo, n))
+        if by_tipo:
+            out["subtipo"] = {"in": _SUBTIPO_ALIASES,
+                              "by_tipo_acto": {tipo: _capped(pairs) for tipo, pairs in sorted(by_tipo.items())}}
+        out["decision"] = {"in": "v_recursos, v_peticiones (derived from resultado)",
+                           "values": ["rechazado", "acogido", "acogido_parcial", "otro"]}
+        for key, where, sql in _ACTOR_CODE_SPECS:
+            try:
+                values = _capped(tuple(row) for row in conn.execute(sql))
+            except sqlite3.Error:        # a database without the actor layer
+                continue
+            if values:
+                out[key] = {"in": where, "values": values}
+    except sqlite3.Error:        # a database without the facts tier
+        pass
+    return out
+
+_TABLE_NOTES = {
+    "resoluciones": "one row per resolution. fecha is ISO yyyy-mm-dd (approval date). texto is the full body (long: select substr(texto,1,500) or use snippet()). resumen is the one-line official summary. departamento_norm / tema_norm are the canonical categories (use them to group and filter); departamento / tema keep the source spelling.",
+    "resoluciones_fts": "FTS5 index over numero, resumen, tema, texto; rowid = resoluciones.id.",
+    "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
+    "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
+    "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix, espacios = same name spaced differently). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
+    "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
+    "actor_entities": "entity_id -> actor_id for every persona / organizacion entity and for the RUT entity of an actor (via = how it was linked). No C.I. entities.",
+    "acto_partes": "which entity each act (actos.resolucion_id) is about and in which capacity (rol); principal = 1 for the party of the act. Read it through v_actor_actos.",
+    "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
+    "resolucion_entities": "which resolution mentions which entity, with rol and a contexto snippet. An entity can appear with several roles in one resolution: count(distinct resolucion_id).",
+    "chunks": "text pieces of each resolution that were embedded (seq 0 = summary + opening).",
+    "chunks_vec": "sqlite-vec table, rowid = chunks.id, column embedding float[384] cosine. Prefer search_resoluciones for semantic search.",
+    "raw_documents": "everything discovered in the daily indexes, fetched or not (crawl bookkeeping).",
+    "pipeline_runs": "job telemetry.",
+    "actos": "STRUCTURED FACTS, one row per resolution (rule-based, `reso facts`): tipo_acto (closed vocabulary: select tipo_acto, count(*) from actos group by 1), subtipo, etapa (proyecto_decreto | promulgacion | directa | delegada), resultado (no_hace_lugar, no_accede, deniega, parcial, hace_lugar, accede, revoca, deja_sin_efecto, prorroga, modifica, sanciona, autoriza, remite_junta, otros), monto + moneda, beneficiario_nombre / beneficiario_entity_id, caso_clave, confianza (alta | media | baja). actos has NO numero / fecha / resumen / source_url: select from v_actos (same rows plus those columns), or join resoluciones r on r.id = actos.resolucion_id.",
+    "acto_motivos": "legal grounds of each observed expense (reiteracion_gasto), one row per act and ground. Read it through v_gasto_observado_motivos.",
+    "acto_urbanismo": "building-parameter details of actos with tipo_acto = 'excepcion_urbanistica': supera_altura (0/1), regimen_altura ('apartamiento' = departure from the rules | 'decreto_37912' = extra height the Alturas en Avenidas decree allows), altura_reglamentaria_m, altura_propuesta_m, niveles, padrones, precio_compensatorio (UI), exoneracion_pct.",
+    "organos": "issuing office per numero suffix (actos.organo_emisor): 'INTENDENTE' for NNNN/YY, else the suffix code such as '1500'.",
+    "multas_transito": "one row per traffic fine printed in the bulk fine lists (matricula, articulo, descripcion, categoria, banda_velocidad, monto_ur). No offence date, place, name or C.I. exists in the source: the only date is the resolution's fecha.",
+    "multas_transito_docs": "per fine list: rows parsed vs table lines vs highest row number (completo = 1 when they agree).",
+    "facts_meta": "internal bookkeeping of the facts tier.",
+}
+
+_PER_RES = "One row per resolution"
+_PER_CASE = ("One row per case (caso_clave); numero_ultimo, resolucion_id_ultimo and source_url are "
+             "the latest resolution of the case (cite that one), numeros lists them all")
+_VIEW_NOTES = {
+    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos. accion = what a closure or transport-permit act does (tipo_acto = 'clausura': clausura | levantamiento ...; 'permiso_transporte': transferencia | formalizacion | revocacion ...); motivo = why (closure reason; fine motive; grounds of an observed expense joined with ','). anio is an integer in every view.",
+    "v_gasto_observado_motivos": "Why spending was observed: one row per reiteration and legal ground (motivo: tocaf_33 procedimiento, tocaf_13 ejercicio, tocaf_15 disponibilidad, constitucion_86, constitucion_211_ejecucion ...). select motivo, count(*) from v_gasto_observado_motivos group by 1. An act can state several, so the counts overlap; count(distinct resolucion_id) = acts.",
+    "v_casos": f"{_PER_CASE}. Dates: fecha_inicio / fecha_fin (no fecha).",
+    "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project.",
+    "v_excepciones_urbanisticas": f"Building-parameter departures. {_PER_CASE}. No numero / fecha: use numero_proyecto / numero_promulgacion / numero_directa and fecha_inicio / fecha_fin. Levels = niveles.",
+    "v_excepciones_altura": "The rows of v_excepciones_urbanisticas with supera_altura = 1 (same columns); split by regimen_altura.",
+    "v_exoneraciones": f"Exemptions from taxes and tasas. {_PER_CASE}. fecha = date of the latest resolution. No numero: numeros / numero_ultimo.",
+    "v_exoneraciones_no_tributarias": "Exemptions from charges that are not tributes (concepto); same columns as v_exoneraciones.",
+    "v_adjudicaciones": f"Awards. {_PER_RES}.",
+    "v_recursos": f"Appeals proper. {_PER_RES}; decision = rechazado | acogido | acogido_parcial | otro.",
+    "v_peticiones": f"Administrative petitions (not appeals). {_PER_RES}; same columns as v_recursos.",
+    "v_multas": f"Administrative fines (not traffic). {_PER_RES}.",
+    "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero_ultimo, source_url = its latest resolution.",
+    "v_multas_por_matricula": "One row per traffic fine; fecha_resolucion is the only date (no fecha). Filter matricula = 'ABC1234'.",
+    "v_actor_actos": "One row per (actor, act): everything decided about a company, body, organization or person under any spelling. Filter actor_id (from find_entities) or actor_rut = '216605180015'. grupo = compras | pagos | gasto_observado | sanciones | exoneraciones | convenios | permisos | recursos | judicial | otros; rol = its capacity; monto in moneda. No personnel acts, no traffic fines.",
+    "v_actor_actos_personal": "Personnel acts of a person (designations, leave, disciplinary files...), same columns as v_actor_actos with grupo = 'personal'. Sensitive: only for a question about the personnel acts of one named person, or aggregates without names.",
+    "v_actor_resumen": "One row per actor, grupo, rol and moneda: n_actos, n_con_monto, total (in that moneda; null moneda = acts without amount), primera_fecha, ultima_fecha. For rankings group by actor_ranking within one grupo and one moneda.",
+    "v_actor_resumen_anual": "v_actor_resumen per year (anio).",
+}
+
+_QUERY_NOTES = [
+    "Dates: resoluciones.fecha is text yyyy-mm-dd. Year = substr(fecha,1,4). Ranges: fecha >= '2024-01-01' and fecha <= '2024-12-31'.",
+    "departamento and tema are the source's own categories and it spells them inconsistently ('ASESORIA JURIDICA' and 'ASESORÍA JURÍDICA', three spellings of reiteración de gasto). ALWAYS group and filter on departamento_norm / tema_norm: uppercase, no accents, near-duplicates merged (departamento_norm = 'ASESORIA JURIDICA', tema_norm = 'REITERACION DE GASTO'). The departamento/tema arguments of the other tools already resolve any spelling to the canonical value. reso_norm(text) uppercases and strips accents for anything else.",
+    "Keyword search in SQL: select r.id, r.numero, r.fecha, snippet(resoluciones_fts, 3, '[', ']', ' … ', 24) from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match ? order by bm25(resoluciones_fts) limit 20. Never use LIKE over texto when MATCH can do it.",
+    "FTS5 MATCH syntax: tokenizer unicode61 remove_diacritics, so case and accents do not matter ('exoneracion' finds 'Exoneración'). Words separated by spaces are AND-ed; OR and NOT must be uppercase; \"exact phrase\" in double quotes; prefix with * (exonera* finds exonerar, exoneración; there is no stemming, so use prefixes for plurals/conjugations); NEAR(altura excepcion, 15) for proximity; restrict to a column with resumen: term or {resumen tema}: term. Tokens with punctuation (925/26, 2026-0513-98-000166) must go inside double quotes.",
+    "Counting by keyword: select count(*) from resoluciones_fts where resoluciones_fts match ?. With filters join resoluciones on rowid = id.",
+    "MATCH rule 1: always write `resoluciones_fts match`, never an alias, a column or `resoluciones` (`f match`, `r.texto match` fail). OK: select count(*) from resoluciones_fts where resoluciones_fts match 'multa'.",
+    "MATCH rule 2: MATCH only in the WHERE of a query selecting FROM resoluciones_fts, never in the SELECT list or a CASE. For several conditions use one subquery per condition: select sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'multa')) as multa, sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'clausura')) as clausura from resoluciones r where r.fecha >= '2026-01-01'.",
+    "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen. OK: select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '\"reiterar el gasto\"' limit 5.",
+    "Joins: join on resolucion_id = resoluciones.id, never on numero (the source publishes a few numbers twice, so numero is not unique). Every per-resolution view carries resolucion_id; per-case views carry resolucion_id_ultimo.",
+    "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. The same person or company can exist under several entities (short and full name, with and without S.A.): entity_aliases links them, so to count all resolutions of one use coalesce((select canonical_id from entity_aliases a where a.entity_id = e.id), e.id) as the grouping key, or the entity tools, which do it.",
+    "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in v_actos, v_adjudicaciones, v_multas, v_recursos, v_peticiones, v_exoneraciones, v_exoneraciones_no_tributarias, the v_actor_* views, entities, actores and the entity tools' rows. In a ranking or top-N list never name them: group by actor_ranking, which is the actor's canonical name for companies and bodies and the single label '(personas físicas)' for every individual. Name such a person only when the user asked about that specific person or supplier.",
+    "Actors and rankings: one company appears under several spellings (Difer SRL, DIFER S.R.L.), so NEVER group on beneficiario_nombre / empresa / infractor: group on actor_ranking (or actor_id). v_actos, v_adjudicaciones and v_multas end with actor_id, actor_nombre, actor_tipo, actor_ranking. Most reiterated suppliers: select actor_ranking as quien, count(distinct actor_id) as actores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20. With amounts, one currency at a time: select actor_ranking, sum(n_actos) as n, sum(total) as total from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20. Everything about one company or RUT: entity_resolutions(rut = ...) or select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'. Acts without a linked party have actor_id null: say how many were left out.",
+    "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' are reserved for internal use (none exist now).",
+    "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
+    "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
+    "Counts are only as complete as the crawl: check resoluciones.fecha_min / fecha_max and by_year before stating that something covers 'the last N years'.",
+    "Counting acts ('how many exemptions / awards / appeals / height exceptions'): use the structured facts, not keyword counts. Views (their columns are under `views`): v_actos (actos + numero, fecha, departamento, tema, resumen, source_url, tema_norm, departamento_norm), v_casos (one row per caso_clave), v_decretos, v_excepciones_urbanisticas, v_excepciones_altura (cases whose act lets a building exceed the zone's height; split by regimen_altura), v_exoneraciones (taxes and tasas only), v_exoneraciones_no_tributarias (room hire, vehicle documents, fees), v_adjudicaciones, v_recursos (appeals proper; column decision = rechazado | acogido | acogido_parcial | otro), v_peticiones (administrative petitions, not appeals), v_multas (administrative fines), v_acceso_informacion. Example: select decision, count(*) from v_recursos group by 1.",
+    "caso_clave groups the resolutions of one case: a decree project sent to the Junta Departamental and its later promulgation share it (same expediente), so count(distinct caso_clave) or the v_casos / v_excepciones_* views count each case once; count(*) over actos would count it twice. etapa_alcanzada = 'proyecto_decreto' means not yet promulgated within the crawled dates.",
+    "actos is rule-based: tipo_acto = 'otros' and confianza <> 'alta' mark what the rules could not settle; resultado reflects the main verb of the summary. State the crawled date range with any count.",
+    "Traffic fines by plate: select * from v_multas_por_matricula where matricula = 'ABC1234' (uppercase, no spaces or dashes) returns every fine row with numero, fecha_resolucion and source_url. Rankings: v_multas_ranking_anual, v_multas_ranking_mensual, v_multas_totales, v_multas_por_tipo (by categoria and articulo), v_multas_top_matriculas. Their dates are the date the list was approved (fecha_resolucion), never the date of the offence, which the source does not publish; monto_ur is null for unpaid-patente rows (categoria 'patente_deuda'). multas_transito.regimen (also in v_multas_por_matricula and v_multas_por_tipo) is 'transito' for offences against the traffic ordinance and 'sucive_patente' for those unpaid-patente fines, which are a tax-enforcement fine and the largest group: report the two apart. Never join plates to person names or C.I.",
+    "Always cite resolutions by numero and fecha, and give source_url when showing one.",
+    "sql_query limits: one read-only statement, about 10 s, 200 rows by default, cells cut at 2000 chars. Aggregate in SQL instead of fetching rows to count them.",
+]
+
+
+def search_resoluciones(query: str = "", mode: str = "hybrid", departamento: str | None = None,
+                        tema: str | None = None, entity: str | None = None,
+                        date_from: str | None = None, date_to: str | None = None,
+                        limit: int = 10, *, db_path=None, embedder=None) -> dict:
+    """Ranked resolutions for a topic. See TOOLS."""
+    if mode not in q.MODES:
+        raise ToolError("invalid_arguments", f"mode must be one of {list(q.MODES)}")
+    limit = _limit(limit, 10, SEARCH_MAX_LIMIT)
+    query = (query or "").strip()
+    conn = connect_ro(db_path)
+    try:
+        date_from, date_to = _iso(date_from, "date_from"), _iso(date_to, "date_to")
+        notes: list[str] = []
+        if not query:
+            where, params = _filters(conn, departamento, tema, entity, date_from, date_to)
+            rows = [] if where == "0" else conn.execute(
+                "select r.id, r.numero, r.fecha, r.departamento, r.tema, r.resumen, r.source_url "
+                "from resoluciones r " + (f"where {where} " if where else "")
+                + "order by r.fecha desc, r.id desc limit ?",
+                [*params, limit],
+            ).fetchall()
+            results = [dict(row) for row in rows]
+            mode = "filter"
+            notes.append("no query text: newest resolutions matching the filters")
+        else:
+            if mode != "keyword" and not _has_vectors(conn):
+                notes.append("nothing is embedded yet: semantic search is unavailable, results are keyword-only")
+            found = q.search(
+                conn, query, departamento=departamento or None, tema=tema or None,
+                entity=entity or None, date_from=date_from, date_to=date_to, limit=limit,
+                mode=mode, embedder=embedder,
+            )
+            results = [r.to_dict() for r in found]
+        out = {
+            "query": query, "mode": mode,
+            "filters": _applied(conn, departamento, tema, entity, date_from, date_to),
+            "count": len(results), "results": results,
+        }
+        if len(results) == limit:
+            notes.append(
+                f"showing the top {limit}; this is a ranked list, not a total. "
+                "Use count_resoluciones for how many match"
+            )
+        if notes:
+            out["notes"] = notes
+        return out
+    finally:
+        conn.close()
+
+
+def _breakdowns(rows, top_n: int) -> dict:
+    """rows: (year, departamento, tema, n)."""
+    by_year: dict = {}
+    by_depto: dict = {}
+    by_tema: dict = {}
+    total = 0
+    for year, depto, tema, n in rows:
+        total += n
+        by_year[year] = by_year.get(year, 0) + n
+        by_depto[depto] = by_depto.get(depto, 0) + n
+        key = (q.norm(depto) if depto is not None else None, tema)
+        by_tema[key] = by_tema.get(key, 0) + n
+    deptos = _merge_variants(by_depto.items())
+    shown = {(q.norm(d) if d is not None else None): d for d, _ in deptos}
+    temas = sorted(
+        (((shown[key[0]], key[1]), n) for key, n in by_tema.items()),
+        key=lambda item: (-item[1], str(item[0])),
+    )
+    out = {
+        "total": total,
+        "by_year": [{"year": y, "count": n} for y, n in sorted(by_year.items(), key=lambda i: str(i[0]))],
+        "by_departamento": [{"departamento": d, "count": n} for d, n in deptos[:top_n]],
+        "by_tema": [{"departamento": d, "tema": t, "count": n} for (d, t), n in temas[:top_n]],
+    }
+    if len(temas) > top_n:
+        out["by_tema_truncated"] = f"top {top_n} of {len(temas)} temas"
+    if len(deptos) > top_n:
+        out["by_departamento_truncated"] = f"top {top_n} of {len(deptos)} departamentos"
+    return out
+
+
+def _knn_candidates(conn, blob: bytes, where: str, params: list, min_similarity: float):
+    """Best chunk per resolution among the KNN_MAX_K nearest chunks, or None if that is not enough.
+
+    sqlite-vec's KNN is several times faster than computing every distance in SQL. When the
+    farthest of the k neighbours is already below the threshold (or k covers every chunk),
+    no chunk at or above the threshold was left out, so the count is the same as a full scan.
+    """
+    total = conn.execute("select count(*) from chunks_vec").fetchone()[0]
+    k = min(q.KNN_MAX_K, total)
+    if not k:
+        return []
+    rows = conn.execute(
+        "with knn as (select rowid, distance from chunks_vec where embedding match ? and k = ?) "
+        "select r.id as id, r.fecha as fecha, r.departamento_norm as departamento, r.tema_norm as tema, "
+        "r.numero as numero, r.resumen as resumen, 1.0 - knn.distance as sim, "
+        + (f"({where})" if where else "1") + " as pass "
+        "from knn join chunks c on c.id = knn.rowid join resoluciones r on r.id = c.resolucion_id "
+        "order by knn.distance",
+        [blob, k, *params],
+    ).fetchall()
+    if k < total and (not rows or rows[-1]["sim"] is None or rows[-1]["sim"] >= min_similarity):
+        return None
+    best: dict[int, sqlite3.Row] = {}
+    for row in rows:
+        if row["pass"] and row["sim"] is not None and row["sim"] >= min_similarity:
+            best.setdefault(row["id"], row)
+    return list(best.values())
+
+
+def _semantic_count(conn, query, where, params, min_similarity, top_n, embedder) -> dict:
+    """Resolutions whose best chunk is at least min_similarity close to the query (full scan)."""
+    embedder = embedder or embedder_mod.get_embedder()
+    vector = embedder.embed([query])[0]
+    if not vector.any():
+        return {**_breakdowns([], top_n), "sample": [], "by_min_similarity": []}
+    blob = sqlite_vec.serialize_float32(vector.tolist())
+    floor = min(min_similarity, SIMILARITY_STEPS[0])
+    rows = _knn_candidates(conn, blob, where, params, min_similarity)
+    if rows is not None:
+        floor = min_similarity     # the shortcut is only complete down to the threshold asked
+    else:
+        rows = conn.execute(
+            "select id, fecha, departamento, tema, numero, resumen, 1.0 - d as sim from ("
+            " select r.id as id, r.fecha as fecha, r.departamento_norm as departamento, r.tema_norm as tema,"
+            " r.numero as numero, r.resumen as resumen,"
+            " min(vec_distance_cosine(v.embedding, ?)) as d"
+            " from chunks c join chunks_vec v on v.rowid = c.id"
+            " join resoluciones r on r.id = c.resolucion_id "
+            + (f"where {where} " if where else "")
+            + "group by r.id) where d is not null and 1.0 - d >= ? order by d",
+            [blob, *params, floor],
+        ).fetchall()
+    kept = [row for row in rows if row["sim"] >= min_similarity]
+    grouped: dict = {}
+    for row in kept:
+        key = ((row["fecha"] or "")[:4] or None, row["departamento"], row["tema"])
+        grouped[key] = grouped.get(key, 0) + 1
+    out = _breakdowns([(*key, n) for key, n in grouped.items()], top_n)
+    out["by_min_similarity"] = [
+        {"min_similarity": step, "count": sum(1 for row in rows if row["sim"] >= step)}
+        for step in sorted({*SIMILARITY_STEPS, min_similarity}) if step >= floor
+    ]
+    out["sample"] = [
+        {"id": row["id"], "numero": row["numero"], "fecha": row["fecha"],
+         "resumen": row["resumen"], "similarity": round(row["sim"], 4)}
+        for row in kept[:5]
+    ]
+    if kept:
+        out["weakest_counted"] = [
+            {"id": row["id"], "numero": row["numero"], "resumen": row["resumen"],
+             "similarity": round(row["sim"], 4)}
+            for row in kept[-3:]
+        ]
+    return out
+
+
+def count_resoluciones(query: str = "", mode: str = "keyword", match: str = "all",
+                       departamento: str | None = None, tema: str | None = None,
+                       entity: str | None = None, date_from: str | None = None,
+                       date_to: str | None = None, min_similarity: float = DEFAULT_MIN_SIMILARITY,
+                       top_n: int = 20, *, db_path=None, embedder=None) -> dict:
+    """How many resolutions match, with breakdowns. See TOOLS."""
+    if mode not in ("keyword", "semantic"):
+        raise ToolError("invalid_arguments", "mode must be 'keyword' or 'semantic'",
+                        "hybrid ranking has no meaningful count: count keywords exactly or use 'semantic' for an estimate")
+    if match not in ("all", "any", "raw"):
+        raise ToolError("invalid_arguments", "match must be 'all', 'any' or 'raw'")
+    top_n = _limit(top_n, 20, 200)
+    query = (query or "").strip()
+    try:
+        min_similarity = min(max(float(min_similarity), 0.0), 1.0)
+    except (TypeError, ValueError):
+        raise ToolError("invalid_arguments", "min_similarity must be a number between 0 and 1") from None
+    conn = connect_ro(db_path)
+    try:
+        date_from, date_to = _iso(date_from, "date_from"), _iso(date_to, "date_to")
+        where, params = _filters(conn, departamento, tema, entity, date_from, date_to)
+        coverage = conn.execute("select min(fecha), max(fecha), count(*) from resoluciones").fetchone()
+        base = {
+            "query": query,
+            "filters": _applied(conn, departamento, tema, entity, date_from, date_to),
+            "corpus": {"resoluciones": coverage[2], "fecha_min": coverage[0], "fecha_max": coverage[1]},
+        }
+        if where == "0":
+            return {**base, "count_kind": "exact", **_breakdowns([], top_n), "sample": [],
+                    "meaning": "a filter (departamento, tema or entity) matches nothing in the database, so the count is 0. Check the spelling with list_topics / find_entities."}
+
+        if query and mode == "semantic":
+            if not _has_vectors(conn):
+                raise ToolError("unavailable", "nothing is embedded yet, a semantic count is not possible",
+                                "use mode 'keyword', or run `reso embed`")
+            embedded = conn.execute(
+                "select count(distinct resolucion_id) from chunks where embedding_model is not null"
+            ).fetchone()[0]
+            out = _semantic_count(conn, query, where, params, min_similarity, top_n, embedder)
+            return {
+                **base, "mode": "semantic", "count_kind": "approximate",
+                "min_similarity": min_similarity, **out,
+                "meaning": (
+                    f"ESTIMATE, not an exact count: {out['total']} resolutions have a passage whose "
+                    f"embedding has cosine similarity >= {min_similarity:g} with the query. The number "
+                    "moves a lot with the threshold (see by_min_similarity) and includes passages that "
+                    "are merely about a similar subject. Report it as 'roughly' / 'on the order of', "
+                    "look at sample and weakest_counted to judge the threshold, and prefer a keyword "
+                    f"count for anything that will be quoted. Covers the {embedded} embedded resolutions "
+                    f"of {coverage[2]}."
+                ),
+            }
+
+        clauses, args = ([where], list(params)) if where else ([], [])
+        expr = None
+        if query:
+            expr = query if match == "raw" else q.fts_query(query, strict=(match == "all"))
+            if not expr:
+                raise ToolError("invalid_arguments", f"nothing searchable in query {query!r}")
+            clauses.insert(0, "r.id in (select rowid from resoluciones_fts where resoluciones_fts match ?)")
+            args.insert(0, expr)
+        cond = ("where " + " and ".join(clauses)) if clauses else ""
+        try:
+            rows = conn.execute(
+                "select substr(r.fecha, 1, 4), r.departamento_norm, r.tema_norm, count(*) "
+                f"from resoluciones r {cond} group by 1, 2, 3",
+                args,
+            ).fetchall()
+            sample = conn.execute(
+                "select r.id, r.numero, r.fecha, r.resumen "
+                f"from resoluciones r {cond} order by r.fecha desc, r.id desc limit 5",
+                args,
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if expr is not None and match == "raw":
+                raise _sql_error(exc, SQL_TIMEOUT_SECONDS, fts=True, params=[expr]) from None
+            raise
+        out = _breakdowns([tuple(row) for row in rows], top_n)
+        if expr is None:
+            meaning = f"EXACT count of resolutions in the database matching the filters: {out['total']}."
+        else:
+            how = {"all": "every one of the query terms", "any": "at least one of the query terms",
+                   "raw": "the FTS5 expression"}[match]
+            meaning = (
+                f"EXACT count of resolutions whose text (numero, resumen, tema or body) contains {how} "
+                f"(fts_match shows the expression; words are matched as prefixes, ignoring case and "
+                f"accents): {out['total']}. It counts wording, not meaning: resolutions that express the "
+                "idea with other words are not included, and a document that only mentions the terms in "
+                "passing is. Try synonyms with match 'raw' (a OR b), and read the sample before reporting."
+            )
+        meaning += f" The database holds {coverage[2]} resolutions dated {coverage[0]} to {coverage[1]}; nothing outside that range is counted."
+        result = {**base, "mode": "keyword" if expr else "filter", "count_kind": "exact"}
+        if expr:
+            result["match"] = match
+            result["fts_match"] = expr
+        return {**result, **out, "sample": [dict(row) for row in sample], "meaning": meaning}
+    finally:
+        conn.close()
+
+
+def get_resolucion(numero_or_id, max_chars: int = 6000, *, db_path=None) -> dict:
+    """Full record of one resolution. See TOOLS."""
+    max_chars = _limit(max_chars, 6000, 200_000)
+    conn = connect_ro(db_path)
+    try:
+        found = _resolve_resolucion(conn, numero_or_id)
+        row = conn.execute(
+            "select id, numero, expediente, departamento, tema, fecha, resumen, firmante, "
+            "source_url, texto from resoluciones where id = ?",
+            (found["id"],),
+        ).fetchone()
+        out = dict(row)
+        texto = out["texto"] or ""
+        out["texto_chars"] = len(texto)
+        out["texto_truncated"] = len(texto) > max_chars
+        if out["texto_truncated"]:
+            out["texto"] = texto[:max_chars] + f" … [+{len(texto) - max_chars} chars; raise max_chars to read on]"
+        entities: dict[str, list] = {}
+        for e in conn.execute(
+            "select e.id, e.tipo, e.nombre, group_concat(distinct re.rol) as roles "
+            "from resolucion_entities re join entities e on e.id = re.entity_id "
+            "where re.resolucion_id = ? and e.tipo not like '\\_%' escape '\\' "
+            "group by e.id order by e.tipo, e.nombre",
+            (found["id"],),
+        ):
+            roles = [rol for rol in (e["roles"] or "").split(",") if rol]
+            entities.setdefault(e["tipo"], []).append({"id": e["id"], "nombre": e["nombre"], "roles": roles})
+        out["entities"] = entities
+        same = conn.execute(
+            "select count(*) from resoluciones where numero = ? and id <> ?", (out["numero"], out["id"])
+        ).fetchone()[0] if out["numero"] else 0
+        if same:
+            out["note"] = f"{same} other resolution(s) share numero {out['numero']}; this is the newest"
+        return out
+    finally:
+        conn.close()
+
+
+def find_entities(text: str, tipo: str | None = None, limit: int = 20, *, db_path=None) -> dict:
+    """Entities by name. See TOOLS."""
+    limit = _limit(limit, 20, 100)
+    if not text or not str(text).strip():
+        raise ToolError("invalid_arguments", "text is required")
+    conn = connect_ro(db_path)
+    try:
+        rows = q.find_entities(conn, str(text), tipo=tipo or None, limit=limit)
+        return {"text": text, "tipo": tipo or None, "count": len(rows), "entities": rows}
+    finally:
+        conn.close()
+
+
+def entity_resolutions(entity_id: int | None = None, name: str | None = None,
+                       limit: int = 30, rut: str | None = None, actor_id: int | None = None,
+                       incluir_personal: bool = False, *, db_path=None) -> dict:
+    """Resolutions mentioning an entity, and the summary of its actor. See TOOLS."""
+    limit = _limit(limit, 30, 200)
+    conn = connect_ro(db_path)
+    try:
+        entity = _resolve_entity(conn, entity_id, name, rut=rut, actor_id=actor_id)
+        rows = q.entity_resolutions(conn, entity["id"], limit=limit)
+        for row in rows:
+            row.pop("rol", None)
+        out = {"entity": entity, "total": entity["resoluciones"], "returned": len(rows),
+               "truncated": entity["resoluciones"] > len(rows), "resoluciones": rows}
+        actor = _actor_block(conn, entity, actos_limit=limit, personal=bool(incluir_personal))
+        if actor is not None:
+            out["actor"] = actor
+        return out
+    finally:
+        conn.close()
+
+
+def related_entities(entity_id: int | None = None, name: str | None = None,
+                     limit: int = 20, rut: str | None = None, actor_id: int | None = None,
+                     *, db_path=None) -> dict:
+    """Entities co-mentioned with one. See TOOLS."""
+    limit = _limit(limit, 20, 100)
+    conn = connect_ro(db_path)
+    try:
+        entity = _resolve_entity(conn, entity_id, name, rut=rut, actor_id=actor_id)
+        rows = q.related_entities(conn, entity["id"], limit=limit)
+        out = {"entity": entity, "count": len(rows), "related": rows}
+        actor = _actor_block(conn, entity)
+        if actor is not None:
+            out["actor"] = actor
+        return out
+    finally:
+        conn.close()
+
+
+def related_resolutions(numero_or_id, limit: int = 10, *, db_path=None) -> dict:
+    """Resolutions related to one, with reasons. See TOOLS."""
+    limit = _limit(limit, 10, 50)
+    conn = connect_ro(db_path)
+    try:
+        source = _resolve_resolucion(conn, numero_or_id)
+        rows = q.related_resolutions(conn, source["id"], limit=limit)
+        for row in rows:
+            row["why"]["shared_entities"] = [
+                e for e in row["why"]["shared_entities"] if not e["tipo"].startswith("_")
+            ][:8]
+        return {"resolucion": source, "count": len(rows), "related": rows}
+    finally:
+        conn.close()
+
+
+def list_topics(departamento: str | None = None, limit: int = 200, *, db_path=None) -> dict:
+    """Departamento / tema catalogue with counts. See TOOLS."""
+    limit = _limit(limit, 200, 2000)
+    conn = connect_ro(db_path)
+    try:
+        rows = q.topics(conn, departamento=departamento or None)
+        totals: dict = {}
+        for row in rows:
+            totals[row["departamento"]] = totals.get(row["departamento"], 0) + row["resoluciones"]
+        ranked = sorted(rows, key=lambda r: -r["resoluciones"])[:limit] if len(rows) > limit else rows
+        out = {
+            "departamentos": [
+                {"departamento": d, "resoluciones": n} for d, n in _merge_variants(totals.items())
+            ],
+            "temas_total": len(rows),
+            "temas": ranked,
+        }
+        if len(rows) > limit:
+            out["truncated"] = f"the {limit} largest of {len(rows)} temas; pass departamento to narrow"
+        return out
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- registry
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    parameters: dict          # JSON schema (type object)
+    fn: Callable[..., dict]
+
+
+def _obj(properties: dict, required: list[str] | None = None) -> dict:
+    return {"type": "object", "properties": properties, "required": required or [],
+            "additionalProperties": False}
+
+
+_P_DEPTO = {"type": "string", "description": "Departamento, exact or part of the name, case/accents ignored (e.g. 'movilidad', 'desarrollo urbano')."}
+_P_TEMA = {"type": "string", "description": "Tema (the source's sub-category), exact or part of the name, case/accents ignored (e.g. 'licitaciones')."}
+_P_ENTITY = {"type": "string", "description": "Only resolutions mentioning an entity whose name contains all these words (person, company, office, expediente, padrón, norm...)."}
+_P_FROM = {"type": "string", "description": "Earliest fecha, ISO yyyy-mm-dd, inclusive."}
+_P_TO = {"type": "string", "description": "Latest fecha, ISO yyyy-mm-dd, inclusive."}
+_P_ENTITY_ID = {"type": "integer", "description": "Entity id from find_entities (preferred)."}
+_P_ENTITY_NAME = {"type": "string", "description": "Entity name, used when entity_id is not given. If several entities match, the candidates are returned so you can pick an id."}
+_P_RUT = {"type": "string", "description": "RUT of a company (12 digits, any punctuation), instead of entity_id or name."}
+_P_ACTOR_ID = {"type": "integer", "description": "actor_id from find_entities or the v_actor_* views, instead of entity_id."}
+_P_NUMERO = {"type": "string", "description": "Resolution numero ('925/26/5110', '5678/26'), internal id (digits) or expediente ('2026-1071-98-000293')."}
+
+TOOLS: list[Tool] = [
+    Tool(
+        "describe_schema",
+        "Call this first in a session. Describes the local database of resolutions of the "
+        "Intendencia de Montevideo: tables with columns and row counts, the v_* views with their "
+        "columns, the date range covered, "
+        "resolutions per year, the departamento and tema values with counts, entity tipos and "
+        "roles with counts, and notes on writing good SQL / FTS5 queries.",
+        _obj({"top_n": {"type": "integer", "description": "How many departamento / tema / rol values to list (default 25).", "minimum": 1, "maximum": 200}}),
+        describe_schema,
+    ),
+    Tool(
+        "sql_query",
+        "Run ONE read-only SQLite statement (SELECT, WITH ... SELECT, EXPLAIN QUERY PLAN, read-only "
+        "PRAGMA) and get columns + rows. Use it for logic: exact counts, group by, joins between "
+        "resoluciones, entities and resolucion_entities, date filters, and FTS5 with "
+        "`resoluciones_fts match ?`. The function reso_norm(text) uppercases and strips accents. "
+        "Limits: about 10 seconds, max_rows rows (the result says truncated=true when more exist), "
+        "text cells cut at 2000 characters (cells_truncated=true). Writes, DDL, ATTACH and multiple "
+        "statements are rejected. On failure the result is {error: {type, message, hint}} with the "
+        "SQLite message: fix the query and retry.",
+        _obj(
+            {
+                "sql": {"type": "string", "description": "A single SQL statement. Use ? or :name placeholders with params for values."},
+                "params": {"description": "Values for the placeholders: a list for ?, an object for :name.", "type": ["array", "object"]},
+                "max_rows": {"type": "integer", "description": "Row cap (default 200, max 2000).", "minimum": 1, "maximum": SQL_MAX_ROWS_HARD},
+            },
+            ["sql"],
+        ),
+        sql_query,
+    ),
+    Tool(
+        "search_resoluciones",
+        "Find resolutions about a topic and get a RANKED list (numero, fecha, departamento, tema, "
+        "resumen, snippet, source_url). mode 'hybrid' (default) fuses semantic and keyword ranking "
+        "and suits natural-language questions; 'semantic' matches meaning even with different "
+        "wording; 'keyword' is FTS5 on the words given (any word, prefix-matched; put exact phrases "
+        "in double quotes) and suits numbers, names and precise terms. All filters are optional and "
+        "combine with AND. With an empty query it lists the newest resolutions matching the "
+        "filters. The list is capped at `limit`: it is NOT a count, use count_resoluciones for totals.",
+        _obj(
+            {
+                "query": {"type": "string", "description": "Topic or question in Spanish, e.g. 'excepción de altura para edificio'."},
+                "mode": {"type": "string", "enum": list(q.MODES), "description": "Default 'hybrid'."},
+                "departamento": _P_DEPTO, "tema": _P_TEMA, "entity": _P_ENTITY,
+                "date_from": _P_FROM, "date_to": _P_TO,
+                "limit": {"type": "integer", "description": f"Results to return (default 10, max {SEARCH_MAX_LIMIT}).", "minimum": 1, "maximum": SEARCH_MAX_LIMIT},
+            },
+        ),
+        search_resoluciones,
+    ),
+    Tool(
+        "count_resoluciones",
+        "Count resolutions matching filters and/or a query, with breakdowns by year, departamento "
+        "and tema, a small sample, and a `meaning` sentence that says exactly what was counted: "
+        "read it and reflect it when you report the number. Without a query: an EXACT count of the "
+        "filters. With a query in mode 'keyword' (default): an EXACT count of resolutions containing "
+        "the words (match 'all' = every word, 'any' = at least one, 'raw' = your own FTS5 "
+        "expression such as 'altura AND (excepcion* OR tolerancia*)'). With mode 'semantic': an "
+        "ESTIMATE of how many resolutions have a passage similar in meaning to the query, at a "
+        "similarity threshold; treat it as approximate. For questions like 'how many X in the "
+        "last years' try several keyword formulations and compare with the semantic estimate.",
+        _obj(
+            {
+                "query": {"type": "string", "description": "Words, an FTS5 expression (match 'raw') or a concept (mode 'semantic'). Empty to count by filters only."},
+                "mode": {"type": "string", "enum": ["keyword", "semantic"], "description": "Default 'keyword' (exact)."},
+                "match": {"type": "string", "enum": ["all", "any", "raw"], "description": "Keyword mode only. Default 'all'."},
+                "departamento": _P_DEPTO, "tema": _P_TEMA, "entity": _P_ENTITY,
+                "date_from": _P_FROM, "date_to": _P_TO,
+                "min_similarity": {"type": "number", "description": f"Semantic mode only: cosine similarity threshold 0..1 (default {DEFAULT_MIN_SIMILARITY}). Higher = stricter.", "minimum": 0, "maximum": 1},
+                "top_n": {"type": "integer", "description": "Rows per breakdown (default 20).", "minimum": 1, "maximum": 200},
+            },
+        ),
+        count_resoluciones,
+    ),
+    Tool(
+        "get_resolucion",
+        "Read one resolution in full: numero, expediente, departamento, tema, fecha, resumen, "
+        "firmante, source_url, the body text (cut at max_chars, texto_truncated says so) and the "
+        "entities it mentions grouped by tipo with their roles. Use it before quoting or "
+        "summarizing a resolution.",
+        _obj(
+            {
+                "numero_or_id": _P_NUMERO,
+                "max_chars": {"type": "integer", "description": "Maximum characters of texto (default 6000).", "minimum": 1, "maximum": 200000},
+            },
+            ["numero_or_id"],
+        ),
+        get_resolucion,
+    ),
+    Tool(
+        "find_entities",
+        "Look up entities (people, companies, municipal offices, expedientes, cited resolutions, "
+        "norms, CI, RUT, padrones, vehicle plates, amounts, tenders) whose name contains every word "
+        "of `text`, ignoring case and accents, with how many resolutions mention each. Known "
+        "variants of one person or company (short/full name, with/without legal suffix) come back "
+        "as ONE row with the other forms under `variantes` and the resolutions of all of them "
+        "counted. Returns entity ids for entity_resolutions / related_entities. Rows of people, "
+        "organizations and RUTs also carry the actor they belong to: actor_id, actor_nombre (the "
+        "canonical name), actor_tipo (empresa, organismo_publico, organizacion, persona_fisica) and "
+        "rut when known; a RUT number as `text` finds the company. An organizacion row "
+        "has posible_persona_fisica: true when the 'company' may be a natural person trading under "
+        "their own name (count those in rankings, do not list their names).",
+        _obj(
+            {
+                "text": {"type": "string", "description": "Name or part of it, e.g. 'constructora del sur', '2026-1071-98-000293', 'ley 19889', or a RUT '216605180015'."},
+                "tipo": {"type": "string", "description": "Restrict to one tipo: persona, organizacion, unidad, expediente, resolucion, norma, ci, rut, padron, matricula, monto, licitacion."},
+                "limit": {"type": "integer", "description": "Default 20, max 100.", "minimum": 1, "maximum": 100},
+            },
+            ["text"],
+        ),
+        find_entities,
+    ),
+    Tool(
+        "entity_resolutions",
+        "Everything about one company, body, organization or person: give entity_id, actor_id, rut or "
+        "name. Returns the resolutions that mention it under any spelling, newest first, each with the "
+        "roles it plays there (e.g. proveedor, funcionario, cita, propio) and a context snippet "
+        "(`total` = exact number of resolutions), and `actor`: its canonical name, tipo, rut, "
+        "`resumen` (acts per grupo: compras, pagos, gasto_observado, sanciones, exoneraciones, "
+        "convenios, permisos, recursos, judicial, otros; per rol and moneda, with n_actos, total, "
+        "first and last date), `por_anio` and `actos` (the acts themselves, newest first, with "
+        "tipo_acto, monto, moneda, numero, fecha, source_url). Never add totals of different monedas. "
+        "Personnel acts of a person are left out unless incluir_personal is true.",
+        _obj(
+            {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME, "rut": _P_RUT, "actor_id": _P_ACTOR_ID,
+             "incluir_personal": {"type": "boolean", "description": "Also return the personnel acts (designations, leave, disciplinary files) of the person. Only when the user asks about the personnel acts of that specific person. Default false."},
+             "limit": {"type": "integer", "description": "Resolutions and acts to return. Default 30, max 200.", "minimum": 1, "maximum": 200}},
+        ),
+        entity_resolutions,
+    ),
+    Tool(
+        "related_entities",
+        "Entities that appear in the same resolutions as a given entity more than chance explains, "
+        "strongest association first (`compartidas` = resolutions in common, `resoluciones` = that "
+        "entity's total, `lift` = how many times more often they appear together than if they were "
+        "independent, `score` = compartidas * ln(lift), the ranking key). Officials who sign most "
+        "resolutions therefore do not show up as related to everything. "
+        "Use it to explore who/what is connected to a person, company or expediente. Also returns "
+        "`actor` with the summary of its acts per grupo (see entity_resolutions).",
+        _obj(
+            {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME, "rut": _P_RUT, "actor_id": _P_ACTOR_ID,
+             "limit": {"type": "integer", "description": "Default 20, max 100.", "minimum": 1, "maximum": 100}},
+        ),
+        related_entities,
+    ),
+    Tool(
+        "related_resolutions",
+        "Other resolutions related to a given one, with the reasons: shared entities (same "
+        "expediente, one citing the other, shared people/companies/norms, weighted by rarity) and "
+        "text similarity. Use it to follow a case across resolutions.",
+        _obj(
+            {"numero_or_id": _P_NUMERO,
+             "limit": {"type": "integer", "description": "Default 10, max 50.", "minimum": 1, "maximum": 50}},
+            ["numero_or_id"],
+        ),
+        related_resolutions,
+    ),
+    Tool(
+        "list_topics",
+        "The catalogue of departamentos and temas (the source's own categories) with the number "
+        "of resolutions and date range of each. Use it to learn the exact category names before "
+        "filtering, or to answer 'what does department X resolve about'.",
+        _obj(
+            {"departamento": _P_DEPTO,
+             "limit": {"type": "integer", "description": "Maximum temas to list (default 200).", "minimum": 1, "maximum": 2000}},
+        ),
+        list_topics,
+    ),
+]
+
+TOOLS_BY_NAME: dict[str, Tool] = {tool.name: tool for tool in TOOLS}
+
+_JSON_TYPES = {
+    "string": str, "integer": int, "number": (int, float), "boolean": bool,
+    "array": list, "object": dict,
+}
+
+
+# Argument names models send by mistake, accepted as the real one. Not part of the published
+# schema; the real name wins when both are given.
+_ARGUMENT_ALIASES = {"sql_query": {"sql_query": "sql", "query": "sql"}}
+
+
+def _check_arguments(tool: Tool, arguments: dict) -> dict:
+    props = tool.parameters["properties"]
+    aliases = _ARGUMENT_ALIASES.get(tool.name)
+    if aliases and any(alias in arguments for alias in aliases):
+        arguments = dict(arguments)
+        for alias, real in aliases.items():
+            if alias in arguments:
+                value = arguments.pop(alias)
+                if arguments.get(real) is None:
+                    arguments[real] = value
+    unknown = sorted(set(arguments) - set(props))
+    if unknown:
+        raise ToolError("invalid_arguments", f"unknown argument(s) for {tool.name}: {', '.join(unknown)}",
+                        f"allowed: {', '.join(props)}")
+    missing = [name for name in tool.parameters["required"] if arguments.get(name) is None]
+    if missing:
+        raise ToolError("invalid_arguments", f"missing required argument(s) for {tool.name}: {', '.join(missing)}")
+    clean = {}
+    for name, value in arguments.items():
+        if value is None:
+            continue
+        spec = props[name]
+        kinds = spec.get("type")
+        kinds = [kinds] if isinstance(kinds, str) else (kinds or [])
+        if kinds == ["string"] and isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = str(value)           # models often send ids as numbers
+        elif kinds in (["integer"], ["number"]) and isinstance(value, str):
+            try:
+                value = int(value) if kinds == ["integer"] else float(value)
+            except ValueError:
+                pass
+        if kinds:
+            ok = any(
+                isinstance(value, _JSON_TYPES[kind]) and not (kind in ("integer", "number") and isinstance(value, bool))
+                for kind in kinds
+            )
+            if not ok:
+                raise ToolError("invalid_arguments", f"{name} must be of type {' or '.join(kinds)}")
+        if "enum" in spec and value not in spec["enum"]:
+            raise ToolError("invalid_arguments", f"{name} must be one of {spec['enum']}")
+        clean[name] = value
+    return clean
+
+
+def call_tool(name: str, arguments: dict | None = None) -> dict:
+    """Run a tool by name. Never raises: failures come back as {"error": {...}}."""
+    started = time.perf_counter()
+    tool = TOOLS_BY_NAME.get(name)
+    try:
+        if tool is None:
+            raise ToolError("unknown_tool", f"no tool named {name!r}", f"available: {', '.join(TOOLS_BY_NAME)}")
+        if arguments is not None and not isinstance(arguments, dict):
+            raise ToolError("invalid_arguments", "arguments must be an object")
+        result = tool.fn(**_check_arguments(tool, arguments or {}))
+    except ToolError as exc:
+        result = exc.to_dict()
+    except sqlite3.Error as exc:
+        result = ToolError("sqlite_error", str(exc)).to_dict()
+    except Exception as exc:   # a tool bug must not take the server or the chat loop down
+        result = ToolError("internal_error", f"{type(exc).__name__}: {exc}").to_dict()
+    result = dict(result)
+    result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return result
+
+
+def tool_specs(style: str = "anthropic") -> list[dict]:
+    """The registry in the shape LLM APIs expect.
+
+    'anthropic': [{name, description, input_schema}]; 'openai': [{type: function, function:
+    {name, description, parameters}}]; 'mcp': [{name, description, inputSchema}].
+    """
+    if style == "anthropic":
+        return [{"name": t.name, "description": t.description, "input_schema": t.parameters} for t in TOOLS]
+    if style == "openai":
+        return [
+            {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
+            for t in TOOLS
+        ]
+    if style == "mcp":
+        return [{"name": t.name, "description": t.description, "inputSchema": t.parameters} for t in TOOLS]
+    raise ValueError(f"unknown style {style!r}")
+
+
+_warm_lock = threading.Lock()
+
+
+def warm_up() -> None:
+    """Load the embedding model now (about a second) so the first semantic call is fast."""
+    with _warm_lock:
+        try:
+            embedder_mod.get_embedder().embed(["calentamiento"])
+        except Exception:
+            pass   # semantic tools will report the real error when called

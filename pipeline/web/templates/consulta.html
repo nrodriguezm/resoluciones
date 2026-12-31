@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Consulta SQL{% endblock %}
+{% block content %}
+<h1>Consulta SQL (solo lectura)</h1>
+<div class="cols wide-left">
+<section>
+  <form class="filters" action="/consulta" method="get">
+    <label for="sql">Una sentencia SELECT / WITH / PRAGMA de lectura</label>
+    <textarea id="sql" name="sql" rows="8" spellcheck="false" placeholder="select count(*) from resoluciones">{{ sql }}</textarea>
+    <div class="row"><label>Máx. filas <input name="max_rows" type="number" min="1" max="2000" value="{{ max_rows }}"></label><button type="submit">Ejecutar</button></div>
+  </form>
+  <p class="muted small">Pasa por la herramienta <code>sql_query</code>: base abierta en solo lectura, sin escrituras ni DDL, ~10 s, celdas cortadas a 2000 caracteres.
+  <code>reso_norm(texto)</code> pasa a mayúsculas sin tildes. Las cédulas con formato reconocible se ocultan en pantalla.</p>
+
+  {% if error %}
+  <div class="box error" role="alert"><strong>Consulta rechazada ({{ error.type }})</strong>: {{ error.message }}{% if error.hint %}<br><span class="muted">{{ error.hint }}</span>{% endif %}</div>
+  {% elif result %}
+  <p><strong>{{ result.row_count }}</strong> fila(s) · {{ result.query_ms }} ms{% if result.truncated %} · <span class="badge warn">truncado: hay más filas</span>{% endif %}{% if result.cells_truncated %} · celdas largas cortadas{% endif %}</p>
+  {% if result.rows %}
+  <div class="scroll"><table>
+    <thead><tr>{% for c in result.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for row in result.rows %}<tr>{% for cell in row %}<td{% if cell is number %} class="n"{% endif %}>{% if cell is none %}<span class="muted">null</span>{% else %}{{ cell }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">La consulta no devolvió filas.</p>{% endif %}
+  {% endif %}
+
+  <h2>Ejemplos</h2>
+  <ul class="examples">{% for title, q in examples %}<li><a href="/consulta?{{ qs(sql=q) }}">{{ title }}</a><pre class="sql">{{ q }}</pre></li>{% endfor %}</ul>
+
+  <h2>API para otros programas</h2>
+  <p>Las mismas herramientas, en JSON: <code>GET /api/tools</code> las lista; <code>POST /api/tool/{nombre}</code> con los argumentos como cuerpo JSON.</p>
+  <pre class="sql">curl -s -X POST http://127.0.0.1:8787/api/tool/sql_query \
+  -H 'Content-Type: application/json' \
+  -d '{"sql": "select count(*) from resoluciones"}'</pre>
+  <p class="muted small">La API devuelve los datos tal como están en la base, sin ocultar cédulas: no exponerla fuera de esta máquina.</p>
+</section>
+<aside>
+  <h2>Esquema</h2>
+  {% for t in tables %}
+  <details><summary><code>{{ t.name }}</code> <span class="muted">{{ t.rows|num }}</span></summary><ul class="plain small">{% for c in t.columns %}<li><code>{{ c }}</code></li>{% endfor %}</ul></details>
+  {% endfor %}
+  <h3>Vistas</h3>
+  <ul class="plain small">{% for v in views %}<li><a href="/consulta?{{ qs(sql='select * from ' ~ v ~ ' limit 20') }}"><code>{{ v }}</code></a></li>{% endfor %}</ul>
+</aside>
+</div>
+{% endblock %}

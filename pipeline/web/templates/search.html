@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, oficial, badge %}
+{% block title %}Buscar{% endblock %}
+{% block content %}
+<h1>Buscar resoluciones</h1>
+<form class="filters" action="/buscar" method="get">
+  <div class="row">
+    <label class="grow">Consulta <input name="q" type="search" value="{{ form.q }}" placeholder="palabras, pregunta o número"></label>
+    <label>Modo
+      <select name="modo">{% for key, label in MODES.items() %}<option value="{{ key }}" {{ 'selected' if form.modo == key }}>{{ label }}</option>{% endfor %}</select>
+    </label>
+  </div>
+  <div class="row">
+    <label>Departamento
+      <select name="departamento"><option value="">(todos)</option>
+        {% for d in departamentos %}<option value="{{ d.departamento }}" {{ 'selected' if form.departamento == d.departamento }}>{{ d.departamento }} ({{ d.resoluciones }})</option>{% endfor %}
+        {% if form.departamento and form.departamento not in departamentos|map(attribute='departamento') %}<option selected>{{ form.departamento }}</option>{% endif %}
+      </select></label>
+    <label>Tema <input name="tema" value="{{ form.tema }}" placeholder="ej. licitaciones"></label>
+    <label>Tipo de acto
+      <select name="tipo_acto"><option value="">(todos)</option>
+        {% for x in tipos %}<option value="{{ x.tipo_acto }}" {{ 'selected' if form.tipo_acto == x.tipo_acto }}>{{ x.tipo_acto }} ({{ x.n }})</option>{% endfor %}
+      </select></label>
+    <label>Entidad <input name="entidad" value="{{ form.entidad }}" placeholder="empresa, padrón, expediente…"></label>
+    <label>Desde <input name="desde" type="date" value="{{ form.desde }}"></label>
+    <label>Hasta <input name="hasta" type="date" value="{{ form.hasta }}"></label>
+    <button type="submit">Buscar</button>
+  </div>
+  <p class="muted small"><strong>híbrido</strong>: combina significado y palabras · <strong>semántico</strong>: por significado, aunque el texto use otras palabras ·
+  <strong>texto</strong>: palabras exactas (prefijos; frases entre comillas). La búsqueda corre en esta máquina; nada sale a terceros.</p>
+</form>
+
+{% if error %}<div class="box error"><strong>{{ error.message }}</strong>{% if error.hint %}<br><span class="muted">{{ error.hint }}</span>{% endif %}</div>{% endif %}
+
+{% if active %}
+  {% for c in counts %}
+  <p class="countline">
+    {% if c.kind == 'exact' %}<span class="badge ok">exacto</span> <strong>{{ c.total|num }}</strong> {{ c.label }}.
+    {% else %}<span class="badge warn">aproximado</span> <strong>≈ {{ c.total|num }}</strong> {{ c.label }} (similitud ≥ {{ c.min_similarity }}).
+      <span class="muted">Es una estimación: cambia mucho con el umbral
+      {%- if c.by_min_similarity %} ({% for s in c.by_min_similarity %}≥ {{ s.min_similarity }}: {{ s.count }}{{ '; ' if not loop.last }}{% endfor %}){% endif %}. No citar como cifra.</span>
+    {% endif %}
+    {% if c.meaning %}<details class="inline"><summary>qué se contó</summary><span class="muted">{{ c.meaning }}</span></details>{% endif %}
+  </p>
+  {% endfor %}
+  {% for n in notes %}<p class="muted">{{ n }}</p>{% endfor %}
+
+  {% if results %}
+  <p class="muted small">Se muestran {{ results|length }} resultados{% if form.q %} ordenados por relevancia{% else %}, los más nuevos primero{% endif %} (la lista no es el total: el total es la línea de arriba).</p>
+  <ol class="results">
+  {% for r in results %}
+    <li>
+      <div class="head">{{ reso_link(r.numero, r.id) }} <span class="muted">· {{ r.fecha }}</span>
+        {% if r.acto %}{{ badge(r.acto.tipo_acto) }} {{ badge(r.acto.resultado, 'soft') }}{% endif %}
+        {% if r.similarity %}<span class="muted small">similitud {{ r.similarity }}</span>{% endif %}</div>
+      <div class="cat">{{ r.departamento }} › {{ r.tema }}</div>
+      <div class="resumen">{{ r.resumen }}</div>
+      {% if r.snippet and r.snippet != r.resumen %}<div class="snip">{{ r.snippet|snippet }}</div>{% endif %}
+      <div class="links"><a href="{{ reso_href(r.id) }}">ver detalle</a> {{ oficial(r.source_url) }}</div>
+    </li>
+  {% endfor %}
+  </ol>
+  {% elif not error %}
+  <p class="empty">No hay resoluciones que coincidan con esta búsqueda en lo descargado hasta ahora. Probar otro modo, menos filtros, o revisar la <a href="/">cobertura</a>.</p>
+  {% endif %}
+{% else %}
+  <p class="empty">Escribir una consulta o elegir algún filtro.</p>
+{% endif %}
+{% endblock %}

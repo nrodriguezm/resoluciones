@@ -4,23 +4,73 @@
 
 Pipeline to ingest, classify, and extract structured data from Intendencia de Montevideo municipal resolutions (resoluciones). Source: Lotus Domino "gestar" system.
 
+## Status and plan
+
+- Roadmap: `docs/plan.md` and the Roadmap tracking issue #37 (epics #23-#28 with sub-issues).
+- All current code is on branch `local-semantic-pipeline` (draft PR #21); `main` still has the old scaffold.
+- The retrieval loop runs on spider1 (container `resoluciones-loop`, data in `~/resoluciones-data`
+  there; see `docs/deploy-spider1.md`). Do not start `scripts/backfill.sh` anywhere else while it runs.
+  The gateway / MCP / Telegram part of that document is **not executed** and needs the owner's approval.
+
 ## Architecture
 
-- `pipeline/collectors/` — scrape index views and individual documents from IMM Domino site
-- `pipeline/transforms/` — LLM-based classification and extraction
+Stages: crawl -> parse -> entities -> aliases -> facts -> embed -> classify. `scripts/backfill.sh`
+runs them month by month, backwards, then keeps the last days fresh.
+
+- `pipeline/collectors/` — daily index walker and document fetcher for the IMM Domino site
 - `pipeline/storage/` — raw HTML file writer with idempotency (SHA256)
-- `pipeline/delivery/` — FastAPI read endpoints
-- `pipeline/jobs/run_*.py` — orchestrated pipeline steps
-- `pipeline/sql/schema.sql` — Postgres schema (raw + normalized two-tier)
-- `pipeline/config/settings.py` — configuration (DATABASE_URL, paths, rate limits)
+- `pipeline/transforms/` — HTML parser, rule-based entity extractor, kind-of-act classifier,
+  traffic-fine list parser, kNN classifier, chunker, local embedder
+- `pipeline/search/` — query library: hybrid search, topics, entities, related
+- `pipeline/tools/` — the tool registry (`core.py`: `sql_query`, `search_resoluciones`, ...) and the
+  MCP server; every client (CLI, chatbot, web, MCP) goes through it
+- `pipeline/chat/` — answer engines (`claude -p` headless, `anthropic` SDK), system prompt, Telegram
+- `pipeline/web/` — local web explorer (FastAPI + Jinja2, server-rendered, offline)
+- `pipeline/alerts/`, `pipeline/eval/` — watches and digest; catalog replay and grading
+- `pipeline/jobs/` — one module per `reso` subcommand; each exposes `register(subparsers)`
+- `pipeline/cli.py` — `reso` entry point
+- `pipeline/sql/` — `schema.sql` (raw + normalized + search), `facts.sql`, `classify.sql`, `alerts.sql`
+- `pipeline/db.py` — `connect()` (loads sqlite-vec, applies schema) and `pipeline_run()`
+- `pipeline/config/settings.py` — configuration (paths, URLs, rate limits, embedding model)
+- `docs/` — `querying.md`, `chatbot.md`, `web.md`, `alerts.md`, `catalog/` (questions, bot
+  instructions, `cases.json`), `classification/`, `insights/`
+
+## Commands
+
+```bash
+uv sync
+uv run pytest                      # must pass before every commit
+uv run reso stats                  # coverage and latest runs
+uv run reso sql "select ..."       # read-only SQL (the sqlite3 CLI is not installed)
+uv run reso tool                   # list / call the query tools
+uv run reso ask "..."              # one question through the chat engine
+uv run reso eval --recipes-only    # replay the catalog recipes, no model call
+uv run reso web                    # http://127.0.0.1:8787/
+scripts/backfill.sh 2022 50        # the retrieval loop (start year, disk cap in GB)
+```
 
 ## Conventions
 
-- Python 3.11+, follow rupe conventions (see /home/nrodriguezm/claw/rupe/ for reference)
+- Python 3.12, managed with uv (`uv sync`, `uv run reso ...`, `uv run pytest`)
+- Local-first: no cloud calls in the pipeline; embeddings run on CPU via fastembed. Only `reso ask`,
+  `reso telegram` and `reso eval` (without `--recipes-only`) call a model
+- The repo is public and the documents contain personal data: never commit `data/`, anonymize test
+  fixtures, and keep names of private individuals and C.I. numbers out of docs, issues and commits
+- Plates are searchable but never joined to a person name or C.I.
 - All jobs log to `pipeline_runs` table for telemetry
-- Raw HTML files stored at `data/raw/{year}/{month}/{unid}.html`
+- Raw HTML files stored at `data/raw/{year}/{month}/{unid}.html`, bytes untouched (ISO-8859-1)
 - Idempotent operations: check `payload_hash` before re-fetching/re-processing
-- Scraping: 1-2s delay between requests, respect robots.txt
+- Commit only with the tests green (`uv run pytest && git commit ...`)
+
+## Scraping rules
+
+- One crawler at a time. Never run a second crawl or the site's search while the loop is running
+- `RESO_REQUEST_DELAY` is 2.5 s in the loop; do not lower it. A faster crawl got the client challenged
+- The site's bot protection answers with a challenge page as HTTP 200. The crawler detects it
+  (`Blocked`, exit code 3) and the loop sleeps 2 hours. Never try to get around it
+- A month that ends with `pending > 0` is retried, not skipped
+- `scripts/backfill.sh` is executed by a long-running bash: edit it through a temp file + `mv`, then
+  restart the loop
 
 ## GitHub Workflow
 
@@ -29,11 +79,16 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 - Work in branch `openclaw/{issue-number}-{slug}`
 - Open PR referencing the issue when done
 - Add `openclaw:review` label to the issue
+- New work items go under the matching epic of the Roadmap issue as sub-issues
 
 ## Database
 
-- Local Postgres: `postgresql://resoluciones:$POSTGRES_PASSWORD@postgres:5432/resoluciones`
-- Tables: `raw_page_snapshots`, `resoluciones`, `infracciones`, `pipeline_runs`
+- Local SQLite file `data/resoluciones.db` (FTS5 + sqlite-vec). Postgres/Supabase is a later option (#10).
+- Core tables: `raw_documents`, `resoluciones` (+ `resoluciones_fts`), `chunks` (+ `chunks_vec`), `entities` (+ `entities_fts`, trigram), `resolucion_entities`, `entity_extractions`, `entity_aliases`, `actores` + `actor_entities` (one row per real-world party; `reso aliases`), `pipeline_runs`
+- Facts: `actos`, `acto_partes` (which actor an act is about; `reso facts`), `acto_urbanismo`, `organos`, `multas_transito`, `multas_transito_docs`, and the `v_*` views (`v_excepciones_altura`, `v_exoneraciones`, `v_adjudicaciones`, `v_multas_*`, `v_actor_actos`, `v_actor_resumen`, ...). `uv run reso tool describe_schema` is the reference
+- Classification: `cls_labels`, `cls_seeds`, `cls_gold`. Alerts: `watches`, `watch_hits`, `eval_runs`
+- Group and filter categories on `resoluciones.departamento_norm` / `tema_norm` (canonical; alias map in `pipeline/config/category_aliases.py`), never on the raw `departamento` / `tema`
+- Schema changes must be additive (`pipeline/db.py::_migrate`: guarded `alter table ... add column`, new tables, new indexes) and backfills must commit in small batches (`db.refresh_derived`): other jobs write to the same file
 
 ## Obsidian Coordination
 

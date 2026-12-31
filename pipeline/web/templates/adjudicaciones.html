@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, entity_link %}
+{% block title %}Adjudicaciones{% endblock %}
+{% block content %}
+<h1>Adjudicaciones</h1>
+<p class="lead">Adjudicaciones y ampliaciones, una fila por resolución.</p>
+<div class="box info"><ul>
+  <li>El monto es el del resumen oficial cuando uno es claramente el objeto del acto; puede ser un total, una cuota o una estimación. <strong>No sumar con pagos ni reiteraciones</strong>: la misma compra se resuelve varias veces.</li>
+  <li>Empresa, procedimiento y licitación se extraen por reglas del resumen: «—» significa que el resumen no lo dice.</li>
+</ul></div>
+{% if filas %}
+<p><span class="badge ok">exacto</span> <strong>{{ resumen.n }}</strong> actos entre {{ resumen.desde }} y {{ resumen.hasta }} ({{ resumen.sin_monto }} sin monto, {{ resumen.sin_empresa }} sin empresa identificada).</p>
+<div class="cols">
+<section><h2>Totales por moneda</h2>
+<table class="narrow"><thead><tr><th>Moneda</th><th class="n">Actos con monto</th><th class="n">Total</th><th class="n">Mayor</th></tr></thead>
+<tbody>{% for x in totales %}<tr><td>{{ x.moneda }}</td><td class="n">{{ x.n }}</td><td class="n">{{ x.total|num }}</td><td class="n">{{ x.mayor|num }}</td></tr>{% endfor %}</tbody></table>
+<p class="muted small">Solo actos con resultado «autoriza» y monto.</p></section>
+<section><h2>Por procedimiento</h2>
+<table class="narrow"><thead><tr><th>Procedimiento</th><th class="n">Actos</th><th class="n">Total $</th></tr></thead>
+<tbody>{% for x in procs %}<tr><td>{{ x.procedimiento }}</td><td class="n">{{ x.n }}</td><td class="n">{{ x.total_uyu|num }}</td></tr>{% endfor %}</tbody></table></section>
+</div>
+<p class="tabs">Ordenar por:
+  <a class="{{ 'on' if orden == 'monto_desc' }}" href="/adjudicaciones?orden=monto_desc">monto ↓</a>
+  <a class="{{ 'on' if orden == 'monto_asc' }}" href="/adjudicaciones?orden=monto_asc">monto ↑</a>
+  <a class="{{ 'on' if orden == 'fecha' }}" href="/adjudicaciones?orden=fecha">fecha</a>
+  <a class="{{ 'on' if orden == 'empresa' }}" href="/adjudicaciones?orden=empresa">empresa</a></p>
+<div class="scroll"><table>
+  <thead><tr><th>Resolución</th><th>Fecha</th><th>Empresa</th><th class="n">Monto</th><th>Procedimiento</th><th>Licitación</th><th>Departamento</th><th>Resultado</th><th>Resumen</th></tr></thead>
+  <tbody>{% for a in filas %}<tr><td>{{ reso_link(a.numero) }}</td><td>{{ a.fecha }}</td><td>{{ entity_link(a.beneficiario_entity_id, a.empresa) }}</td>
+    <td class="n">{% if a.monto is not none %}{{ a.moneda }} {{ a.monto|num }}{% else %}—{% endif %}</td><td>{{ a.procedimiento or '—' }}</td><td>{{ a.licitacion or '—' }}</td>
+    <td>{{ a.departamento or '—' }}</td><td>{{ a.resultado }}</td><td class="wide">{{ a.resumen }}</td></tr>{% endfor %}</tbody>
+</table></div>
+{% else %}
+<p class="empty">No hay adjudicaciones en lo descargado.</p>
+{% endif %}
+{% endblock %}

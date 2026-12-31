@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Entidades{% endblock %}
+{% block content %}
+<h1>Entidades</h1>
+<p class="muted">Empresas, unidades municipales, expedientes, padrones, normas, licitaciones y personas mencionadas en las resoluciones.
+No hay un índice para recorrer: se busca por nombre. Los números de cédula no se muestran ni se pueden buscar aquí.</p>
+<form class="filters" action="/entidades" method="get">
+  <div class="row">
+    <label class="grow">Nombre o parte <input name="q" type="search" value="{{ q }}" placeholder="ej. cooperativa, 2026-1071-98-000293, ley 19889" required minlength="2"></label>
+    <label>Tipo <select name="tipo"><option value="">(todos)</option>{% for k, label in TIPO_LABELS.items() %}<option value="{{ k }}" {{ 'selected' if tipo == k }}>{{ label }}</option>{% endfor %}</select></label>
+    <button type="submit">Buscar</button>
+  </div>
+</form>
+{% if error %}<div class="box error">{{ error.message }}</div>{% endif %}
+{% if q %}
+  {% if entities %}
+  <div class="scroll"><table><thead><tr><th>Entidad</th><th>Tipo</th><th class="n">Resoluciones</th></tr></thead>
+  <tbody>{% for e in entities %}<tr><td><a href="/entidad/{{ e.id }}">{{ e.nombre }}</a>{% if e.variantes %} <span class="muted small">({{ e.variantes|length }} variantes)</span>{% endif %}</td><td>{{ e.tipo }}</td><td class="n">{{ e.resoluciones }}</td></tr>{% endfor %}</tbody></table></div>
+  <p class="muted small">Hasta 50 coincidencias, cada palabra debe estar en el nombre.</p>
+  {% elif not error %}
+  <p class="empty">Ninguna entidad contiene «{{ q }}». Una persona o empresa puede estar en el texto sin tener entidad: probar la <a href="/buscar?{{ qs(q=q, modo='keyword') }}">búsqueda de texto</a>.</p>
+  {% endif %}
+{% else %}
+  <p class="empty">Escribir un nombre para buscar.</p>
+{% endif %}
+{% endblock %}

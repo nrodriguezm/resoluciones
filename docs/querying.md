@@ -1,0 +1,449 @@
+# Querying the resolutions
+
+One set of tools (`pipeline/tools/core.py`, the `TOOLS` registry) answers questions over
+`data/resoluciones.db`. The same ten tools are reachable three ways:
+
+| From | How |
+|---|---|
+| Shell | `reso sql "select ..."`, `reso tool NAME '{json args}'`, plus `reso search / topics / entity / related` |
+| Claude Code or any MCP client | `reso mcp` (stdio server), see [MCP](#mcp) |
+| Python / a chatbot | `from pipeline.tools import TOOLS, call_tool, tool_specs` |
+
+Everything is read-only: each call opens the database with `mode=ro`, so it is safe to query
+while `reso crawl` / `reso embed` are writing.
+
+## Three ways to ask
+
+| Style | Good for | Tools |
+|---|---|---|
+| **Logic** (SQL) | exact counts, group by, joins, date ranges, "which / how many / top N" | `sql_query`, `count_resoluciones`, `list_topics`, `entity_resolutions` |
+| **Text** (FTS5) | exact words, names, numbers, expedientes, legal terms | `search_resoluciones` mode `keyword`, `count_resoluciones` with a query, `resoluciones_fts match` in SQL |
+| **Semantic** (vectors) | a topic phrased in your own words, when you do not know the official wording | `search_resoluciones` mode `semantic` / `hybrid`, `count_resoluciones` mode `semantic` |
+
+A count question usually needs two steps: *find the wording* with semantic search, then
+*count it exactly* with keywords or SQL. A semantic count is an estimate and is labelled as
+such (`count_kind: "approximate"`); a keyword or filter count is exact (`count_kind: "exact"`)
+but only counts what was crawled: check the date range first.
+
+## The tools
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `describe_schema` | `top_n` | tables, columns, row counts, date range, resolutions per year, departamento / tema values, entity tipos and roles, query-writing notes |
+| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`; one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
+| `search_resoluciones` | `query`, `mode`, `departamento`, `tema`, `entity`, `date_from`, `date_to`, `limit` | ranked resolutions with snippet and `source_url` (a list, not a total) |
+| `count_resoluciones` | same filters, plus `match` (`all` / `any` / `raw`), `min_similarity`, `top_n` | `total`, `by_year`, `by_departamento`, `by_tema`, `sample`, and `meaning`: what exactly was counted |
+| `get_resolucion` | `numero_or_id`, `max_chars` | the full record: text, entities grouped by tipo, `source_url` |
+| `find_entities` | `text`, `tipo`, `limit` | entities whose name contains every word, with how many resolutions mention each |
+| `entity_resolutions` | `entity_id`, `name`, `rut` or `actor_id`; `limit`, `incluir_personal` | resolutions mentioning the entity under any spelling, with its roles and context, plus `actor`: what was decided about it per group and currency |
+| `related_entities` | `entity_id`, `name`, `rut` or `actor_id`; `limit` | entities appearing in the same resolutions |
+| `related_resolutions` | `numero_or_id`, `limit` | related resolutions and why (shared entities, similarity) |
+| `list_topics` | `departamento`, `limit` | departamento / tema catalogue with counts and date ranges |
+
+Failures come back as `{"error": {"type", "message", "hint"}}` (never an exception), with the
+SQLite message when there is one, so a model can correct its query and retry.
+
+`reso tool` with no arguments prints this list from the registry itself.
+
+## Data model in one minute
+
+- `resoluciones`: `id, numero, expediente, departamento, tema, fecha (yyyy-mm-dd), resumen, texto, firmante, source_url`.
+- `resoluciones_fts`: FTS5 over `numero, resumen, tema, texto`; `rowid = resoluciones.id`.
+- `entities (id, tipo, valor_norm, nombre)` and `resolucion_entities (resolucion_id, entity_id, rol, contexto)`.
+  - `tipo`: persona, organizacion, unidad, expediente, resolucion, norma, ci, rut, padron,
+    matricula, monto, licitacion. Tipos starting with `_` are internal markers: exclude them.
+  - `rol`: `propio` is the resolution's own numero / expediente (a self-reference: exclude it
+    when asking "what cites X"), `cita`, `proveedor`, `funcionario`, `firmante`, `ciudadano`,
+    `pasante`, `nomina`, or empty.
+  - `valor_norm` is UPPERCASE without accents; match names there.
+- `chunks` + `chunks_vec`: the embedded text pieces (`chunks_vec.rowid = chunks.id`).
+- `reso_norm(text)` is available in `sql_query`: uppercase, accents stripped. The source writes
+  the same departamento with and without accents, so compare with
+  `departamento_norm = 'ASESORIA JURIDICA'` (the non-SQL tools already do this).
+
+FTS5 `MATCH` syntax (tokenizer `unicode61 remove_diacritics`: case and accents are ignored):
+
+| Expression | Matches |
+|---|---|
+| `altura excepcion` | both words (implicit AND) |
+| `altura OR tolerancia`, `multa NOT transito` | boolean, operators in capitals |
+| `"permiso de construccion"` | the exact phrase |
+| `exonera*` | prefix: exonerar, exoneración, exonerado (there is no stemming) |
+| `NEAR(altura excepcion, 15)` | both words within 15 tokens |
+| `resumen: licitacion`, `{resumen tema}: multa` | only in those columns |
+| `"925/26"`, `"2026-1071-98-000293"` | tokens with punctuation go in double quotes |
+
+## Worked examples
+
+All of these run against the current database (`uv run reso ...`).
+
+### 1. Logic: resolutions per departamento
+
+```bash
+uv run reso sql "select departamento_norm as departamento, count(*) as n
+                 from resoluciones group by 1 order by n desc limit 10"
+```
+
+```
+departamento                           n
+------------------------------------  --
+SECRETARIA GENERAL                    62
+GESTION HUMANA Y RECURSOS MATERIALES  32
+ASESORIA JURIDICA                     30
+...
+```
+
+The numbers grow with the crawl. `--json` prints the raw tool result instead of a table.
+
+### 2. Logic: what is covered (always check before quoting a count)
+
+```bash
+uv run reso sql "select substr(fecha,1,4) as anio, count(*) as n, min(fecha) as desde, max(fecha) as hasta
+                 from resoluciones group by 1 order by 1"
+```
+
+### 3. Logic: topics of one departamento in a date range
+
+```bash
+uv run reso sql "select tema, count(*) as n from resoluciones
+                 where departamento_norm = ? and fecha between ? and ?
+                 group by 1 order by n desc limit 15" \
+  -p "SECRETARIA GENERAL" -p 2026-12-01 -p 2026-12-31
+```
+
+The same through the counting tool, which also resolves a partial name (`'secretaria'`):
+
+```bash
+uv run reso tool count_resoluciones '{"departamento": "secretaria general", "date_from": "2026-12-01", "date_to": "2026-12-31"}'
+```
+
+### 4. Text: exact keyword count, by year
+
+"How many resolutions talk about a height exception?" Count the wording, with synonyms and
+prefixes, and get the year / departamento / tema breakdown plus a sample to read:
+
+```bash
+uv run reso tool count_resoluciones '{"query": "altura* AND (excepcion* OR tolerancia* OR \"mayor altura\")", "match": "raw"}'
+```
+
+`count_kind` is `exact` and `meaning` spells out that it counts wording, not meaning (and the
+total is 0 until the crawl has reached resolutions with that wording). The same
+in plain SQL:
+
+```bash
+uv run reso sql "select substr(r.fecha,1,4) as anio, count(*) as n
+                 from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid
+                 where resoluciones_fts match ? group by 1 order by 1" \
+  -p 'altura* AND (excepcion* OR tolerancia* OR "mayor altura")'
+```
+
+### 5. Semantic: find the wording first, then estimate
+
+```bash
+uv run reso search "edificio que supera la altura máxima permitida" --mode semantic --limit 5
+uv run reso tool count_resoluciones '{"query": "excepción para construir un edificio más alto que lo permitido", "mode": "semantic", "min_similarity": 0.6}'
+```
+
+The second call returns `count_kind: "approximate"`, the count at several thresholds
+(`by_min_similarity`), the best matches (`sample`) and the weakest ones still counted
+(`weakest_counted`). Read those: if the weakest are off-topic, raise `min_similarity`. Use
+the vocabulary found here to write the exact query of example 4.
+
+### 6. Text + filters: keyword search inside a departamento
+
+```bash
+uv run reso search "multa reincidencia" --mode keyword --depto "secretaria general" --from 2026-12-01 --limit 5
+uv run reso sql "select r.numero, r.fecha, r.tema, snippet(resoluciones_fts, 3, '[', ']', ' … ', 12) as donde
+                 from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid
+                 where resoluciones_fts match ? order by bm25(resoluciones_fts) limit 5" \
+  -p 'NEAR(multa reincidencia, 12)'
+```
+
+### 7. Entities: companies appearing as supplier, by departamento
+
+```bash
+uv run reso sql "select r.departamento_norm as departamento, e.nombre as empresa,
+                        count(distinct r.id) as resoluciones
+                 from resolucion_entities re
+                 join entities e on e.id = re.entity_id
+                 join resoluciones r on r.id = re.resolucion_id
+                 where e.tipo = 'organizacion' and re.rol = 'proveedor'
+                 group by 1, e.id order by resoluciones desc limit 20"
+```
+
+For awards specifically, intersect with the text: add
+`and r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'adjudic*')`,
+or filter `r.tema` after looking at `reso topics`. Entities come from conservative rules
+(precise, not exhaustive), so cross-check a name with FTS as in example 8.
+
+### 8. Entities: everything about a person or company
+
+```bash
+uv run reso tool find_entities '{"text": "servicio", "tipo": "unidad", "limit": 5}'
+uv run reso tool entity_resolutions '{"entity_id": 1, "limit": 5}'
+uv run reso tool related_entities '{"entity_id": 1, "limit": 10}'
+```
+
+`find_entities` returns ids; `entity_resolutions` takes `entity_id` or a `name` (when a name
+is ambiguous the candidates come back in the error so one can be picked). A name that has no
+entity row can still be counted in the text:
+
+```bash
+uv run reso tool count_resoluciones '{"query": "\"intendencia de montevideo\"", "match": "raw"}'
+```
+
+### 9. Entities + logic: most cited norms, and the amounts in one tema
+
+```bash
+uv run reso sql "select e.nombre as norma, count(distinct re.resolucion_id) as resoluciones
+                 from entities e join resolucion_entities re on re.entity_id = e.id
+                 where e.tipo = 'norma' group by e.id order by resoluciones desc limit 10"
+uv run reso sql "select r.tema, count(distinct r.id) as resoluciones, count(*) as montos
+                 from resolucion_entities re
+                 join entities e on e.id = re.entity_id and e.tipo = 'monto'
+                 join resoluciones r on r.id = re.resolucion_id
+                 where e.valor_norm like 'UR %' group by 1 order by resoluciones desc limit 10"
+```
+
+### 10. Follow a case: read one resolution and what relates to it
+
+```bash
+uv run reso sql "select numero, fecha, tema from resoluciones order by fecha desc, id desc limit 3"
+uv run reso tool get_resolucion '{"numero_or_id": "1", "max_chars": 1500}'
+uv run reso tool related_resolutions '{"numero_or_id": "1", "limit": 5}'
+```
+
+`numero_or_id` accepts a numero (`925/26/5110`), an internal id or an expediente.
+
+### 11. Semantic search in raw SQL (rarely needed)
+
+`search_resoluciones` is the normal door. `chunks_vec` is still queryable, e.g. the passages
+nearest to an existing chunk:
+
+```bash
+uv run reso sql "select c.resolucion_id, round(1 - knn.distance, 3) as similitud, substr(c.texto, 1, 90) as texto
+                 from (select rowid, distance from chunks_vec
+                       where embedding match (select embedding from chunks_vec order by rowid limit 1) and k = 5) knn
+                 join chunks c on c.id = knn.rowid order by knn.distance"
+```
+
+## What `sql_query` allows
+
+One statement, reading only. Enforced in layers, each sufficient for the main database:
+
+1. the file is opened `file:...?mode=ro` (a separate connection per call);
+2. `pragma query_only = on` and `SQLITE_LIMIT_ATTACHED = 0` (no `ATTACH`, no `VACUUM INTO`);
+3. an authorizer that allows only SELECT / READ / functions / a list of read-only pragmas and
+   denies everything else (INSERT, UPDATE, DELETE, DDL, transactions, other pragmas,
+   `load_extension`);
+4. Python's `sqlite3` refuses more than one statement per call.
+
+Limits: a progress handler stops the query after `RESO_SQL_TIMEOUT` seconds (default 10);
+`max_rows` (default 200, at most 2000) with `truncated: true` when more rows exist; text cells
+are cut at 2000 characters and blobs are replaced by their size (`cells_truncated: true`); no
+single value may exceed 5 MB.
+
+## MCP
+
+`reso mcp` serves the registry over stdio (MCP Python SDK v2). Register it in Claude Code by
+copying `.mcp.json.example` to `.mcp.json` with the repository path:
+
+```json
+{
+  "mcpServers": {
+    "resoluciones": {
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/resoluciones", "reso", "mcp"]
+    }
+  }
+}
+```
+
+or `claude mcp add resoluciones -- uv run --directory /absolute/path/to/resoluciones reso mcp`.
+The embedding model is loaded in the background at start (`--no-warm` to skip), so the first
+semantic call does not pay for it. Set `RESO_DB_PATH` to point at another database.
+
+## From Python
+
+```python
+from pipeline.tools import call_tool, tool_specs
+
+tool_specs("anthropic")   # [{name, description, input_schema}], also "openai" and "mcp"
+call_tool("count_resoluciones", {"query": "licitación adjudic*", "match": "raw", "date_from": "2024-01-01"})
+```
+
+`call_tool` validates the arguments against the schema, never raises, and adds `elapsed_ms`.
+
+## Structured facts
+
+After a fix to the entity rules that keeps the extractor version, `uv run reso entities --recheck`
+re-stores only the resolutions whose mentions changed (entity ids, aliases and actors of the rest are
+kept); run `reso aliases` and `reso facts` after it.
+
+`uv run reso facts` (rule-based, no model; `--limit N`, `--rebuild`) classifies every resolution
+and stores what it *is*, so counts do not depend on keyword luck. It runs after `reso entities`
+in the crawl loop and only reprocesses resolutions that are new, re-parsed, or classified by an
+older rule version.
+
+| Table | One row per | Main columns |
+|---|---|---|
+| `actos` | resolution | `organo_emisor`, `tipo_acto`, `subtipo`, `etapa`, `resultado`, `decreto_numero`, `resolucion_origen`, `monto`, `moneda`, `beneficiario_nombre`, `beneficiario_entity_id`, `n_personas`, `caso_clave`, `confianza`, `reglas` |
+| `entities` (flag) | organization | `posible_persona_fisica`: 1 = the "company" may be a natural person trading under their own name (sole proprietor), 0 = not; filled by `reso aliases` |
+| `acto_urbanismo` | building-parameter act | `tipo_modificacion`, `supera_altura`, `regimen_altura`, `altura_reglamentaria_m`, `altura_propuesta_m`, `niveles`, `padrones`, `precio_compensatorio` (UI), `exoneracion_pct` |
+| `organos` | issuing office | `codigo` (`INTENDENTE` or the numero suffix), `nombre` |
+| `multas_transito` | traffic fine printed in a bulk list | `matricula`, `articulo`, `descripcion`, `categoria`, `banda_velocidad`, `monto_ur`, `descargos` |
+| `multas_transito_docs` | bulk fine list | `filas`, `lineas_tabla`, `fila_max`, `completo` |
+
+- `etapa`: `proyecto_decreto` (sent to the Junta Departamental), `promulgacion` (the decree came
+  back and is enacted), `directa` (the Intendente decides), `delegada` (an office decides).
+- `resultado`: `no_hace_lugar`, `no_accede`, `deniega`, `parcial`, `hace_lugar`, `accede`, `revoca`,
+  `deja_sin_efecto`, `prorroga`, `modifica`, `sanciona`, `autoriza`, `remite_junta`, `otros`.
+- `caso_clave` is the expediente (`EXP:...`; else `DEC:` decree number, else `RES:` numero). A decree
+  project and its promulgation share it, so **count cases, not rows**: `count(distinct caso_clave)`
+  or the `v_casos` / `v_excepciones_*` views. An expediente can also hold another kind of act
+  (typically the later "reiteración de gasto"), so filter by `tipo_acto` first.
+- `confianza` is `baja` for `tipo_acto = 'otros'` and `media` when only the tema or no clear verb
+  decided. `reglas` says which rules fired.
+- `accion` and `motivo` (facts-v3). Closures: `accion` = clausura | levantamiento | modificacion |
+  prorroga | otros, `motivo` = falta_habilitacion | habilitacion_alimentaria | ruidos_molestos |
+  espectaculos_publicos | seguridad | uso_no_autorizado | otros (a lifting takes it from the closure it
+  names; null when that one is not loaded). Transport permits: `subtipo` = taxi | remise, `accion` =
+  transferencia | formalizacion | continuidad | vigencia | revocacion | sancion | vehiculo | subsidio |
+  modificacion | otros. Fines: `motivo` = `subtipo`. Reiterations: `motivo` = their grounds joined with
+  a comma, one row each in `acto_motivos` / `v_gasto_observado_motivos` (tocaf_33, tocaf_13, tocaf_15,
+  tocaf_otro, constitucion_86, constitucion_211_ejecucion, digesto_d30, observacion_previa,
+  no_indicado): `select motivo, count(*) from v_gasto_observado_motivos group by 1`.
+- `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
+  `anio = '2026'` both match.
+
+Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`,
+`v_exoneraciones`, `v_exoneraciones_no_tributarias`, `v_adjudicaciones`, `v_recursos`, `v_peticiones`,
+`v_multas` (administrative fines),
+`v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
+`v_multas_ranking_mensual`, `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`.
+Actors: `v_actor_actos`, `v_actor_actos_personal`, `v_actor_resumen`, `v_actor_resumen_anual` (below).
+
+`v_actos`, `v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`, `v_exoneraciones` and
+`v_exoneraciones_no_tributarias` carry `posible_persona_fisica` (1 = the beneficiary, supplier,
+infractor or appellant is a `persona` entity or an organization flagged as a possible natural
+person). The rule is conservative and computed from the data (`pipeline/transforms/persona_fisica.py`):
+an organization is flagged unless its name carries a legal suffix, an organization word, or
+vocabulary that only organizations use. `reso aliases` refreshes it for every organization on each
+run; the entity tools return it on organization rows. Rankings group on `actor_ranking` (see Actors
+below), which names only the rows with 0 and counts every spelling of a company together:
+
+```bash
+uv run reso sql "select actor_ranking quien, count(distinct actor_id) actores, count(*) n
+                 from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null
+                 group by 1 order by n desc limit 20"
+```
+
+#### Actors
+
+An actor is one real-world party: `empresa`, `organismo_publico`, `organizacion` or
+`persona_fisica`. `reso aliases` builds `actores` (`actor_id`, `tipo`, `nombre`, `rut`, `n_ruts`,
+`n_variantes`, `posible_persona_fisica`, `nombre_ranking`) and `actor_entities` (`entity_id` ->
+`actor_id`, `via`) from evidence only:
+
+- the alias links (same C.I., same RUT in the same passage, signer, legal suffix); the C.I. is a
+  join key and is stored nowhere in the actor tables;
+- a `persona` and an `organizacion` entity with the same name that appear in the same resolution
+  (a sole proprietor);
+- a RUT printed in the same passage as the name; two names that both carry a legal suffix and
+  share no word are not merged by a common RUT (a copied number);
+- `rut_unico`: the beneficiary of an award, payment, reiteration, fine, closure or appeal whose
+  resolution prints exactly one RUT other than the Intendencia's. Measured against the same-passage
+  rule where both exist: 1,393 of 1,397 agree; agreements are excluded (8 of 43 disagree).
+
+`reso facts` fills `acto_partes` (`resolucion_id`, `entity_id`, `rol`, `fuente`, `principal`): the
+beneficiary of the act, else the RUT the act states, else the only organization the summary names
+(fines, payments, exemptions, agreements); the assignee of a cession of credits is a second party
+(`rol = 'cesionario'`). Traffic fines by plate are never linked. The views:
+
+| View | One row per | Columns |
+|---|---|---|
+| `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm` |
+| `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive |
+| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha` |
+| `v_actor_resumen_anual` | the same and `anio` | the same |
+
+`v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,
+`actor_ranking` (`actor_ranking` = the canonical name, or `(personas físicas)` for every natural
+person). Amounts are per `moneda` and are never added across currencies.
+
+```bash
+uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'
+uv run reso sql "select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'"
+uv run reso sql "select actor_ranking, sum(n_actos) n, sum(total) total from v_actor_resumen
+                 where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20"
+```
+
+`describe_schema` lists under `code_values` every value of the code columns (`tipo_acto`, `subtipo`
+per `tipo_acto`, `etapa`, `resultado`, `categoria`, `regimen` ...): compare them literally
+(`motivo = 'ruidos_molestos'`), not through `reso_norm()`.
+
+### 12. Facts: what kinds of acts are there
+
+```bash
+uv run reso sql "select tipo_acto, count(*) n, count(distinct caso_clave) casos
+                 from actos group by 1 order by n desc"
+```
+
+### 13. Facts: buildings allowed above the regulatory height, each case once
+
+```bash
+uv run reso sql "select anio, etapa_alcanzada, resultado, altura_reglamentaria_m, altura_propuesta_m,
+                        padrones, numero_proyecto, numero_promulgacion, numero_directa
+                 from v_excepciones_altura order by fecha_inicio"
+```
+
+`etapa_alcanzada = 'proyecto_decreto'` is a request still at the Junta (not yet an authorization);
+`promulgacion` and `directa` are granted. Heights are null when the text does not state them.
+
+### 14. Facts: outcomes of appeals, exemptions and awards
+
+```bash
+uv run reso sql "select tipo_recurso, decision, count(*) n from v_recursos group by 1, 2 order by n desc"
+uv run reso sql "select tributo, resultado, count(*) n from v_exoneraciones group by 1, 2 order by n desc"
+uv run reso sql "select actor_ranking, count(*) n, sum(monto) total, moneda
+                 from v_adjudicaciones where resultado = 'autoriza' group by 1, 4 order by n desc limit 10"
+```
+
+### 15. Traffic fines: one plate, and the rankings
+
+```bash
+uv run reso sql "select numero, fecha_resolucion, articulo, descripcion, monto_ur, source_url
+                 from v_multas_por_matricula where matricula = 'ABC1234'"
+uv run reso sql "select * from v_multas_totales"
+uv run reso sql "select * from v_multas_ranking_anual order by anio_resolucion, puesto"
+uv run reso sql "select categoria, articulo, descripcion, n_multas, total_ur from v_multas_por_tipo
+                 order by n_multas desc limit 15"
+uv run reso sql "select matricula, n_multas, total_ur, n_resoluciones from v_multas_top_matriculas limit 20"
+```
+
+What these lists are: the fines an office confirmed in bulk on one day. Each row has a plate, the
+article, a description and the amount in UR. They carry **no offence date, time or place, and no
+name or C.I.**; `fecha_resolucion`, `anio_resolucion` and `mes_resolucion` are the day the list was
+approved. `monto_ur` is null for `patente_deuda` rows (25% of the annual patente, not printed).
+`regimen` tells the two kinds of fine apart: `transito` (the traffic ordinance, amount in UR) and
+`sucive_patente` (Art 7007, circulating with unpaid patente: a fine under the SUCIVE tax rules, 38%
+of the rows held on 2026-12-31). Filter `where regimen = 'transito'` for traffic offences proper.
+`categoria` is a closed vocabulary derived from the description; `banda_velocidad` is filled for
+speeding (`hasta_20`, `21_a_30`, `31_a_doble`, `doble_o_mas`). Plates are never joined to people.
+`select * from multas_transito_docs where completo = 0` lists any document whose table was not
+parsed in full. `filas_reparadas` / `reparada = 1` is routine, not an error: the row had accented
+letters sent as UTF-8 bytes in a Latin-1 page and they were re-decoded (`mÃ¡ximas` -> `máximas`).
+`dudosa = 1` marks the few rows recovered from a defect of the source (row number or UR missing).
+
+## HTTP server: authentication, masking, size cap
+
+`reso mcp --http` is what a remote bot talks to. Over HTTP (not stdio):
+
+| Setting | Effect |
+|---|---|
+| `RESO_MCP_TOKEN` | every request needs `Authorization: Bearer <token>`; wrong or missing gives 401 JSON. Binding a non-loopback address without a token of 24+ characters is refused |
+| `RESO_MCP_ALLOWED_HOSTS` / `--allow-host` | extra `Host` values accepted (a tunnel hostname); others get 421 |
+| `RESO_MASK_CI` | C.I. numbers are masked in every tool result (patterns plus every number the entity index knows as a C.I.). On by default over HTTP (`0` turns it off), off over stdio (`1` turns it on) |
+| `RESO_MCP_MAX_RESULT_CHARS` | total size cap of one result, 200,000 by default over HTTP; a larger result becomes an error `result_too_large` with `truncated: true` and a hint |
+
+Code: `pipeline/tools/mcp_server.py`, `pipeline/tools/privacy.py`.

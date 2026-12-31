@@ -1,0 +1,37 @@
+{% from "_macros.html" import calc, errors %}
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{% block title %}Resoluciones IMM{% endblock %} · explorador local</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">Resoluciones IMM <small>explorador local</small></a>
+  <nav aria-label="Secciones">
+    <a href="/buscar">Buscar</a>
+    <a href="/temas">Temas</a>
+    <a href="/gasto-observado">Gasto observado</a>
+    <a href="/adjudicaciones">Adjudicaciones</a>
+    <a href="/excepciones">Excepciones urbanísticas</a>
+    <a href="/multas">Multas de tránsito</a>
+    <a href="/entidades">Entidades</a>
+    <a href="/consulta">Consulta SQL</a>
+    {% if ask_enabled %}<a href="/preguntar">Preguntar</a>{% endif %}
+  </nav>
+</header>
+<main>
+{% if trace %}{{ errors(trace) }}{% endif %}
+{% block content %}{% endblock %}
+{% if trace %}{{ calc(trace) }}{% endif %}
+</main>
+<footer>
+  Datos: resoluciones públicas de la Intendencia de Montevideo, copia local. Sin autenticación: usar solo en esta máquina.
+  Los números de cédula se ocultan en pantalla. Toda cifra depende de lo que se haya descargado: ver la <a href="/">cobertura</a>.
+</footer>
+{% block scripts %}{% endblock %}
+</body>
+</html>

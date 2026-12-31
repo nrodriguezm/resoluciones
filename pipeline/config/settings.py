@@ -1,20 +1,29 @@
+"""Configuration. Everything is overridable through environment variables."""
 import os
+from pathlib import Path
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://resoluciones:resoluciones@postgres:5432/resoluciones",
+DATA_DIR = Path(os.getenv("RESO_DATA_DIR", "data"))
+RAW_DATA_DIR = Path(os.getenv("RESO_RAW_DIR", str(DATA_DIR / "raw")))
+DB_PATH = Path(os.getenv("RESO_DB_PATH", str(DATA_DIR / "resoluciones.db")))
+
+# IMM "gestar" Lotus Domino site. Pages are served as ISO-8859-1.
+SITE_BASE = "https://www.montevideo.gub.uy"
+GESTAR_DB = "/asl/sistemas/gestar/resoluci.nsf"
+# Daily listing: every resolution approved on a date, grouped by departamento > tema.
+INDEX_URL_TEMPLATE = (
+    SITE_BASE + GESTAR_DB
+    + "/BetaWebFechaAp?OpenView&RestrictToCategory={yyyy}/{mm}/{dd}&ExpandView&Count=2000"
 )
+# A document is addressable by UNID alone using view "0".
+DOC_URL_TEMPLATE = SITE_BASE + GESTAR_DB + "/0/{unid}?OpenDocument"
+SOURCE_ENCODING = "iso-8859-1"
 
-RAW_DATA_DIR = os.getenv("RAW_DATA_DIR", "data/raw")
+USER_AGENT = os.getenv("RESO_USER_AGENT", "Mozilla/5.0 (X11; Linux x86_64) resoluciones-research")
+REQUEST_DELAY_SECONDS = float(os.getenv("RESO_REQUEST_DELAY", "1.0"))
+REQUEST_TIMEOUT_SECONDS = float(os.getenv("RESO_REQUEST_TIMEOUT", "40"))
 
-# IMM Gestar Domino base URLs
-GESTAR_BASE = "https://www.montevideo.gub.uy/asl/sistemas/gestar"
-INDEX_VIEW_URL = f"{GESTAR_BASE}/resoluci.nsf/BetaWebFechaApAsc?OpenView"
-DOC_BASE_URL = f"{GESTAR_BASE}/Resoluci.nsf"
-
-# Scraping politeness
-REQUEST_DELAY_SECONDS = float(os.getenv("REQUEST_DELAY_SECONDS", "1.5"))
-REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
-
-# MVP cutoff
-MVP_YEAR_MIN = 2026
+# Local embeddings (fastembed, ONNX on CPU). Changing the model means re-embedding.
+EMBEDDING_MODEL = os.getenv(
+    "RESO_EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+)
+EMBEDDING_DIM = int(os.getenv("RESO_EMBEDDING_DIM", "384"))
