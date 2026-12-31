@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v3').
+"""Rule-based classification of what a resolution does (extractor 'facts-v4').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v3"
+EXTRACTOR = "facts-v4"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -254,7 +254,7 @@ _SUMMARY_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("disciplina", "sumario", None,
      r"\bSUMARIO|INVESTIGACION ADMINISTRATIVA|\bSE SANCIONA A|SUSPENSION,? SIN GOCE|UNIDAD DE INSTRUCCION ESPECIALIZADA|\bDESTITU"
      r"|PROCEDIMIENTO DISCIPLINARIO"),
-    ("clausura", "clausura", None, r"\bSE CLAUSURA\b|\bCLAUSURAR\b|LEVANTA\w* (?:DE )?(?:LA )?CLAUSURA"),
+    ("clausura", "clausura", None, r"\bSE CLAUSURA\b|\bCLAUSURAR\b|LEVANTA\w* (?:\w+MENTE,? )?(?:DE )?(?:LA )?CLAUSURA"),
     ("multa", "multa", None, r"\b(?:APLICA\w*|IMPONE\w*) (?:UNA? |LAS? )?MULTAS?\b|\bMULTAS? DE (?:UR\b|U\.R|\d|\$)"),
     ("viabilidad", "viabilidad_uso", None, r"VIABILIDAD(?:ES)? DE USOS?"),
     ("urbanistica", "excepcion_urbanistica", None,
@@ -476,14 +476,15 @@ _SPECIFIC = [(n, re.compile(p)) for n, p in [
     ("modifica",
      r"\bSE MODIFICAN?\b|\bMODIFICAR\b|\b(?:SE )?AMPLIAN? (?:LA|EL|LOS|LAS) (?:RESOLUCION|NUMERAL|SUMARIO)|\bAMPLIAR (?:LA|EL) (?:RESOLUCION|NUMERAL)"
      r"|\bSE RECTIFICA|\bRECTIFICAR\b|\bMODIFICACION (?:PARCIAL |TEMPORAL )?(?:\([^)]*\) )?(?:DE LA|DEL) (?:RESOLUCION|CONVENIO|CONTRATO|CONTRATACION)"),
-    ("sanciona", r"\bSE SANCIONA\b|\bSANCIONAR\b|\b(?:APLICA\w*|IMPONE\w*) (?:UNA? |LAS? )?MULTAS?\b|\bSE CLAUSURA\b|\bCLAUSURAR\b"),
+    ("sanciona", r"\bSE SANCIONA\b|\bSANCIONAR\b|\b(?:APLICA\w*|IMPONE\w*) (?:UNA? |LAS? )?MULTAS?\b|\bSE CLAUSURA\b|\bCLAUSURAR\b"
+                 r"|\bCONVALIDA\w* (?:LA |LAS )?CLAUSURAS?\b"),
 ]]
 _POSITIVE_RE = re.compile(
     r"\bAUTORIZ|\bAPRUEB|\bAPROBAR\b|\bDESIGNA|\bCONTRATA|\bADJUDICA|\bCONCEDE|\bASIGNA|\bEXONERA|\bDECLARA|\bCONVALID"
     r"|\bACEPTA|\bOTORGA|\bREITERA|\bTRASLADA|\bAMPLIA|\bPROMULGA|\bPROMU?GLA|\bREINCORPORA|\bMANTIENE|\bINCLUYE|\bEXCEPTUA"
     r"|\bENCARGA|\bENCOMIEND|\bENCOMENDAR|\bHOMOLOGA|\bCREA\b|\bDISPONE|\bDISPONER|\bCONFIRMA|\bESTABLECE|\bPRESUPUESTA"
     r"|\bREGULARIZA|\bCONSIGNA|\bIMPONE|\bINTEGRA|\bCOMETE\b|\bDA DE BAJA|\bDAR DE BAJA|\bHACE CONSTAR|\bSUSCRIB|\bDESAFECTA"
-    r"|\bADMITE|\bSE LEVANTA\b(?! (?:LA )?CLAUSURA)|\bFACULTA|\bINCORPORA|\bRECONOCE|\bSE FIJA\b|\bEXCLUYE|\bSUSPENDER\b|\bTRASLADAR|\bUNIFICA|\bREMIT|\bDEDUCIR|\bPONER DE MANIFIESTO|\bAJUSTA|\bLEVANTAMIENTO"
+    r"|\bADMITE|\bSE LEVANTA\b(?! (?:\w+MENTE,? )?(?:LA )?CLAUSURA)|\bFACULTA|\bINCORPORA|\bRECONOCE|\bSE FIJA\b|\bEXCLUYE|\bSUSPENDER\b|\bTRASLADAR|\bUNIFICA|\bREMIT|\bDEDUCIR|\bPONER DE MANIFIESTO|\bAJUSTA|\bLEVANTAMIENTO"
 )
 _FOLLOW_NEW_ACT_RE = re.compile(
     r"\bY (?:SE )?(?P<verb>APRUEBAN?|APROBAR|AUTORIZAN?|AUTORIZAR|CONTRATAN?|DESIGNAN?|ADJUDICAN?|MODIFICAN?|MODIFICAR)\b"
@@ -754,10 +755,13 @@ ACCIONES = {
 }
 _ACCION_RULES = {
     "clausura": [
-        ("levantamiento", r"LEVANTA\w* (?:DE )?(?:LA )?CLAUSURA|SIN EFECTO (?:LA )?CLAUSURA"),
+        # 'se levanta provisoriamente ...': the verb at the start is enough, the act is already a closure matter
+        ("levantamiento", r"LEVANTA\w* (?:\w+MENTE,? )?(?:DE )?(?:LA )?CLAUSURA|SIN EFECTO (?:LA )?CLAUSURA"
+                          r"|^(?:SE )?LEVANTA(?:R|N)?\b"),
         ("modificacion", r"^(?:SE )?(?:MODIFICA|RECTIFICA|AMPLIA)(?:R|N)?\b"),
         ("prorroga", r"\bPR?ORROGA"),
-        ("clausura", r"\bSE CLAUSURAN?\b|\bCLAUSURAR\b"),
+        # 'convalidar la clausura dispuesta por el Servicio ...': the act that makes an inspector's closure firm
+        ("clausura", r"\bSE CLAUSURAN?\b|\bCLAUSURAR\b|\bCONVALIDA\w* (?:LA |LAS )?CLAUSURAS?\b"),
     ],
     "permiso_transporte": [
         # a correction of an earlier resolution is not a new transfer or revocation
@@ -830,6 +834,16 @@ _ART_RE = re.compile(
     r"(?i)\bart(?:[ií]culos?|s?\b\.?)\s*(?:N\S{0,3}\s*)?(?P<list>" + _ART_N + r"(?:\s?[º°])?(?:\s*\([^)]{0,40}\))?"
     r"(?:\s*(?:,|y|e)\s+(?:(?:el|los)\s+)?(?:art\S*\s*)?(?:N\S{0,3}\s*)?" + _ART_N + r"(?:\s?[º°])?(?:\s*\([^)]{0,40}\))?)*)"
 )
+# The delegate's own annotation of the ground, wherever it stands: 'por el artículo 33 del TOCAF (Procedimiento)',
+# 'por el Art. 13 (Ejercicio) del TOCAF', '... 86 de la Constitución (Gasto no previsto en el presupuesto)'. The gloss
+# is what tells it from article 33 cited as the basis of a purchase ('al amparo del artículo 33, literal D'), so it
+# must follow the article or the name of the norm at once.
+_MOTIVO_GLOSA_RE = re.compile(
+    r"(?i)\bpor\s+(?:el\s+|los\s+)?art(?:[ií]culos?|s?\b\.?)\s*(?:N\S{0,3}\s*)?\d{1,3}(?:\s?[º°])?\s*"
+    r"(?:(?:del\s+TOCAF|del\s+Texto\s+Ordenado[^;()]{0,70}|de\s+la\s+Constituci[oó]n(?:\s+de\s+la\s+Rep[uú]blica)?)\s*)?"
+    r"\(\s*(?:(?:procedimiento|ejercicio|disponibilidad|d[eé]ficit|imputaci[oó]n|principio\s+de\s+ejecuci[oó]n)\s*\)"
+    r"|gasto\s+no\s+previsto\b[^)]{0,40}\))"
+)
 _OBS_PREVIA_RE = re.compile(
     r"(?i)\bya\s+observad[oa]|\bobservad[oa]\s+(?:oportunamente|anteriormente|previamente)"
     r"|deriva\s+de\s+un\s+(?:contrato|procedimiento|gasto)[^;]{0,80}?\bobservad"
@@ -845,11 +859,13 @@ def motivos_gasto(texto: str | None) -> list[str]:
         if code not in found:
             found.append(code)
 
-    for m in _OBSERVA_RE.finditer(text):
-        clause = text[m.start(): m.start() + 700]
-        if _MECANISMO_RE.match(clause):
+    starts = sorted([(m.start(), m.end(), False) for m in _OBSERVA_RE.finditer(text)]
+                    + [(m.start(), m.end(), True) for m in _MOTIVO_GLOSA_RE.finditer(text)])
+    for start, stop, glosa in starts:
+        clause = text[start: start + 700]
+        if not glosa and _MECANISMO_RE.match(clause):
             continue
-        end = _MOTIVO_END_RE.search(clause, m.end() - m.start())
+        end = _MOTIVO_END_RE.search(clause, stop - start)
         clause = clause[: end.start()] if end else clause
         infringe = _INFRINGE_RE.search(clause)
         if _OBS_PREVIA_RE.search(clause):
@@ -922,6 +938,8 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
 
     acto = Acto(organo_emisor=organo, tipo_acto=tipo, subtipo=subtipo, etapa=etapa, resultado=resultado)
     acto.accion = _accion(tipo, body)
+    if acto.accion == "otros" and label:    # 'CLAUSURAR EL LOCAL SITO EN BVAR. ...': the verb went into a false label
+        acto.accion = _accion(tipo, summary)
     if tipo == "clausura":
         if acto.accion == "clausura":       # a lifting or an amendment takes the reason of its closure (facts.link)
             acto.motivo = _motivo_clausura(summary, texto)

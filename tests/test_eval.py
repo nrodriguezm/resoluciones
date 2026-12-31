@@ -122,6 +122,27 @@ def test_extracting_and_grading_helpers():
                  "la base solo tiene noviembre y diciembre de 2041", "No es el total del año."):
         assert ev.coverage_stated(said, corpus), said
     assert not ev.coverage_stated("Hubo 29 recursos rechazados.", corpus)
+    # a range of dates other than the corpus's own (traffic-fine lists) and a named gap
+    for said in ("Hay listados entre el 07/01/2041 y el 09/10/2041.", "desde 2041-01-07 hasta 2041-10-09",
+                 "En ese rango faltan febrero y todo lo posterior a octubre.", "Faltan datos de 2040."):
+        assert ev.coverage_stated(said, corpus), said
+    for said in ("Se clausuró por falta de habilitación.", "El 07/01/2041 se aplicaron 12 multas."):
+        assert not ev.coverage_stated(said, corpus), said
+
+
+def test_required_sql_picks_the_resolution_at_eval_time(dbfile):
+    case = {"id": "x", "question": "¿Cuál fue la adjudicación más grande?",
+            "recipe": {"tool": "sql_query", "arguments": {"sql": "select numero, monto from v_adjudicaciones"}},
+            "required_sql": "select numero || ', 150/40' as numeros from v_adjudicaciones order by monto desc limit 1"}
+    truth = ev.run_recipe(case)
+    assert truth.ok and truth.required_any == [["44/41", "150/40"]]
+    known, corpus = ev.known_numeros(), {"fecha_min": "2041-03-02", "fecha_max": "2041-05-05"}
+    assert ev.grade(case, truth, "Fue la Res. 0044/41.", known, corpus)["required_sql"]["ok"]
+    assert ev.grade(case, truth, "Ver Res. 150/40.", known, corpus)["required_sql"]["ok"]
+    missed = ev.grade(case, truth, "Fue la Res. 203/41.", known, corpus)["required_sql"]
+    assert not missed["ok"] and "44/41 or 150/40" in missed["detail"]
+    empty = ev.run_recipe({**case, "required_sql": "select numero as numeros from v_adjudicaciones where monto < 0"})
+    assert not empty.ok and "required_sql returned no resolution number" in empty.problems
 
 
 def test_recipes_only_flags_broken_empty_and_outdated_cases(dbfile, capsys):

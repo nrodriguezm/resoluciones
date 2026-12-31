@@ -43,7 +43,11 @@ _COVERAGE = re.compile(
     r"|no\s+es\s+(?:el\s+|un\s+|una\s+)?(?:total|cifra)\s+(?:del\s+año|anual)"
     r"|no\s+(?:cubre|incluye|abarca|alcanza|hay\s+datos|est[áa]n?\s+cargad|tengo\s+datos|se\s+puede\s+(?:responder|afirmar))"
     r"|todav[ií]a\s+no|a[úu]n\s+no|sin\s+(?:datos|evidencia|registros)|per[ií]odo\s+(?:cargado|cubierto)"
-    r"|data\s+covers|only\s+covers|loaded\s+range|not\s+covered",
+    r"|data\s+covers|only\s+covers|loaded\s+range|not\s+covered"
+    # an explicit range of dates ("entre el 07/01/2026 y el 09/10/2026") or a named gap ("faltan febrero y ...")
+    r"|(?:entre|desde|del)\s+(?:el\s+)?(?:\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(?:y|al?|hasta)\s+(?:el\s+)?"
+    r"(?:\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+    r"|faltan?\s+(?:datos|todo|(?:el\s+mes|los\s+meses)\s+de|" + "|".join(_MONTHS) + r"|septiembre)\b",
     re.I,
 )
 
@@ -210,6 +214,7 @@ class Truth:
     rows: int = 0
     counts: dict = field(default_factory=dict)          # name -> {"value", "accept": [..]}
     citable: list[str] = field(default_factory=list)    # numbers the recipe returned
+    required_any: list[list[str]] = field(default_factory=list)   # required_sql: one group per row
     amounts: list[float] = field(default_factory=list)
     variables: dict = field(default_factory=dict)
     question: str = ""
@@ -276,6 +281,13 @@ def run_recipe(case: dict, known: dict[str, str] | None = None) -> Truth:
             truth.problems.append("the catalog says there is evidence, but the recipe returned nothing")
         if not expects_evidence and not empty:
             truth.problems.append("the catalog says the data has no evidence yet, but the recipe now returns rows: update the case")
+        if case.get("required_sql"):
+            needed = core.call_tool("sql_query", {"sql": _sql(case["required_sql"])})
+            if "error" in needed:
+                raise CaseError(f"required_sql: {needed['error']['message']}")
+            truth.required_any = [group for group in (_numeros_in([row]) for row in _rows(needed)) if group]
+            if not truth.required_any:
+                truth.problems.append("required_sql returned no resolution number")
         known = known if known is not None else known_numeros()
         for numero in case.get("required_numeros") or []:
             if known.get(norm_numero(numero)) != "resolucion":
@@ -349,6 +361,10 @@ def grade(case: dict, truth: Truth, answer: str, known: dict[str, str], corpus: 
         missing = [n for n in required if n not in cited]
         checks["required_numeros"] = {"ok": not missing,
                                       "detail": "all cited" if not missing else f"missing {', '.join(missing)}"}
+    if truth.required_any:
+        missing = [" or ".join(group) for group in truth.required_any if not any(n in cited for n in group)]
+        checks["required_sql"] = {"ok": not missing,
+                                  "detail": "all cited" if not missing else f"missing {', '.join(missing)}"}
     minimum = case.get("min_cited", 0)
     if minimum and truth.citable:
         hits = [n for n in cited if n in truth.citable]

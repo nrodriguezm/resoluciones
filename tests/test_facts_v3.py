@@ -42,6 +42,26 @@ REITERA = "; CONSIDERANDO: lo previsto en los artículos 211 literal B) de la Co
     ("VISTO: la compra realizada al amparo del artículo 33 literal D) del TOCAF; " + OBS +
      "por contravenir lo dispuesto en el Art. 15 del TOCAF" + REITERA, ["tocaf_15"]),
     ("", ["no_indicado"]),
+    # facts-v4: the delegate's glossed ground, wherever it stands (no verb of observing next to it)
+    ("RESULTANDO: que el gasto de $ 100.000 a favor de Ficticia SA fue intervenido con reparos; que corresponde su "
+     "reiteración por el artículo 33 del TOCAF (Procedimiento)" + REITERA, ["tocaf_33"]),
+    ("RESUELVE: 1º.- Reiterar el gasto de $ 100.000 a favor de Ficticia SA, por el artículo 13 del TOCAF (Ejercicio) "
+     "y el artículo 15 del TOCAF (Disponibilidad).", ["tocaf_13", "tocaf_15"]),
+    ("RESUELVE: reiterar el pago por el artículo 86 de la Constitución de la República (Gasto no previsto en el "
+     "presupuesto) y por el Art. 33º (Procedimiento) del TOCAF.", ["tocaf_33", "constitucion_86"]),
+    (OBS + "por el artículo 33 del TOCAF (Procedimiento)" + REITERA, ["tocaf_33"]),
+    # article 33 as the basis of the purchase stays out: no gloss, or a gloss that is not the delegate's
+    ("VISTO: la compra directa por el artículo 33 del TOCAF, literal D), numeral 10; " + OBS + "emergente" + REITERA,
+     ["no_indicado"]),
+    ("VISTO: la contratación amparada por el artículo 33 del TOCAF (literal D, numeral 10) a Ficticia SA; RESUELVE: "
+     "reiterar el gasto.", ["no_indicado"]),
+    ("VISTO: la compra hecha por el artículo 33 del TOCAF (procedimiento de compra directa por excepción); RESUELVE: "
+     "reiterar el gasto.", ["no_indicado"]),
+    ("VISTO: la compra hecha por el artículo 33 literal D numeral 10 del TOCAF, " + OBS[12:] +
+     "por contravenir el artículo 211 literal B) de la Constitución (Principio de Ejecución)" + REITERA,
+     ["constitucion_211_ejecucion"]),
+    ("RESUELVE: reiterar el gasto por el artículo 15 del Texto Ordenado de Contabilidad y Administración Financiera "
+     "(Déficit).", ["tocaf_15"]),
 ])
 def test_motivos_gasto(texto, motivos):
     found = ac.motivos_gasto(texto)
@@ -76,6 +96,15 @@ def test_reiteration_carries_its_grounds():
      "que la situación se mantiene incambiada;", None, "clausura", "otros"),
     ("Se levanta la clausura dispuesta por Resolución Nº 9001/26 del local sito en Pasaje Ficticio 1234.",
      "que el local obtuvo la habilitación de Regulación Alimentaria;", None, "levantamiento", None),
+    # facts-v4: wordings that fell into 'otros'
+    ("Clausurar el establecimiento sito en Bvar. Ficticio 1246 y aplicar una multa de UR 10 a la empresa Ficticia SA.",
+     "que funciona sin las habilitaciones correspondientes;", None, "clausura", "falta_habilitacion"),
+    ("Convalidar la clausura dispuesta por el Servicio por Resolución Nº 9003/26 del local sito en Pasaje Ficticio 1248.",
+     "que se constataron ruidos molestos provenientes del local;", None, "clausura", "ruidos_molestos"),
+    ("Se levanta provisoriamente, por el término de 30 días, la clausura dispuesta por Resolución Nº 9001/26.",
+     "que el local inició el trámite de habilitación;", None, "levantamiento", None),
+    ("Se levanta provisoriamente la clausura dispuesta por Resolución Nº 9001/26 del local sito en Pasaje Ficticio 1234.",
+     "que el local inició el trámite de habilitación;", None, "levantamiento", None),
 ])
 def test_closure_action_and_motive(resumen, resultando, subtipo, accion, motivo):
     acto = classify(resumen, f"VISTO: las actuaciones; RESULTANDO: {resultando} CONSIDERANDO: lo informado; RESUELVE: {resumen}",
@@ -84,6 +113,20 @@ def test_closure_action_and_motive(resumen, resultando, subtipo, accion, motivo)
     assert acto.accion in ac.ACCIONES["clausura"] and (motivo is None or motivo in ac.MOTIVOS_CLAUSURA)
     if subtipo:
         assert acto.subtipo == subtipo
+
+
+def test_closure_wordings_of_v4_keep_type_and_outcome():
+    # typed by the summary alone (no tema): a lifting with an adverb, and the verb swallowed by a false label
+    lifted = classify("Se levanta provisoriamente la clausura dispuesta por Resolución Nº 9001/26 del local sito en Pasaje Ficticio 1234.")
+    assert (lifted.tipo_acto, lifted.accion, lifted.resultado, lifted.resolucion_origen) == ("clausura", "levantamiento", "otros", "9001/26")
+    closed = classify("Clausurar el establecimiento sito en Bvar. Ficticio 1246 y aplicar una multa de UR 10 a la empresa Ficticia SA.")
+    assert (closed.tipo_acto, closed.accion, closed.resultado) == ("clausura", "clausura", "sanciona")
+    valid = classify("Convalidar la clausura dispuesta por el Servicio por Resolución Nº 9003/26.", tema="CLAUSURAS")
+    assert (valid.tipo_acto, valid.accion, valid.resultado) == ("clausura", "clausura", "sanciona")
+    # a lifting that is not about a closure keeps its outcome and gets no closure action
+    other = classify("Se levanta provisoriamente la suspensión del permiso de feria otorgado a Ficticia SA.")
+    assert other.tipo_acto != "clausura" and other.accion != "levantamiento"
+    assert ac.EXTRACTOR == "facts-v4"
 
 
 def test_closing_a_disciplinary_file_is_not_a_closure():

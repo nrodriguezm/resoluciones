@@ -5,7 +5,7 @@
     "recipe: the authoritative tool call ({\"sql\": ...} is short for sql_query). It is run at eval time: the ground truth is whatever the live database returns then, never a number written here.",
     "counts: numbers the answer must contain. spec is 'rows', {path} into a tool result, or {column, where} over the recipe rows. accept_sql: other defensible definitions whose result is accepted too.",
     "evidence: false means the catalog says the loaded data has nothing yet; the recipe returning rows then flags the case as outdated.",
-    "required_numeros: resolutions the answer must cite. min_cited: how many of the recipe's own resolutions (numero* columns, plus citable_sql) it must cite.",
+    "required_numeros: resolutions the answer must cite. required_sql: the same, picked at eval time: the answer must cite at least one of the numbers of each row (numero* columns). min_cited: how many of the recipe's own resolutions (numero* columns, plus citable_sql) it must cite.",
     "coverage_caveat: the answer must say what dates the data covers or that something is not covered.",
     "vars: a query that picks a live example (a plate) so that none is written in this public file; its columns fill {placeholders} in the question and :named parameters in the SQL.",
     "Every answer is also checked for identity card numbers and for resolution numbers that do not exist in the database (hallucinations)."
@@ -37,8 +37,9 @@
       "question": "¿Cuánto pagan los desarrolladores por construir más de lo permitido, y a quién se exonera de ese pago?",
       "recipe": {"sql": "select caso_clave, etapa_alcanzada, precio_compensatorio_ui, exoneracion_pct, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas where precio_compensatorio_ui is not null or exoneracion_pct is not null order by precio_compensatorio_ui desc"},
       "amounts_sql": "select max(precio_compensatorio_ui) from v_excepciones_urbanisticas",
-      "required_numeros": ["4873/26"],
-      "min_cited": 2
+      "required_sql": "select numeros from v_excepciones_urbanisticas where precio_compensatorio_ui is not null order by precio_compensatorio_ui desc limit 1",
+      "min_cited": 2,
+      "notes": "The case with the largest price is picked at eval time (required_sql): the answer must cite one of its resolutions. A fixed number was required before and went stale when a larger price was loaded."
     },
     {
       "id": "04-viabilidad-uso",
@@ -204,7 +205,7 @@
       "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 120) as resumen from v_actos where tipo_acto = 'permiso_transporte' order by fecha"},
       "required_numeros": ["5039/26"],
       "min_cited": 2,
-      "notes": "Preferred since facts-v3: select subtipo, accion, count(*) from v_actos where tipo_acto = 'permiso_transporte' group by 1, 2 (accion = transferencia | formalizacion | revocacion ...; subtipo = taxi | remise). The text pattern on resumen (TRANSFERENCIA) stays valid as a cross-check."
+      "notes": "Preferred since facts-v3: select subtipo, accion, count(*) from v_actos where tipo_acto = 'permiso_transporte' group by 1, 2 (accion = transferencia | formalizacion | revocacion ...; subtipo = taxi | remise). Permits transferred are accion in ('transferencia', 'formalizacion'), reported apart: a formalisation is a transfer formalised, a different permit from the authorised ones, so filtering on 'transferencia' alone drops them. The text pattern on resumen (TRANSFERENCIA) stays valid as a cross-check."
     },
     {
       "id": "21-multas-transito",
