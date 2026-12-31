@@ -1,0 +1,28 @@
+[project]
+name = "resoluciones"
+version = "0.1.0"
+description = "Ingest, organize and semantically search Intendencia de Montevideo resolutions, locally"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.1",
+    "sqlite-vec>=0.1.6",
+    "fastembed>=0.4",
+]
+
+[project.scripts]
+reso = "pipeline.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pipeline"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
