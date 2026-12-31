@@ -279,6 +279,133 @@ def test_sql_error_hints_for_full_text_mistakes(dbfile):
         assert needle in notes, needle
 
 
+def test_sql_error_hints_for_fts_operators_and_punctuation(dbfile):
+    """Each hint is keyed on the message SQLite gives for that mistake and names the fix."""
+    match = "select count(*) from resoluciones_fts where resoluciones_fts match "
+    for expr in ("altura AND NOT torre", "altura OR NOT torre", "NOT torre"):
+        e = hint(f"{match}'{expr}'")
+        assert e["message"] == 'fts5: syntax error near "NOT"', expr
+        assert "`a NOT b`" in e["hint"] and "never `a AND NOT b`" in e["hint"]
+    ok(call_tool("sql_query", {"sql": f"{match}'altura NOT torre'"}))
+    # an unquoted term with punctuation: the hint quotes the very term
+    for expr, term in (("D.2808", "D.2808"), ("decreto 88.888", "88.888"), ("201/41", "201/41")):
+        e = hint(f"{match}'{expr}'")
+        assert "fts5: syntax error near" in e["message"] and f'Quote it: "{term}"' in e["hint"], expr
+        assert ok(call_tool("sql_query", {"sql": f"""{match}'"{term}"'"""}))["row_count"] == 1
+    e = err(call_tool("sql_query", {"sql": match + "?", "params": ["D.2808"]}), "sqlite_error")       # as a parameter
+    assert 'Quote it: "D.2808"' in e["hint"]
+    e = err(call_tool("sql_query", {"sql": match + ":q", "params": {"q": "padron 88.888"}}), "sqlite_error")
+    assert 'Quote it: "88.888"' in e["hint"]
+    # a dot elsewhere in the statement (r.id) is not taken for the term
+    e = hint("select r.numero from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid "
+             "where resoluciones_fts match 'D.2808'")
+    assert 'Quote it: "D.2808"' in e["hint"]
+    # a hyphenated number is read as column filters: SQLite says 'no such column'
+    e = hint(f"{match}'2041-0000-98-000001'")
+    assert "no such column" in e["message"] and 'Quote it: "2041-0000-98-000001"' in e["hint"]
+    e = hint(f"{match}'altura AND'")
+    assert "ends too early" in e["hint"]
+    # count_resoluciones with a raw expression gets the same hints
+    e = err(call_tool("count_resoluciones", {"query": "altura AND NOT torre", "match": "raw"}), "sqlite_error")
+    assert "never `a AND NOT b`" in e["hint"]
+    e = err(call_tool("count_resoluciones", {"query": "D.2808", "match": "raw"}), "sqlite_error")
+    assert 'Quote it: "D.2808"' in e["hint"]
+
+
+def test_ambiguous_column_hint_names_the_relations_of_the_query(dbfile):
+    e = hint("select resolucion_id from v_actos a join v_multas m on m.resolucion_id = a.resolucion_id")
+    assert e["message"] == "ambiguous column name: resolucion_id"
+    assert "resolucion_id exists in v_actos, v_multas" in e["hint"] and "v_actos.resolucion_id" in e["hint"]
+    assert "resoluciones_fts" not in e["hint"]
+    e = hint("select fecha from v_actos a join resoluciones r on r.id = a.resolucion_id join entities e on e.id = 1")
+    assert "fecha exists in v_actos, resoluciones," in e["hint"] and "entities" not in e["hint"]
+    e = hint("select numero from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid "
+             "where resoluciones_fts match 'altura'")
+    assert "numero exists in resoluciones, resoluciones_fts" in e["hint"] and "r.numero" in e["hint"]
+    # relations the hint cannot see (a CTE): still the rule
+    e = hint("with x as (select 1 as k), y as (select 1 as k) select k from x join y")
+    assert "table name or alias in front" in e["hint"]
+
+
+def test_sql_argument_aliases_through_call_tool(dbfile):
+    """Models send `sql_query` or `query` for `sql`; the published schema keeps documenting `sql` only."""
+    for name in ("sql_query", "query"):
+        r = ok(call_tool("sql_query", {name: "select count(*) from resoluciones where fecha >= ?", "params": ["2042-01-01"]}))
+        assert r["rows"] == [[5]], name
+    r = ok(call_tool("sql_query", {"sql": "select 1", "query": "select 2", "sql_query": "select 3"}))     # sql wins
+    assert r["rows"] == [[1]]
+    assert ok(call_tool("sql_query", {"sql": None, "query": "select 2"}))["rows"] == [[2]]
+    e = err(call_tool("sql_query", {"q": "select 1"}), "invalid_arguments")
+    assert "unknown argument" in e["message"] and e["hint"] == "allowed: sql, params, max_rows"
+    err(call_tool("sql_query", {"query": ["select 1"]}), "invalid_arguments")                     # still type-checked
+    err(call_tool("sql_query", {"params": []}), "invalid_arguments")                   # still required
+    assert set(core.TOOLS_BY_NAME["sql_query"].parameters["properties"]) == {"sql", "params", "max_rows"}
+    # the alias is only for sql_query: `query` keeps its own meaning elsewhere, `sql` is unknown there
+    assert ok(call_tool("count_resoluciones", {"query": "altura"}))["total"] == 2
+    err(call_tool("count_resoluciones", {"sql_query": "altura"}), "invalid_arguments")
+    text, is_error = __import__("pipeline.tools.mcp_server", fromlist=["x"]).render_result(
+        "sql_query", {"query": "select 7 as n"})
+    assert not is_error and json.loads(text)["rows"] == [[7]]
+
+
+def _add_actos(path):
+    c = db.connect(path)
+    c.executemany(
+        "insert into actos (resolucion_id, organo_emisor, tipo_acto, subtipo, etapa, resultado, caso_clave, "
+        "confianza, reglas, extractor) values (?, 'INTENDENTE', ?, ?, 'directa', ?, ?, 'alta', 't', 't')",
+        [(1, "multa", "ruidos_molestos", "sanciona", "RES:1"), (2, "multa", "ruidos_molestos", "sanciona", "RES:2"),
+         (3, "multa", "falta_permiso", "sanciona", "RES:3"), (4, "adjudicacion", "compra_directa", "autoriza", "RES:4"),
+         (5, "recurso", None, "no_hace_lugar", "RES:5")])
+    c.execute("insert into multas_transito (resolucion_id, fila, matricula, matricula_raw, categoria, banda_velocidad, "
+              "raw_line, regimen) values (6, 1, 'ZZZ9999', 'zzz 9999', 'exceso_velocidad', 'hasta_20', 'x', 'transito')")
+    c.commit()
+    c.close()
+    core._schema_cache.clear()
+
+
+def test_describe_schema_lists_the_code_values(dbfile, monkeypatch):
+    _add_actos(dbfile)
+    r = ok(call_tool("describe_schema", {}))
+    codes = r["code_values"]
+    assert "literal" in codes["about"] and "reso_norm" in codes["about"]
+    assert codes["tipo_acto"]["values"] == ["multa", "adjudicacion", "recurso"]          # most frequent first
+    assert codes["resultado"]["values"] == ["sanciona", "autoriza", "no_hace_lugar"]
+    assert codes["etapa"]["values"] == ["directa"] and "etapa_alcanzada" in codes["etapa"]["in"]
+    assert codes["subtipo"]["by_tipo_acto"] == {
+        "adjudicacion": ["compra_directa"], "multa": ["ruidos_molestos", "falta_permiso"]}
+    assert "v_multas.motivo" in codes["subtipo"]["in"] and "v_adjudicaciones.procedimiento" in codes["subtipo"]["in"]
+    assert codes["categoria"]["values"] == ["exceso_velocidad"] and codes["banda_velocidad"]["values"] == ["hasta_20"]
+    assert codes["regimen"]["values"] == ["transito"]
+    assert codes["decision"]["values"] == ["rechazado", "acogido", "acogido_parcial", "otro"]
+    assert "moneda" not in codes and "regimen_altura" not in codes                       # nothing stored: not listed
+    # the list is capped per column
+    monkeypatch.setattr(core, "CODE_VALUES_MAX", 2)
+    core._schema_cache.clear()
+    capped = ok(call_tool("describe_schema", {}))["code_values"]
+    assert capped["tipo_acto"]["values"] == ["multa", "adjudicacion", "... and 1 more"]
+    # as the MCP server sends it: under the 40,000 characters that leave room below the host's cut
+    from pipeline.tools import mcp_server
+    assert len(mcp_server.render_result("describe_schema", {})[0]) < 40_000
+
+
+def test_empty_result_on_a_code_column_compared_as_text_says_so(dbfile):
+    """`reso_norm(motivo) = 'RUIDOS MOLESTOS'` matches nothing: the stored value is 'ruidos_molestos'."""
+    _add_actos(dbfile)
+    for where in ("reso_norm(motivo) = 'RUIDOS MOLESTOS'", "upper(m.motivo) = 'RUIDOS MOLESTOS'",
+                  "motivo = 'Ruidos molestos'", "motivo in ('ruidos molestos')", "m.motivo like '%Ruidos Molestos%'"):
+        r = ok(call_tool("sql_query", {"sql": f"select numero from v_multas m where {where}"}))
+        assert r["row_count"] == 0 and "motivo is a code column" in r["note"] and "code_values" in r["note"], where
+    r = ok(call_tool("sql_query", {"sql": "select numero from v_multas where motivo = 'ruidos_molestos'"}))
+    assert r["row_count"] == 2 and "note" not in r
+    # an empty result for any other reason carries no note
+    for sql in ("select numero from v_multas where motivo = 'publicidad'",
+                "select numero from v_multas where motivo like 'ruidos%' and fecha > '2099-01-01'",
+                "select numero from resoluciones where reso_norm(resumen) like '%NADA DE NADA%'",
+                "select numero from v_actos where tipo_acto = 'multa' and reso_norm(resumen) like '%NADA DE NADA%'"):
+        r = ok(call_tool("sql_query", {"sql": sql}))
+        assert r["row_count"] == 0 and "note" not in r, sql
+
+
 def test_sql_error_hint_lists_the_real_columns(dbfile):
     e = hint("select levels from v_excepciones_urbanisticas")
     assert "v_excepciones_urbanisticas has no column levels" in e["hint"] and "niveles" in e["hint"]

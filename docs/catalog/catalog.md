@@ -272,6 +272,7 @@ evidence. Numbers marked [DB] in those lines were read on 2026-12-31 and will gr
   group by 1 order by 1
   ```
   Reason of the observation: FTS `"articulo 33" AND tocaf`, `"articulo 13" AND tocaf`, `"articulo 211"`. Beneficiary: entities with `rol='proveedor'`.
+- **Recipe (most reiterated suppliers):** `select case when posible_persona_fisica = 1 then '(personas físicas)' else beneficiario_nombre end as quien, count(distinct beneficiario_nombre) as proveedores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and beneficiario_nombre is not null group by 1 order by n desc limit 20`. Most of the top suppliers are sole proprietors (a person's name with a RUT, written "la empresa X"): `posible_persona_fisica = 1` marks them and the ranking reports them as one counted line, never by name.
 - **Traps:** many delegated summaries carry no amount or beneficiary ("Se reitera el gasto dispuesto por Resolución Nº 1732/26/5000 ..., cód. 663"): follow the cited resolution with `related_resolutions`. Staff payments (compensations, contracts) are reiterated too, so "a favor de" is not always a company. A reiteration is lawful insistence, not proof of wrongdoing.
 - **Verified example:** [DB] 5098/26 (art. 211 B and art. 33), 5101/26 (art. 13, $ 3,882,105.99, outdoor advertising firm), 1780/26/1000 (art. 33), 5038/26 (towing cooperative, $ 7,139,174 plus IVA).
 

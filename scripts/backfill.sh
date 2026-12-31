@@ -75,6 +75,13 @@ process_range() {  # from to
 
 log "backfill start: down to $START_YEAR, limit ${MAX_GB}G"
 month=$(date +%Y-%m-01)
+# Resume: months already completed in an earlier run are not listed again (the refresh loop
+# below re-walks the recent days anyway). Delete the file to walk everything from today.
+STATE="$DATA_DIR/.backfill-next-month"
+if [ -f "$STATE" ] && saved=$(date -d "$(cat "$STATE")" +%Y-%m-01 2>/dev/null) && [[ "$saved" < "$month" ]]; then
+  month="$saved"
+  log "resuming backfill at $month"
+fi
 while [ "${month:0:4}" -ge "$START_YEAR" ]; do
   disk_ok || exit 1
   first="$month"
@@ -86,6 +93,7 @@ while [ "${month:0:4}" -ge "$START_YEAR" ]; do
     process_range "$first" "$last" || continue   # retry the same month after an abort
   fi
   month=$(date -d "$month -1 month" +%Y-%m-01)
+  echo "$month" > "$STATE"
 done
 
 log "backfill complete; switching to refresh"

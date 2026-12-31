@@ -19,6 +19,7 @@ _ADDED_COLUMNS = (
     ("resoluciones", "departamento_norm", "text"),
     ("resoluciones", "tema_norm", "text"),
     ("entities", "nombre_norm", "text"),
+    ("entities", "posible_persona_fisica", "integer"),   # organizations only, filled by `reso aliases`
 )
 # Indexes over the added columns: they can only be created once the columns exist.
 _POST_SQL = """

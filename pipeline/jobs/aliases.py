@@ -27,6 +27,12 @@ search library resolves through entity_aliases (pipeline/search/query.py).
 
 The job recomputes every group and brings the table in line (insert / update / delete), so it
 is idempotent and safe to run after each `reso entities`. `--rebuild` empties the table first.
+
+It also fills entities.posible_persona_fisica for every organizacion (1 = the "company" may be a
+natural person trading under their own name, 0 = not): the rule is in
+pipeline/transforms/persona_fisica.py, and an alias group shares one value (a group with a
+legal-suffix form is a company). Recomputed for all organizations on every run (in memory, a
+few seconds at most); only the rows whose value changed are written.
 """
 from __future__ import annotations
 
@@ -35,6 +41,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from pipeline import db
+from pipeline.transforms import persona_fisica as pf
 from pipeline.transforms.entity_extractor import IMM_RUT, norm_persona
 from pipeline.transforms.html_parser import SIGNER_SEP
 from pipeline.transforms.normalize import norm
@@ -279,6 +286,62 @@ def build_aliases(conn) -> tuple[dict[int, tuple[int, str, str]], dict]:
     return aliases, stats
 
 
+def build_persona_flags(conn) -> dict[int, int]:
+    """organizacion entity id -> 1 (possibly a natural person) or 0. Reads entity_aliases."""
+    valores: dict[str, dict[int, str]] = {"persona": {}, "organizacion": {}, "unidad": {}}
+    for row in conn.execute(
+            "select id, tipo, valor_norm from entities where tipo in ('persona', 'organizacion', 'unidad')"):
+        valores[row[1]][row[0]] = row[2]
+    orgs = valores["organizacion"]
+    lexicon = pf.build_lexicon(valores["persona"].values(), orgs.values(), valores["unidad"].values())
+    flags: dict[int, int] = {}
+    undecided: list[int] = []            # the name does not settle it: read the contexts
+    for entity_id, valor in orgs.items():
+        flags[entity_id] = int(pf.looks_like_person(valor, lexicon))
+        if not flags[entity_id] and not pf.has_org_marker(valor):
+            undecided.append(entity_id)
+    for start in range(0, len(undecided), BATCH):
+        part = undecided[start:start + BATCH]
+        contextos: dict[int, list[str]] = defaultdict(list)
+        for row in conn.execute(
+                "select distinct entity_id, contexto from resolucion_entities "
+                f"where entity_id in ({','.join('?' * len(part))}) and contexto is not null", part):
+            contextos[row[0]].append(row[1])
+        for entity_id in part:
+            flags[entity_id] = int(pf.classify(orgs[entity_id], lexicon, contextos[entity_id]))
+    # One value per alias group: a form with a legal suffix makes the whole group a company,
+    # otherwise one flagged form flags them all ('GIVEN SURNAME' and 'SURNAME GIVEN' under one RUT).
+    groups: dict[int, list[int]] = defaultdict(list)
+    for entity_id, canonical_id in conn.execute("select entity_id, canonical_id from entity_aliases"):
+        if entity_id in orgs and canonical_id in orgs:
+            groups[canonical_id].append(entity_id)
+    for canonical_id, members in groups.items():
+        members = [canonical_id, *members]
+        if any(pf.has_legal_suffix(orgs[m]) for m in members):
+            value = 0
+        else:
+            value = int(any(flags[m] for m in members))
+        for member in members:
+            flags[member] = value
+    return flags
+
+
+def write_persona_flags(conn) -> dict:
+    """Bring entities.posible_persona_fisica in line with build_persona_flags. Idempotent."""
+    wanted = build_persona_flags(conn)
+    current = {
+        row[0]: row[1] for row in conn.execute(
+            "select id, posible_persona_fisica from entities where tipo = 'organizacion'")
+    }
+    changed = [(value, entity_id) for entity_id, value in wanted.items() if current.get(entity_id) != value]
+    for start in range(0, len(changed), BATCH):
+        conn.executemany("update entities set posible_persona_fisica = ? where id = ?",
+                         changed[start:start + BATCH])
+        conn.commit()
+    return {"organizaciones": len(wanted), "posible_persona_fisica": sum(wanted.values()),
+            "persona_flags_written": len(changed)}
+
+
 def run_aliases(conn, rebuild: bool = False) -> dict:
     with db.pipeline_run(conn, "aliases") as metrics:
         db.refresh_derived(conn)
@@ -309,13 +372,15 @@ def run_aliases(conn, rebuild: bool = False) -> dict:
             )
             conn.commit()
         metrics.update(stats, rebuild=rebuild, written=len(changed), removed=len(stale))
+        metrics.update(write_persona_flags(conn))
     return metrics
 
 
 def summary_line(m: dict) -> str:
     methods = ", ".join(f"{k}={v}" for k, v in m["groups_by_method"].items()) or "-"
     return (f"aliases: {m['groups']} groups, {m['aliases']} alias entities [{methods}] "
-            f"({m['written']} written, {m['removed']} removed)")
+            f"({m['written']} written, {m['removed']} removed); "
+            f"{m['posible_persona_fisica']} of {m['organizaciones']} organizations may be natural persons")
 
 
 def _run(args) -> int:

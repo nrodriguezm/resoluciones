@@ -107,6 +107,10 @@ create table if not exists multas_transito_docs (
 --    Join on resolucion_id = resoluciones.id, never on numero: the source publishes a few numbers twice.
 --  * one row per case -> numero_ultimo, resolucion_id_ultimo and source_url, all three of the latest
 --    resolution of the case (the one to cite), next to the list `numeros` and the dates of the case.
+--  * posible_persona_fisica (last column of the views that name a beneficiary, supplier, infractor or appellant):
+--    1 = that party is a natural person (a persona entity, or an organizacion that `reso aliases` flagged as a
+--    possible sole proprietor, entities.posible_persona_fisica), 0 = a company or body, or no linked entity.
+--    The chatbot counts those rows in rankings instead of naming them.
 
 create view if not exists v_actos as
 select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.departamento, r.tema,
@@ -114,10 +118,12 @@ select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.depa
        a.decreto_numero, a.resolucion_origen, a.monto, a.moneda,
        a.beneficiario_nombre, a.beneficiario_rut, a.beneficiario_entity_id, a.licitacion,
        a.n_personas, a.caso_clave, a.confianza, r.expediente, r.resumen, r.source_url,
-       r.tema_norm, r.departamento_norm
+       r.tema_norm, r.departamento_norm,
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
 from actos a
 join resoluciones r on r.id = a.resolucion_id
-left join organos o on o.codigo = a.organo_emisor;
+left join organos o on o.codigo = a.organo_emisor
+left join entities be on be.id = a.beneficiario_entity_id;
 
 -- One row per real-world case: every resolution that shares a caso_clave, with the stage it reached
 -- and the outcome of its latest resolution.
@@ -241,8 +247,10 @@ select * from v_excepciones_urbanisticas where supera_altura = 1;
 create view if not exists v_exoneraciones as
 with x as (
   select a.*, r.numero, r.fecha, r.resumen, r.source_url,
-         row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
+         row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
+         case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as persona_fisica
   from actos a join resoluciones r on r.id = a.resolucion_id
+  left join entities be on be.id = a.beneficiario_entity_id
   where a.tipo_acto = 'exoneracion'
     and (a.subtipo is null or a.subtipo not in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa'))
 )
@@ -266,7 +274,8 @@ select caso_clave,
        max(case when rn_last = 1 then resumen end) as resumen,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
-       max(case when rn_last = 1 then source_url end) as source_url
+       max(case when rn_last = 1 then source_url end) as source_url,
+       max(persona_fisica) as posible_persona_fisica
 from x
 group by caso_clave;
 
@@ -277,8 +286,10 @@ group by caso_clave;
 create view if not exists v_exoneraciones_no_tributarias as
 with x as (
   select a.*, r.numero, r.fecha, r.resumen, r.source_url,
-         row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
+         row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
+         case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as persona_fisica
   from actos a join resoluciones r on r.id = a.resolucion_id
+  left join entities be on be.id = a.beneficiario_entity_id
   where a.tipo_acto = 'exoneracion'
     and a.subtipo in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa')
 )
@@ -302,7 +313,8 @@ select caso_clave,
        max(case when rn_last = 1 then resumen end) as resumen,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
-       max(case when rn_last = 1 then source_url end) as source_url
+       max(case when rn_last = 1 then source_url end) as source_url,
+       max(persona_fisica) as posible_persona_fisica
 from x
 group by caso_clave;
 
@@ -311,8 +323,10 @@ create view if not exists v_adjudicaciones as
 select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.subtipo as procedimiento,
        a.resultado, a.beneficiario_nombre as empresa, a.beneficiario_rut as rut, a.beneficiario_entity_id,
        a.licitacion, a.monto, a.moneda, a.resolucion_origen, a.caso_clave, a.confianza, r.resumen,
-       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
 from actos a join resoluciones r on r.id = a.resolucion_id
+left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'adjudicacion';
 
 -- APPEALS proper, one row per resolution that decides one: tipo_recurso = reposicion | apelacion | revocacion |
@@ -333,8 +347,10 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recur
             when a.resultado in ('hace_lugar', 'accede') then 'acogido'
             when a.resultado = 'parcial' then 'acogido_parcial'
             else 'otro' end as decision,
-       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
 from actos a join resoluciones r on r.id = a.resolucion_id
+left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'recurso' and (a.subtipo is null or a.subtipo not in ('peticion', 'efecto_suspensivo'));
 
 -- Administrative petitions (peticiones administrativas, art. 318 of the Constitution), one row per resolution.
@@ -350,8 +366,10 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recur
             when a.resultado in ('hace_lugar', 'accede') then 'acogido'
             when a.resultado = 'parcial' then 'acogido_parcial'
             else 'otro' end as decision,
-       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
 from actos a join resoluciones r on r.id = a.resolucion_id
+left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'recurso' and a.subtipo = 'peticion';
 
 -- Administrative fines (not traffic), one row per resolution.
@@ -359,8 +377,10 @@ create view if not exists v_multas as
 select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.etapa, a.resultado,
        a.subtipo as motivo, a.beneficiario_nombre as infractor, a.beneficiario_rut as rut,
        a.monto as monto_ur, a.moneda, a.decreto_numero, a.caso_clave, r.resumen,
-       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
 from actos a join resoluciones r on r.id = a.resolucion_id
+left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'multa';
 
 -- Access-to-information requests, one row per request (expediente).

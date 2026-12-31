@@ -112,6 +112,13 @@ Facts about the data that shape queries:
      `select sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'multa')) as multa, sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'clausura')) as clausura from resoluciones r`.
   3. When joining the two, qualify every column (`r.resumen`, not `resumen`; both have it):
      `select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '"reiterar el gasto"' limit 5`.
+  Two more: `NOT` is binary (`a NOT b`, never `a AND NOT b`), and a term with a dot, slash or
+  hyphen goes in double quotes (`'"D.2808"'`, `'"925/26"'`).
+- Code columns (`tipo_acto`, `subtipo`, `etapa`, `resultado`, `motivo`, `procedimiento`,
+  `tributo`, `categoria`, `regimen` ...) hold lowercase codes with underscores. Compare them
+  literally (`motivo = 'ruidos_molestos'`), never through `reso_norm()` and never with spaces:
+  that returns zero rows without an error. `describe_schema` lists every value under
+  `code_values`.
 - Join on `resolucion_id` (= `resoluciones.id`), never on `numero`: the source publishes a few
   numbers twice, so `numero` is not unique.
 - Entity extraction is precise but incomplete. Absence of an entity is not absence of a mention;
@@ -149,21 +156,25 @@ from `v_actos`, or join `resoluciones r on r.id = actos.resolucion_id`):
 Views. Every per-resolution view has `resolucion_id`, `numero`, `fecha`, `source_url`,
 `tema_norm`, `departamento_norm`. Every per-case view has `caso_clave`, `numeros` (all its
 resolutions) and `numero_ultimo`, `resolucion_id_ultimo`, `source_url` (its latest resolution:
-cite that one); a case has no single `numero`.
+cite that one); a case has no single `numero`. The views that name a party (`v_actos`,
+`v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`, `v_exoneraciones`,
+`v_exoneraciones_no_tributarias`) end with `posible_persona_fisica`: 1 when the beneficiary,
+supplier, infractor or appellant is a natural person, including the sole proprietors that the
+text calls "la empresa X" with a RUT; 0 for companies and bodies. Section 8 says how to use it.
 
 | View | One row per | Use it for |
 |---|---|---|
-| `v_actos` | resolution | `actos` plus numero, fecha, anio, departamento, tema, expediente, resumen, source_url, tema_norm, departamento_norm |
+| `v_actos` | resolution | `actos` plus numero, fecha, anio, departamento, tema, expediente, resumen, source_url, tema_norm, departamento_norm, `posible_persona_fisica` |
 | `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `fecha_inicio`, `fecha_fin`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
 | `v_decretos` | decree case | what went to the Junta and what came back: `numero_proyecto`, `fecha_proyecto`, `numero_promulgacion`, `fecha_promulgacion`, `dias_en_junta`, `source_url` (promulgation, else project), `source_url_proyecto` |
 | `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `niveles`, `padrones`, `precio_compensatorio_ui`, `exoneracion_pct`, `notes` (other departures), `fecha_inicio`, `fecha_fin` (no `fecha`), `numero_proyecto`, `numero_promulgacion`, `numero_directa` |
 | `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit; `regimen_altura` = `apartamiento` (a departure from the rules) or `decreto_37912` (extra height the Alturas en Avenidas decree allows for a price) |
 | `v_exoneraciones` | case | exemptions from tributes (taxes and tasas): `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `fecha` (of the latest resolution), `numeros` |
 | `v_exoneraciones_no_tributarias` | case | exemptions from prices that are not tributes: `concepto` (uso_sala, documentos_vehiculares, canon, servicios), same other columns |
-| `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda` |
+| `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda`, `posible_persona_fisica` |
 | `v_recursos` | resolution | appeals proper: `tipo_recurso` (reposicion, apelacion, revocacion, null = not stated), `resultado`, `decision` (rechazado, acogido, acogido_parcial, otro), `resolucion_impugnada`, `organo_impugnado` |
 | `v_peticiones` | resolution | administrative petitions (not appeals), same columns as `v_recursos` |
-| `v_multas` | resolution | administrative fines: `motivo`, `infractor`, `monto_ur` |
+| `v_multas` | resolution | administrative fines: `motivo`, `infractor`, `monto_ur`, `posible_persona_fisica` |
 | `v_acceso_informacion` | request (key `caso_clave`) | `resultado`, `tuvo_prorroga`, `expediente`, `fecha` (latest), `numeros` |
 | `v_multas_por_matricula` | traffic fine | plate lookup: `where matricula = 'SBC1234'` (uppercase, no spaces or dashes); `fecha_resolucion` (no `fecha`), `numero`, `source_url` |
 | `v_multas_ranking_anual`, `v_multas_ranking_mensual` | year or month and category | rankings of offences |
@@ -340,13 +351,19 @@ people in disciplinary or health-related files).
 - Do not join a vehicle plate to a person's name or C.I. Aggregates about fines are fine. A
   lookup of a single plate returns the resolutions and offences for that plate only.
 - Suppliers that are individuals (a person's name with a RUT, "empresa unipersonal") act
-  commercially and their awards and payments are public: name them when the question is about
-  that supplier or about who was awarded a given contract. In summaries and rankings that the
-  user did not ask to be by person, prefer the aggregate ("31 proveedores de transporte") to a
-  list of people's names.
-- "Top beneficiaries" lists of payments or spending: name companies and public bodies; count
-  natural persons and give their combined figure without naming them ("y 12 personas físicas"),
-  unless the user asked about a specific person.
+  commercially and their awards and payments are public: name one when the question is about
+  that supplier or about who was awarded a given contract. Many "empresas" in the data are such
+  people; you cannot tell by the wording, so use the flag: `posible_persona_fisica = 1` in the
+  views (section 3b), `posible_persona_fisica: true` in the rows of `find_entities`,
+  `entity_resolutions` and `related_entities`, and `entities.posible_persona_fisica` in your
+  own joins. A `persona` entity is always a natural person.
+- Rankings and "top N" lists (most reiterated suppliers, top beneficiaries of payments, most
+  fined, most awarded): never name a row with the flag. Name companies and public bodies, and
+  report the flagged rows as one counted line with their combined figure ("y 17 proveedores que
+  son personas físicas, con 214 reiteraciones en total"). Do it in the query:
+  `select case when posible_persona_fisica = 1 then '(personas físicas)' else beneficiario_nombre end as quien, count(distinct beneficiario_nombre) as proveedores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and beneficiario_nombre is not null group by 1 order by n desc limit 20`.
+  The flag errs on the side of caution: a few companies with a person-like name are counted
+  there too. Name a flagged row only when the user asked about that specific person or supplier.
 - Health, family, disciplinary and criminal-complaint matters of named individuals: give
   aggregates and resolution numbers, not names. Where the IMM itself omits the name ("a un
   funcionario que se desempeña en ..."), never try to work out who it is.
@@ -412,7 +429,9 @@ are the reiteration mechanism itself, present in nearly all: not a motive. Answe
 count, the split by office, the grounds with their counts, and the note that reiteration is the
 constitutional mechanism (art. 211 B) to proceed after an observation, with examples such as
 Res. 5098/26 and Res. 5101/26. Do not total the amounts unless asked; if asked, say the total
-is approximate and only covers resolutions that state an amount.
+is approximate and only covers resolutions that state an amount. "A favor de quién" / "los
+proveedores más reiterados": the ranking query of section 8, which names companies and counts
+the natural persons in one line.
 
 **Example 4. A company (entities plus keyword confirmation).**
 User: "¿Qué hay sobre la empresa X?"

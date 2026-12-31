@@ -486,7 +486,32 @@ def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> 
     )
     out = [dict(row) for row in rows]
     _attach_variants(conn, out)
+    _attach_persona_flag(conn, out)
     return out
+
+
+PERSONA_FLAG = "posible_persona_fisica"
+
+
+def _attach_persona_flag(conn, entities: list[dict]) -> None:
+    """Add `posible_persona_fisica` (true / false) to the organizacion rows.
+
+    true = the "company" may be a natural person trading under their own name (`reso aliases`
+    computes it, see pipeline/transforms/persona_fisica.py). Rows of other tipos do not get
+    the key, and nothing is added while the column does not exist (a database no job has
+    migrated yet) or was not filled for that entity.
+    """
+    ids = [entity["id"] for entity in entities if entity.get("tipo") == "organizacion"]
+    if not ids or PERSONA_FLAG not in {row[1] for row in conn.execute("pragma table_info(entities)")}:
+        return
+    flags: dict[int, int | None] = {}
+    for start in range(0, len(ids), 500):
+        part = ids[start:start + 500]
+        flags.update(conn.execute(
+            f"select id, {PERSONA_FLAG} from entities where id in ({_marks(part)})", part).fetchall())
+    for entity in entities:
+        if flags.get(entity["id"]) is not None:
+            entity[PERSONA_FLAG] = bool(flags[entity["id"]])
 
 
 def _attach_variants(conn, entities: list[dict]) -> None:
@@ -519,6 +544,7 @@ def get_entity(conn, entity_id: int) -> dict | None:
         return None
     entity = dict(row)
     _attach_variants(conn, [entity])
+    _attach_persona_flag(conn, [entity])
     return entity
 
 
@@ -602,7 +628,9 @@ def related_entities(conn, entity_id: int, limit: int = 20,
         item["score"] = round(item["compartidas"] * math.log(lift), 3)
         out.append(item)
     out.sort(key=lambda e: (-e["score"], -e["compartidas"], e["resoluciones"], e["id"]))
-    return out[:limit]
+    out = out[:limit]
+    _attach_persona_flag(conn, out)
+    return out
 
 
 ENTITY_WEIGHT = 0.6

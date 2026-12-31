@@ -89,6 +89,8 @@ create table if not exists entities (
   nombre_norm text,               -- normalize.norm(nombre): the display name can differ from the key
                                   -- (aliases such as UDELAR, 'RUT n (Org Name)'), so it is searchable too.
                                   -- Indexed with valor_norm in entities_fts (trigram), see pipeline/db.py
+  posible_persona_fisica integer, -- organizacion only (`reso aliases`): 1 = may be a natural person trading under
+                                  -- their own name (sole proprietor), 0 = not; null = not computed / other tipos
   unique (tipo, valor_norm)
 );
 create table if not exists resolucion_entities (

@@ -43,6 +43,7 @@ SEARCH_MAX_LIMIT = 50
 DEFAULT_MIN_SIMILARITY = 0.6
 SIMILARITY_STEPS = (0.4, 0.5, 0.6, 0.7)
 SCHEMA_CACHE_SECONDS = 60
+CODE_VALUES_MAX = 40          # distinct values listed per code column in describe_schema
 
 
 class ToolError(Exception):
@@ -168,7 +169,7 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
         except ToolError:
             raise
         except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError) as exc:
-            raise _sql_error(exc, timeout_s, sql=sql, conn=conn) from None
+            raise _sql_error(exc, timeout_s, sql=sql, conn=conn, params=params) from None
         truncated = len(fetched) > max_rows
         rows, cells_truncated = [], False
         for row in fetched[:max_rows]:
@@ -191,6 +192,10 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
                 f"only the first {max_rows} rows are returned and more exist: aggregate "
                 "(count/group by), add a LIMIT with ORDER BY, or raise max_rows"
             )
+        if not rows:
+            note = _code_column_note(sql)
+            if note:
+                result["note"] = note
         return result
     finally:
         conn.set_progress_handler(None, 0)
@@ -208,18 +213,135 @@ _FTS_CONTEXT_HINT = (
     "resoluciones_fts match 'multa')), sum(r.id in (select rowid from resoluciones_fts where "
     "resoluciones_fts match 'clausura')) from resoluciones r"
 )
+_FTS_SYNTAX_HINT = (
+    "FTS5 MATCH syntax: words are AND-ed, use OR / NOT / NEAR(a b, 10), \"a phrase\", "
+    "prefix*; put terms containing - / . inside double quotes"
+)
+_FTS_NOT_HINT = (
+    "NOT is a binary operator in FTS5: write `a NOT b`, never `a AND NOT b` or `a OR NOT b`, and "
+    "never start the expression with NOT. Several exclusions: `a NOT (b OR c)`. "
+    "OK: resoluciones_fts match 'multa NOT transito'"
+)
+_FTS_END_HINT = (
+    "the FTS5 expression ends too early: an AND / OR / NOT with nothing after it, an unclosed "
+    "parenthesis or an unclosed double quote"
+)
+_FTS_NEAR_RE = re.compile(r'fts5: syntax error near "(.*)"', re.S)
+# Lowercase codes with underscores, in actos / multas_transito / acto_urbanismo and the views over them.
+_CODE_COLUMNS = (
+    "tipo_acto subtipo etapa etapa_alcanzada resultado motivo procedimiento tipo_recurso decision "
+    "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza"
+).split()
+_CODE_WRAPPED_RE = re.compile(
+    r"\b(?:reso_norm|upper)\s*\(\s*(?:\w+\.)?(" + "|".join(_CODE_COLUMNS) + r")\s*\)", re.I)
+_CODE_LITERAL_RE = re.compile(
+    r"(?<![\w.(])(?:\w+\.)?\b(" + "|".join(_CODE_COLUMNS) + r")\s*(?:=|==|like|in\s*\()\s*'([^']*)'", re.I)
+
+
+def _code_column_note(sql: str) -> str | None:
+    """For a query that returned nothing: did it compare a code column with free text?"""
+    column = None
+    wrapped = _CODE_WRAPPED_RE.search(sql)
+    if wrapped:
+        column = wrapped.group(1)
+    else:
+        for found in _CODE_LITERAL_RE.finditer(sql):
+            value = found.group(2).replace("%", "")
+            if value != value.lower() or " " in value.strip():
+                column = found.group(1)
+                break
+    if column is None:
+        return None
+    return (
+        f"0 rows. {column.lower()} is a code column: its values are lowercase codes with underscores "
+        "(e.g. 'ruidos_molestos', 'no_hace_lugar'), listed in describe_schema under code_values. "
+        "Compare it literally, without reso_norm() / upper() and without spaces or capitals, e.g. "
+        f"motivo = 'ruidos_molestos'. To see the values: select {column.lower()}, count(*) from <the same "
+        "table or view> group by 1."
+    )
+
+
+def _fts_hint(message: str, text: str) -> str:
+    """The hint for an 'fts5: syntax error near "X"' message; `text` = the query's string values."""
+    found = _FTS_NEAR_RE.search(message)
+    near = found.group(1) if found else None
+    if near is None:
+        return _FTS_SYNTAX_HINT
+    if near.upper() == "NOT":
+        return _FTS_NOT_HINT
+    if near == "":
+        return _FTS_END_HINT
+    if near in ("AND", "OR") or near.isalnum():
+        return _FTS_SYNTAX_HINT
+    # punctuation outside double quotes: name the term of the query that carries it
+    unquoted = re.sub(r'"[^"]*"', " ", text or "")
+    term = re.search(r"[\w]+(?:" + re.escape(near) + r"[\w]*)+", unquoted)
+    example = term.group(0) if term and any(ch.isdigit() or ch.isalpha() for ch in term.group(0)) else "D.2808"
+    return (
+        f"a term with {near!r} or other punctuation (. / - , : º) must go inside double quotes in FTS5. "
+        f"Quote it: \"{example}\", i.e. resoluciones_fts match '\"{example}\"' "
+        "(more: \"925/26\", \"37.912\", \"2026-0513-98-000166\")"
+    )
+
+
+def _fts_column_hint(sql: str, text: str, column: str) -> str | None:
+    """'no such column: 0513' raised by MATCH: an unquoted a-b or a:b inside the FTS expression."""
+    if not re.search(r"\bmatch\b", sql, re.I) or not re.fullmatch(r"\w+", column):
+        return None
+    term = re.search(r"[\w]+(?:[-:][\w]+)*?[-:]" + re.escape(column) + r"(?!\w)(?:[-:][\w]+)*"
+                     r"|(?<!\w)" + re.escape(column) + r"(?:[-:][\w]+)+", re.sub(r'"[^"]*"', " ", text))
+    if term is None:
+        return None
+    return (
+        "in an FTS5 expression - and : are operators (a - b excludes, a: b restricts to column a), so an "
+        f"unquoted term that contains them is read as a column name. Quote it: \"{term.group(0)}\", i.e. "
+        f"resoluciones_fts match '\"{term.group(0)}\"'"
+    )
+
+
+def _query_relations(conn, sql: str) -> list[str]:
+    """Tables and views the query names (views first), by word match against sqlite_master."""
+    words = set(re.findall(r"\w+", sql.lower()))
+    return [
+        row[0] for row in conn.execute(
+            "select name from sqlite_master where type in ('table', 'view') order by type desc, name")
+        if row[0].lower() in words
+    ]
+
+
+def _ambiguous_hint(conn, sql: str | None, column: str) -> str:
+    """For 'ambiguous column name: X': which of the relations in the query have X."""
+    bare = column.split(".")[-1].strip('"`[] ')
+    generic = (f"more than one table or view in the query has a column {bare}: write it with its table "
+               f"name or alias in front, e.g. r.{bare}, everywhere it appears (select, where, group by, order by)")
+    if conn is None or not sql:
+        return generic
+    try:
+        owners = [
+            name for name in _query_relations(conn, sql)
+            if bare.lower() in (row[1].lower() for row in conn.execute(f'pragma table_info("{name}")'))
+        ]
+    except sqlite3.Error:
+        return generic
+    if len(owners) < 2:
+        return generic
+    hint = (f"{bare} exists in {', '.join(owners)}, all named in this query: say which one you mean by "
+            f"writing the table name or its alias in front, e.g. {owners[0]}.{bare}, everywhere it appears "
+            "(select, where, group by, order by)")
+    if "resoluciones_fts" in owners:
+        hint += (". resoluciones_fts shares numero, resumen, tema, texto with resoluciones (MATCH rule 3): select r.numero, "
+                 "r.resumen from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid "
+                 "where resoluciones_fts match 'multa'")
+    return hint
+
+
 _COLUMN_HINT_RELATIONS = 3
 
 
 def _column_hint(conn, sql: str, column: str) -> str | None:
     """For 'no such column': the real columns of the tables / views the query names."""
     bare = column.split(".")[-1].strip('"`[] ').lower()
-    words = set(re.findall(r"\w+", sql.lower()))
-    names = [
-        row[0] for row in conn.execute(
-            "select name from sqlite_master where type in ('table', 'view') order by type desc, name")
-        if row[0].lower() in words
-    ]
+    names = _query_relations(conn, sql)
     parts = []
     for name in names[:_COLUMN_HINT_RELATIONS]:
         columns = [row[1] for row in conn.execute(f'pragma table_info("{name}")')]
@@ -244,9 +366,13 @@ _RESOLUCION_ONLY = frozenset(
 
 
 def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | None = None,
-               conn=None) -> ToolError:
+               conn=None, params=None) -> ToolError:
     message = str(exc)
     low = message.lower()
+    values = params.values() if isinstance(params, dict) else (params or ())
+    # where an FTS expression can be: the string literals of the statement and its text parameters
+    text = " ".join([*re.findall(r"'((?:[^']|'')*)'", sql or ""),
+                     *(value for value in values if isinstance(value, str))])
     if "interrupted" in low:
         return ToolError(
             "timeout", f"query stopped after {timeout_s:g} s",
@@ -259,22 +385,25 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
     if "one statement at a time" in low:
         return ToolError("multiple_statements", message, "send a single statement, without ';' in the middle")
     hint = None
-    if "fts5" in low or "unterminated string" in low or fts:
-        hint = ("FTS5 MATCH syntax: words are AND-ed, use OR / NOT / NEAR(a b, 10), \"a phrase\", "
-                "prefix*; put terms containing - / . inside double quotes")
+    if "fts5: syntax error" in low:
+        hint = _fts_hint(message, text)
+    elif "fts5" in low or "unterminated string" in low or fts:
+        hint = _FTS_SYNTAX_HINT
     elif "unable to use function match" in low:
         hint = _FTS_CONTEXT_HINT
     elif "ambiguous column name" in low:
-        column = message.split(":", 1)[-1].strip()
-        hint = (f"qualify it with the table alias, e.g. r.{column} (resoluciones_fts also has numero, "
-                "resumen, tema, texto): select r.numero, r.resumen from resoluciones_fts join "
-                "resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match 'multa'")
+        hint = _ambiguous_hint(conn, sql, message.split(":", 1)[-1].strip())
     elif "no such table" in low or "no such column" in low:
         hint = "call describe_schema for the exact table and column names (views are under `views`)"
-        if "no such column" in low and sql:
+        if "no such column" in low and fts and not sql:
+            hint = _fts_column_hint("match", text, message.split(":", 1)[-1].strip()) or _FTS_SYNTAX_HINT
+        elif "no such column" in low and sql:
             column = message.split(":", 1)[-1].strip()
+            fts_column = _fts_column_hint(sql, text, column)
             if re.search(rf"(?<![\w.]){re.escape(column)}\s+match\b", sql, re.I):
                 hint = _FTS_OPERAND_HINT
+            elif fts_column:
+                hint = fts_column
             elif conn is not None:
                 try:
                     hint = _column_hint(conn, sql, column) or hint
@@ -466,6 +595,7 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
                 "group by 1 order by 2 desc limit ?",
                 (top_n,),
             ),
+            "code_values": _code_values(conn),
             "semantic_index": {
                 "embedded_chunks": conn.execute(
                     "select count(*) from chunks where embedding_model is not null"
@@ -484,10 +614,72 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
 
 _schema_cache: dict = {}
 
+_CODE_VALUES_ABOUT = (
+    "Every value stored in the code columns of the facts tables and views (most frequent first). They "
+    "are literal codes: compare with = or in (...), exactly as written here (motivo = 'ruidos_molestos'), "
+    "never through reso_norm() or upper() and never with spaces or accents."
+)
+# (key, where the column is, SQL returning value + count). subtipo is listed per tipo_acto below.
+_CODE_VALUE_SPECS = (
+    ("tipo_acto", "actos, v_actos, v_casos, v_decretos", "select tipo_acto, count(*) from actos group by 1"),
+    ("etapa", "actos, v_actos; etapa_alcanzada in the per-case views has the same values",
+     "select etapa, count(*) from actos group by 1"),
+    ("resultado", "actos and every view with resultado", "select resultado, count(*) from actos group by 1"),
+    ("confianza", "actos, v_actos and other views", "select confianza, count(*) from actos group by 1"),
+    ("moneda", "actos and the views with monto", "select moneda, count(*) from actos group by 1"),
+    ("tipo_modificacion", "acto_urbanismo, v_excepciones_urbanisticas, v_excepciones_altura",
+     "select tipo_modificacion, count(*) from acto_urbanismo group by 1"),
+    ("regimen_altura", "acto_urbanismo, v_excepciones_urbanisticas, v_excepciones_altura",
+     "select regimen_altura, count(*) from acto_urbanismo group by 1"),
+    ("categoria", "multas_transito, v_multas_por_matricula, v_multas_por_tipo, v_multas_ranking_*",
+     "select categoria, count(*) from multas_transito group by 1"),
+    ("banda_velocidad", "multas_transito, v_multas_por_matricula, v_multas_por_tipo (exceso_velocidad only)",
+     "select banda_velocidad, count(*) from multas_transito group by 1"),
+    ("regimen", "multas_transito, v_multas_por_matricula, v_multas_por_tipo",
+     "select regimen, count(*) from multas_transito group by 1"),
+)
+_SUBTIPO_ALIASES = (
+    "actos.subtipo / v_actos.subtipo, by tipo_acto. The views rename it: v_multas.motivo (multa), "
+    "v_adjudicaciones.procedimiento (adjudicacion), v_recursos.tipo_recurso and v_peticiones.tipo_recurso "
+    "(recurso), v_exoneraciones.tributo and v_exoneraciones_no_tributarias.concepto (exoneracion). "
+    "null when the act has no subtype"
+)
+
+
+def _capped(pairs) -> list:
+    """Values by count (largest first), nulls dropped, at most CODE_VALUES_MAX of them."""
+    values = [value for value, _ in sorted(
+        ((v, n) for v, n in pairs if v is not None), key=lambda item: (-item[1], str(item[0])))]
+    if len(values) > CODE_VALUES_MAX:
+        return [*values[:CODE_VALUES_MAX], f"... and {len(values) - CODE_VALUES_MAX} more"]
+    return values
+
+
+def _code_values(conn) -> dict:
+    """Distinct values of the enumerated columns, so a model compares them literally."""
+    out: dict = {"about": _CODE_VALUES_ABOUT}
+    try:
+        for key, where, sql in _CODE_VALUE_SPECS:
+            values = _capped(tuple(row) for row in conn.execute(sql))
+            if values:
+                out[key] = {"in": where, "values": values}
+        by_tipo: dict[str, list] = {}
+        for tipo, subtipo, n in conn.execute(
+                "select tipo_acto, subtipo, count(*) from actos where subtipo is not null group by 1, 2"):
+            by_tipo.setdefault(tipo, []).append((subtipo, n))
+        if by_tipo:
+            out["subtipo"] = {"in": _SUBTIPO_ALIASES,
+                              "by_tipo_acto": {tipo: _capped(pairs) for tipo, pairs in sorted(by_tipo.items())}}
+        out["decision"] = {"in": "v_recursos, v_peticiones (derived from resultado)",
+                           "values": ["rechazado", "acogido", "acogido_parcial", "otro"]}
+    except sqlite3.Error:        # a database without the facts tier
+        pass
+    return out
+
 _TABLE_NOTES = {
     "resoluciones": "one row per resolution. fecha is ISO yyyy-mm-dd (approval date). texto is the full body (long: select substr(texto,1,500) or use snippet()). resumen is the one-line official summary. departamento_norm / tema_norm are the canonical categories (use them to group and filter); departamento / tema keep the source spelling.",
     "resoluciones_fts": "FTS5 index over numero, resumen, tema, texto; rowid = resoluciones.id.",
-    "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents.",
+    "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
     "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
     "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
     "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
@@ -534,6 +726,7 @@ _QUERY_NOTES = [
     "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen. OK: select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '\"reiterar el gasto\"' limit 5.",
     "Joins: join on resolucion_id = resoluciones.id, never on numero (the source publishes a few numbers twice, so numero is not unique). Every per-resolution view carries resolucion_id; per-case views carry resolucion_id_ultimo.",
     "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. The same person or company can exist under several entities (short and full name, with and without S.A.): entity_aliases links them, so to count all resolutions of one use coalesce((select canonical_id from entity_aliases a where a.entity_id = e.id), e.id) as the grouping key, or the entity tools, which do it.",
+    "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in v_actos, v_adjudicaciones, v_multas, v_recursos, v_peticiones, v_exoneraciones and v_exoneraciones_no_tributarias (last column), in entities and in the entity tools' rows. In a ranking or top-N list, name only the rows with posible_persona_fisica = 0 and report the others as a count with their combined figure: select case when posible_persona_fisica = 1 then '(personas físicas)' else beneficiario_nombre end as quien, count(distinct beneficiario_nombre) as proveedores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and beneficiario_nombre is not null group by 1 order by n desc limit 20. Name such a person only when the user asked about that specific person or supplier.",
     "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' are reserved for internal use (none exist now).",
     "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
     "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
@@ -779,7 +972,7 @@ def count_resoluciones(query: str = "", mode: str = "keyword", match: str = "all
             ).fetchall()
         except sqlite3.OperationalError as exc:
             if expr is not None and match == "raw":
-                raise _sql_error(exc, SQL_TIMEOUT_SECONDS, fts=True) from None
+                raise _sql_error(exc, SQL_TIMEOUT_SECONDS, fts=True, params=[expr]) from None
             raise
         out = _breakdowns([tuple(row) for row in rows], top_n)
         if expr is None:
@@ -1045,7 +1238,9 @@ TOOLS: list[Tool] = [
         "of `text`, ignoring case and accents, with how many resolutions mention each. Known "
         "variants of one person or company (short/full name, with/without legal suffix) come back "
         "as ONE row with the other forms under `variantes` and the resolutions of all of them "
-        "counted. Returns entity ids for entity_resolutions / related_entities.",
+        "counted. Returns entity ids for entity_resolutions / related_entities. An organizacion row "
+        "has posible_persona_fisica: true when the 'company' may be a natural person trading under "
+        "their own name (count those in rankings, do not list their names).",
         _obj(
             {
                 "text": {"type": "string", "description": "Name or part of it, e.g. 'constructora del sur', '2026-1071-98-000293', 'ley 19889'."},
@@ -1114,8 +1309,21 @@ _JSON_TYPES = {
 }
 
 
+# Argument names models send by mistake, accepted as the real one. Not part of the published
+# schema; the real name wins when both are given.
+_ARGUMENT_ALIASES = {"sql_query": {"sql_query": "sql", "query": "sql"}}
+
+
 def _check_arguments(tool: Tool, arguments: dict) -> dict:
     props = tool.parameters["properties"]
+    aliases = _ARGUMENT_ALIASES.get(tool.name)
+    if aliases and any(alias in arguments for alias in aliases):
+        arguments = dict(arguments)
+        for alias, real in aliases.items():
+            if alias in arguments:
+                value = arguments.pop(alias)
+                if arguments.get(real) is None:
+                    arguments[real] = value
     unknown = sorted(set(arguments) - set(props))
     if unknown:
         raise ToolError("invalid_arguments", f"unknown argument(s) for {tool.name}: {', '.join(unknown)}",

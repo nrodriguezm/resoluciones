@@ -284,6 +284,7 @@ older rule version.
 | Table | One row per | Main columns |
 |---|---|---|
 | `actos` | resolution | `organo_emisor`, `tipo_acto`, `subtipo`, `etapa`, `resultado`, `decreto_numero`, `resolucion_origen`, `monto`, `moneda`, `beneficiario_nombre`, `beneficiario_entity_id`, `n_personas`, `caso_clave`, `confianza`, `reglas` |
+| `entities` (flag) | organization | `posible_persona_fisica`: 1 = the "company" may be a natural person trading under their own name (sole proprietor), 0 = not; filled by `reso aliases` |
 | `acto_urbanismo` | building-parameter act | `tipo_modificacion`, `supera_altura`, `regimen_altura`, `altura_reglamentaria_m`, `altura_propuesta_m`, `niveles`, `padrones`, `precio_compensatorio` (UI), `exoneracion_pct` |
 | `organos` | issuing office | `codigo` (`INTENDENTE` or the numero suffix), `nombre` |
 | `multas_transito` | traffic fine printed in a bulk list | `matricula`, `articulo`, `descripcion`, `categoria`, `banda_velocidad`, `monto_ur`, `descargos` |
@@ -305,6 +306,25 @@ Views: `v_actos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_exce
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
 `v_multas_ranking_mensual`, `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`.
+
+`v_actos`, `v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`, `v_exoneraciones` and
+`v_exoneraciones_no_tributarias` end with `posible_persona_fisica` (1 = the beneficiary, supplier,
+infractor or appellant is a `persona` entity or an organization flagged as a possible natural
+person). The rule is conservative and computed from the data (`pipeline/transforms/persona_fisica.py`):
+an organization is flagged unless its name carries a legal suffix, an organization word, or
+vocabulary that only organizations use. `reso aliases` refreshes it for every organization on each
+run; the entity tools return it on organization rows. Rankings name only the rows with 0:
+
+```bash
+uv run reso sql "select case when posible_persona_fisica = 1 then '(personas físicas)' else beneficiario_nombre end quien,
+                        count(distinct beneficiario_nombre) proveedores, count(*) n
+                 from v_actos where tipo_acto = 'reiteracion_gasto' and beneficiario_nombre is not null
+                 group by 1 order by n desc limit 20"
+```
+
+`describe_schema` lists under `code_values` every value of the code columns (`tipo_acto`, `subtipo`
+per `tipo_acto`, `etapa`, `resultado`, `categoria`, `regimen` ...): compare them literally
+(`motivo = 'ruidos_molestos'`), not through `reso_norm()`.
 
 ### 12. Facts: what kinds of acts are there
 
