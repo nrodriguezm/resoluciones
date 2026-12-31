@@ -207,23 +207,32 @@ instructions file (or reference it, if the gateway can include files). Not verif
 exact `openclaw mcp add` syntax of the installed version, and whether that gateway prefixes
 tool names (the instructions refer to the tools by their bare names, e.g. `sql_query`).
 
-### omnius (untested recipe)
+### omnius (tested against a local server by the omnius side; not yet deployed)
 
-In the bot's tool configuration, an MCP entry that takes the URL from an environment variable:
+This is the chosen host for the Telegram bot (Cloud Run, webhook). In omnius's `workflows.yaml`,
+with `TOOL_SOURCE=mcp`:
 
 ```yaml
-tools:
-  - name: resoluciones
+services:
+  resoluciones:
     type: mcp
-    url_env: RESOLUCIONES_MCP_URL      # e.g. http://127.0.0.1:8765/mcp
-    transport: streamable-http
+    url_env: RESOLUCIONES_MCP_URL        # https://<tunnel host>/mcp, no redirect on the way
+    token_env: RESOLUCIONES_MCP_TOKEN    # the value of RESO_MCP_TOKEN on the server
+    bare_tool_names: true
+    allowed_tools: [describe_schema, sql_query, search_resoluciones, count_resoluciones, get_resolucion,
+                    find_entities, entity_resolutions, related_entities, related_resolutions, list_topics]
+    timeout_seconds: 40
+    max_calls_per_turn: 16
 ```
 
-and `RESOLUCIONES_MCP_URL` in that service's environment, plus the same instructions text as
-its system prompt. Not verified here: the field names of omnius' config schema beyond
-`type: mcp` and `url_env`. If omnius runs in a container or on Cloud Run, `127.0.0.1` is not
-this machine: it needs the Tailscale address, and this server has no auth, so do not expose it
-through a public URL.
+- The bot's instructions are generated on the omnius side from `docs/catalog/bot-instructions.md`
+  (`## SYSTEM INSTRUCTIONS` down). When that file changes, the omnius copy must be re-synced.
+- `allowed_tools` pins the ten names: renaming or removing a tool breaks the bot's startup, and a new
+  tool is not offered until it is added there.
+- omnius cuts a tool result at 60,000 characters, so the server on spider1 runs with
+  `RESO_MCP_MAX_RESULT_CHARS=60000` and answers `result_too_large` before that.
+- The tunnel hostname must be in `RESO_MCP_ALLOWED_HOSTS`.
+- Not done yet: a real model turn through omnius, the tunnel, the deploy.
 
 ## 4. Speed
 
