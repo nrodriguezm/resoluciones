@@ -16,11 +16,12 @@ def connect(db_path=None) -> sqlite3.Connection:
     path = Path(db_path) if db_path else settings.DB_PATH
     if str(path) != ":memory:":
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=60)
     conn.row_factory = sqlite3.Row
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
+    conn.execute("pragma busy_timeout = 60000")  # several jobs may write concurrently
     conn.execute("pragma journal_mode = wal")
     conn.execute("pragma foreign_keys = on")
     conn.executescript(SCHEMA_PATH.read_text())

@@ -71,7 +71,10 @@ create table if not exists chunks (
 );
 
 -- Entities mentioned in resolutions. (tipo, valor_norm) identifies an entity.
--- tipo: persona | organizacion | expediente | resolucion | norma | ci | rut | padron | matricula | monto | lugar
+-- tipo: persona | organizacion | unidad | expediente | resolucion | norma | ci | rut | padron | matricula
+--       | monto | licitacion. Tipos starting with '_' are internal markers (e.g. '_meta'); skip them in queries.
+-- rol:  propio (the resolution's own numero/expediente) | cita | funcionario | ciudadano | pasante | firmante
+--       | nomina | proveedor | '' (unknown)
 create table if not exists entities (
   id          integer primary key,
   tipo        text not null,

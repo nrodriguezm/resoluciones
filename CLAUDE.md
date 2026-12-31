@@ -6,21 +6,25 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 
 ## Architecture
 
-- `pipeline/collectors/` — scrape index views and individual documents from IMM Domino site
-- `pipeline/transforms/` — LLM-based classification and extraction
+- `pipeline/collectors/` — daily index walker and document fetcher for the IMM Domino site
 - `pipeline/storage/` — raw HTML file writer with idempotency (SHA256)
-- `pipeline/delivery/` — FastAPI read endpoints
-- `pipeline/jobs/run_*.py` — orchestrated pipeline steps
-- `pipeline/sql/schema.sql` — Postgres schema (raw + normalized two-tier)
-- `pipeline/config/settings.py` — configuration (DATABASE_URL, paths, rate limits)
+- `pipeline/transforms/` — HTML parser, rule-based entity extractor, chunker, local embedder
+- `pipeline/search/` — query library: hybrid search, topics, entities, related
+- `pipeline/jobs/` — one module per `reso` subcommand; each exposes `register(subparsers)`
+- `pipeline/cli.py` — `reso` entry point
+- `pipeline/sql/schema.sql` — SQLite schema (raw + normalized + search tiers)
+- `pipeline/db.py` — `connect()` (loads sqlite-vec, applies schema) and `pipeline_run()`
+- `pipeline/config/settings.py` — configuration (paths, URLs, rate limits, embedding model)
 
 ## Conventions
 
-- Python 3.11+, follow rupe conventions (see /home/nrodriguezm/claw/rupe/ for reference)
+- Python 3.11+, managed with uv (`uv sync`, `uv run reso ...`, `uv run pytest`)
+- Local-first: no cloud calls in the pipeline; embeddings run on CPU via fastembed
+- The repo is public and the documents contain personal data: never commit `data/`, and anonymize test fixtures
 - All jobs log to `pipeline_runs` table for telemetry
-- Raw HTML files stored at `data/raw/{year}/{month}/{unid}.html`
+- Raw HTML files stored at `data/raw/{year}/{month}/{unid}.html`, bytes untouched (ISO-8859-1)
 - Idempotent operations: check `payload_hash` before re-fetching/re-processing
-- Scraping: 1-2s delay between requests, respect robots.txt
+- Scraping: 1s delay between requests, single connection, respect robots.txt
 
 ## GitHub Workflow
 
@@ -32,8 +36,8 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 
 ## Database
 
-- Local Postgres: `postgresql://resoluciones:$POSTGRES_PASSWORD@postgres:5432/resoluciones`
-- Tables: `raw_page_snapshots`, `resoluciones`, `infracciones`, `pipeline_runs`
+- Local SQLite file `data/resoluciones.db` (FTS5 + sqlite-vec). Postgres/Supabase is a later option (#10).
+- Tables: `raw_documents`, `resoluciones` (+ `resoluciones_fts`), `chunks` (+ `chunks_vec`), `entities`, `resolucion_entities`, `pipeline_runs`
 
 ## Obsidian Coordination
 
