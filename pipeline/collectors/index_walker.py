@@ -29,6 +29,9 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _COUNT_RE = re.compile(r"[?&]Count=(\d+)", re.I)
 
 
+EMPTY_MARKER = "No se ha hallado"
+
+
 class IndexTruncated(FetchError):
     """The listing has as many rows as the Count asked for, so some are probably missing."""
 
@@ -107,4 +110,8 @@ def fetch_index(client, date: dt.date) -> list[IndexEntry]:
     count = _COUNT_RE.search(url)
     if count and count_rows(html) >= int(count[1]):
         raise IndexTruncated(f"index for {date} filled Count={count[1]}; raise it in settings")
-    return parse_index(html)
+    entries = parse_index(html)
+    if not entries and EMPTY_MARKER not in html:
+        # Neither documents nor the site's own "nothing found" notice: not a listing page.
+        raise FetchError(f"unrecognised index page for {date} ({len(html)} chars)")
+    return entries

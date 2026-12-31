@@ -3,7 +3,9 @@ import datetime as dt
 import sys
 
 from pipeline import db
-from pipeline.collectors.document_fetcher import FetchError, PoliteClient, doc_url, fetch_document
+from pipeline.collectors.document_fetcher import (
+    Blocked, FetchError, PoliteClient, doc_url, fetch_document,
+)
 from pipeline.collectors.index_walker import fetch_index
 from pipeline.storage import raw_writer
 
@@ -61,6 +63,8 @@ def run_crawl(conn, date_from: dt.date, date_to: dt.date, limit=None, index_only
             for day in _dates(date_from, date_to):
                 try:
                     entries = fetch_index(client, day)
+                except Blocked:
+                    raise
                 except FetchError as exc:
                     metrics["failed_dates"].append(day.isoformat())
                     log(f"crawl: index {day} failed: {exc}", file=sys.stderr)
@@ -87,6 +91,8 @@ def run_crawl(conn, date_from: dt.date, date_to: dt.date, limit=None, index_only
                 for row in todo:
                     try:
                         content = fetch_document(client, row["unid"])
+                    except Blocked:
+                        raise
                     except FetchError as exc:
                         metrics["failed"] += 1
                         streak += 1
@@ -134,6 +140,10 @@ def _run(args) -> int:
     conn = db.connect()
     try:
         metrics = run_crawl(conn, date_from, date_to, limit=args.limit, index_only=args.index_only)
+    except Blocked as exc:
+        # Do not retry, do not work around it: report and let the caller wait.
+        print(f"crawl: BLOCKED by the site's bot protection, stopping ({exc})")
+        return 3
     finally:
         conn.close()
     print(summary_line(metrics))

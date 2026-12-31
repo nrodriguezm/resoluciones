@@ -289,3 +289,40 @@ def test_cli_registers_crawl_with_defaults(workspace, index_bytes, monkeypatch, 
     assert len(site.requests) == 7 and site.doc_requests() == []
     yesterday = dt.date.today() - dt.timedelta(days=1)
     assert site.requests[-1] == index_walker.index_url(yesterday)
+
+
+# --- bot protection: the site answers HTTP 200 with a challenge page ---
+
+CHALLENGE_PAGE = (
+    b'<!DOCTYPE html><html><head><script>window["bobcmn"] = "1011/TSPD/300";</script></head>'
+    b"<body>Please enable JavaScript to view the page content. Your support ID is: 1.</body></html>"
+)
+
+
+def test_challenge_page_raises_blocked_without_retrying():
+    from pipeline.collectors.document_fetcher import Blocked, PoliteClient
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        return httpx.Response(200, content=CHALLENGE_PAGE)
+
+    client = PoliteClient(transport=httpx.MockTransport(handler), delay=0, sleep=lambda s: None)
+    with pytest.raises(Blocked):
+        client.get("https://example.invalid/x")
+    assert len(calls) == 1
+
+
+def test_index_page_without_rows_or_empty_notice_is_an_error():
+    import datetime as dt
+
+    from pipeline.collectors.document_fetcher import FetchError, PoliteClient
+    from pipeline.collectors.index_walker import fetch_index
+
+    client = PoliteClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"<html>mantenimiento</html>")),
+        delay=0, sleep=lambda s: None,
+    )
+    with pytest.raises(FetchError):
+        fetch_index(client, dt.date(2026, 1, 5))

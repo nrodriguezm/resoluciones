@@ -14,6 +14,9 @@ MAX_GB="${2:-50}"
 DATA_DIR="${RESO_DATA_DIR:-data}"
 mkdir -p "$DATA_DIR/logs"
 LOG="$DATA_DIR/logs/backfill.log"
+# Gentle on purpose: a faster crawl got this machine challenged by the site's bot protection.
+export RESO_REQUEST_DELAY="${RESO_REQUEST_DELAY:-2.5}"
+BLOCK_SLEEP="${RESO_BLOCK_SLEEP:-7200}"
 
 log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
@@ -30,6 +33,12 @@ process_range() {  # from to
   local out
   out=$(uv run reso crawl --from "$1" --to "$2" 2>&1 | tail -1)
   log "$out"
+  if echo "$out" | grep -q 'BLOCKED'; then
+    # The site's bot protection is answering. Never work around it: wait a long time.
+    log "blocked by the site; sleeping ${BLOCK_SLEEP}s before retrying the same range"
+    sleep "$BLOCK_SLEEP"
+    return 1
+  fi
   if echo "$out" | grep -qi 'abort'; then
     log "crawl aborted (site trouble?); sleeping 15 min"
     sleep 900
@@ -37,6 +46,9 @@ process_range() {  # from to
   fi
   log "$(uv run reso parse 2>&1 | tail -1)"
   log "$(uv run reso entities 2>&1 | tail -1)"
+  if uv run reso facts --help >/dev/null 2>&1; then
+    log "$(uv run reso facts 2>&1 | tail -1)"
+  fi
   if [ -e "$DATA_DIR/.embed-enabled" ]; then
     log "$(uv run reso embed 2>&1 | tail -1)"
   fi
@@ -57,9 +69,15 @@ while [ "${month:0:4}" -ge "$START_YEAR" ]; do
   month=$(date -d "$month -1 month" +%Y-%m-01)
 done
 
-log "backfill complete; switching to daily refresh"
+log "backfill complete; switching to refresh"
+last_long=""
 while true; do
   disk_ok || exit 1
-  process_range "$(date -d '7 days ago' +%F)" "$(date -d yesterday +%F)"
+  # Some offices publish weeks late, so once a day re-walk the last 120 days.
+  if [ "$last_long" != "$(date +%F)" ]; then
+    process_range "$(date -d '120 days ago' +%F)" "$(date -d yesterday +%F)" && last_long="$(date +%F)"
+  else
+    process_range "$(date -d '7 days ago' +%F)" "$(date -d yesterday +%F)"
+  fi
   sleep 21600
 done

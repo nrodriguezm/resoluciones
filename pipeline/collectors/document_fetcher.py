@@ -15,6 +15,20 @@ class FetchError(Exception):
     """A request that failed for good (after retries) or returned an unusable page."""
 
 
+class Blocked(FetchError):
+    """The site's bot protection answered instead of the application. Stop and wait."""
+
+
+# Markers of the F5 challenge page ("Please enable JavaScript", a captcha and a support ID).
+# It comes back as HTTP 200, so it must be recognised by content.
+CHALLENGE_MARKERS = (b"TSPD", b"Please enable JavaScript to view the page content")
+
+
+def is_challenge(content: bytes) -> bool:
+    head = content[:4000]
+    return any(marker in head for marker in CHALLENGE_MARKERS)
+
+
 class PoliteClient:
     """One connection, a fixed pause between requests, retries with backoff on 5xx/timeouts."""
 
@@ -57,6 +71,8 @@ class PoliteClient:
                 continue
             if response.status_code != 200:
                 raise FetchError(f"HTTP {response.status_code} for {url}")
+            if is_challenge(response.content):
+                raise Blocked(f"bot-protection challenge page for {url}")
             return response.content
         raise FetchError(f"{error} after {MAX_TRIES} tries for {url}")
 
