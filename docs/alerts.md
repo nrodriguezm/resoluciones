@@ -133,6 +133,7 @@ Checks on an answer:
 | `count:<name>` | the count from the recipe (or an accepted alternative definition) is not in the answer |
 | `numeros_exist` | the answer cites a resolution number that is not in `resoluciones`, in the daily indexes or cited inside any text: a hallucination |
 | `required_numeros` | a resolution the case requires is not cited |
+| `required_sql` | none of the resolutions of a row picked by the case's `required_sql` (run at eval time) is cited |
 | `cites_evidence` | fewer than `min_cited` of the recipe's own resolutions are cited |
 | `amounts` | a required amount is missing |
 | `coverage` | the case needs the answer to say what dates the data covers, and it does not |

@@ -313,6 +313,10 @@ older rule version.
   a comma, one row each in `acto_motivos` / `v_gasto_observado_motivos` (tocaf_33, tocaf_13, tocaf_15,
   tocaf_otro, constitucion_86, constitucion_211_ejecucion, digesto_d30, observacion_previa,
   no_indicado): `select motivo, count(*) from v_gasto_observado_motivos group by 1`.
+  Since facts-v4 a closure validated ("Convalidar la clausura dispuesta por el Servicio ...") has
+  `accion` = clausura, "se levanta provisoriamente ..." is a levantamiento, and a ground the delegate
+  glosses ("por el artículo 33 del TOCAF (Procedimiento)") is read wherever it stands in the text; an
+  article cited as the basis of the purchase ("al amparo del artículo 33, literal D") is never a ground.
 - `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
   `anio = '2026'` both match.
 
