@@ -43,6 +43,12 @@ TIPO_LABELS = {
     "rut": "RUT", "padron": "Padrones", "matricula": "Matrículas", "monto": "Montos",
     "licitacion": "Licitaciones",
 }
+ACTOR_TIPOS = {"empresa": "empresa", "organismo_publico": "organismo público", "organizacion": "organización",
+               "persona_fisica": "persona física"}
+ACTOR_GRUPOS = {"compras": "compras y adjudicaciones", "pagos": "pagos", "gasto_observado": "gasto observado (reiteraciones)",
+                "sanciones": "multas y clausuras", "exoneraciones": "exoneraciones", "convenios": "convenios y contratos",
+                "permisos": "permisos", "recursos": "recursos y peticiones", "judicial": "acciones judiciales",
+                "otros": "otros actos"}
 ETAPAS = {"proyecto_decreto": "proyecto (en la Junta)", "promulgacion": "promulgación",
           "directa": "directa", "delegada": "delegada"}
 
@@ -91,7 +97,8 @@ env = Environment(
 )
 env.filters.update(num=charts.fmt_num, snippet=snippet_html, split_numeros=split_numeros)
 env.globals.update(qs=qs, reso_href=reso_href, bars_h=charts.bars_h, bars_v=charts.bars_v,
-                   TIPO_LABELS=TIPO_LABELS, ETAPAS=ETAPAS, MODES=MODES)
+                   TIPO_LABELS=TIPO_LABELS, ETAPAS=ETAPAS, MODES=MODES,
+                   ACTOR_TIPOS=ACTOR_TIPOS, ACTOR_GRUPOS=ACTOR_GRUPOS)
 
 
 # ---------------------------------------------------------------- data access with a trace
@@ -280,7 +287,7 @@ EXAMPLE_QUERIES = [
     ("Resultado de los recursos",
      "select tipo_recurso, resultado, count(*) as n from v_recursos group by 1, 2 order by n desc"),
     ("Adjudicaciones por empresa",
-     "select empresa, count(*) as n, sum(monto) as total, moneda\nfrom v_adjudicaciones where resultado = 'autoriza'\ngroup by 1, 4 order by n desc limit 10"),
+     "select actor_ranking as empresa, count(*) as n, sum(monto) as total, moneda\nfrom v_adjudicaciones where resultado = 'autoriza' and actor_id is not null\ngroup by 1, 4 order by n desc limit 10"),
     ("Multas de tránsito por tipo",
      "select categoria, articulo, descripcion, n_multas, total_ur\nfrom v_multas_por_tipo order by n_multas desc limit 15"),
     ("Totales de multas de tránsito", "select * from v_multas_totales"),
@@ -481,7 +488,7 @@ def page_entidad(entity_id: int):
             roles[rol] = roles.get(rol, 0) + 1
     variantes = [v for v in entity.get("variantes", [])]
     return render("entidad.html", t, e=entity, found=found, related=rel, variantes=variantes,
-                  roles=sorted(roles.items(), key=lambda kv: -kv[1]))
+                  roles=sorted(roles.items(), key=lambda kv: -kv[1]), actor=found.get("actor"))
 
 
 def page_entidades(q: str = "", tipo: str = ""):

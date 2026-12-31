@@ -445,7 +445,17 @@ def canonical_entity_id(conn, entity_id: int) -> int:
 
 
 def entity_group(conn, entity_id: int) -> list[int]:
-    """Ids of every entity in the alias group of `entity_id`, canonical first."""
+    """Ids of every entity that stands for the same party as `entity_id`, the one shown first.
+
+    With the actor layer (`reso aliases` fills actores / actor_entities) that is every name form of
+    the actor plus the entity of its RUT; without it, the alias group, canonical first.
+    """
+    actor = actor_of(conn, entity_id)
+    if actor is not None:
+        members = actor_members(conn, actor["actor_id"])
+        first = actor["entity_id"] if actor["entity_id"] in members else actor["actor_id"]
+        if first in members:
+            return [first, *(m for m in members if m != first)]
     canonical = canonical_entity_id(conn, entity_id)
     members = [
         row[0] for row in conn.execute(
@@ -454,6 +464,137 @@ def entity_group(conn, entity_id: int) -> list[int]:
         )
     ]
     return [canonical, *members]
+
+
+# ---------------------------------------------------------------- actors
+
+ACTOR_COLUMNS = ("actor_id", "tipo", "nombre", "rut", "n_ruts", "n_variantes", "posible_persona_fisica",
+                 "entity_id", "n_resoluciones")
+_ACTOR_SELECT = "select " + ", ".join(f"a.{c}" for c in ACTOR_COLUMNS) + " from actores a "
+ACTOR_NOTE = ("resumen: one row per grupo, rol and moneda (never add different currencies; the row with "
+              "moneda null counts the acts without amount). Personnel acts are left out.")
+
+
+def _actor_row(row) -> dict:
+    actor = dict(zip(ACTOR_COLUMNS, row))
+    actor["posible_persona_fisica"] = bool(actor["posible_persona_fisica"])
+    return actor
+
+
+def actor_of(conn, entity_id: int) -> dict | None:
+    """The actor an entity belongs to, or None (no actor layer yet, or an entity that is not a party)."""
+    try:
+        row = conn.execute(
+            _ACTOR_SELECT + "join actor_entities ae on ae.actor_id = a.actor_id where ae.entity_id = ?",
+            (entity_id,)).fetchone()
+    except sqlite3.OperationalError:          # a database created before the actor layer
+        return None
+    return _actor_row(row) if row else None
+
+
+def get_actor(conn, actor_id: int) -> dict | None:
+    try:
+        row = conn.execute(_ACTOR_SELECT + "where a.actor_id = ?", (actor_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return _actor_row(row) if row else None
+
+
+def actors_by_rut(conn, rut: str) -> list[dict]:
+    """Actors whose RUT is `rut` (12 digits). More than one = two names claim it in the source."""
+    try:
+        rows = conn.execute(_ACTOR_SELECT + "where a.rut = ? order by a.n_resoluciones desc, a.actor_id",
+                            (rut,)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [_actor_row(row) for row in rows]
+
+
+def actor_members(conn, actor_id: int) -> list[int]:
+    return [row[0] for row in conn.execute(
+        "select entity_id from actor_entities where actor_id = ? order by entity_id", (actor_id,))]
+
+
+def actor_summary(conn, actor_id: int) -> list[dict]:
+    """v_actor_resumen of one actor: acts per grupo, rol and currency. No personnel acts."""
+    rows = conn.execute(
+        "select grupo, rol, moneda, n_actos, n_con_monto, total, primera_fecha, ultima_fecha "
+        "from v_actor_resumen where actor_id = ? order by grupo, rol, moneda is null, moneda", (actor_id,))
+    return [dict(row) for row in rows]
+
+
+def actor_by_year(conn, actor_id: int) -> list[dict]:
+    rows = conn.execute(
+        "select anio, grupo, sum(n_actos) as n_actos from v_actor_resumen_anual where actor_id = ? "
+        "group by anio, grupo order by anio, grupo", (actor_id,))
+    return [dict(row) for row in rows]
+
+
+_ACTO_COLUMNS = ("grupo, rol, tipo_acto, subtipo, resultado, monto, moneda, fecha, numero, resolucion_id, "
+                 "source_url")
+
+
+def actor_actos(conn, actor_id: int, limit: int = 30, personal: bool = False) -> list[dict]:
+    """The acts about one actor, newest first (v_actor_actos, or the personnel view)."""
+    view = "v_actor_actos_personal" if personal else "v_actor_actos"
+    rows = conn.execute(
+        f"select {_ACTO_COLUMNS} from {view} where actor_id = ? order by fecha desc, resolucion_id desc limit ?",
+        (actor_id, limit))
+    return [dict(row) for row in rows]
+
+
+def actor_block(conn, actor: dict, actos_limit: int = 0, personal: bool = False) -> dict:
+    """What a tool returns about an actor: identity, summary by group and, when asked, its acts.
+
+    Personnel acts (designations, leave, disciplinary files...) are sensitive: without `personal`
+    only their number is given (`personal_omitidos`), never their kind.
+    """
+    out = dict(actor)
+    out.pop("entity_id", None)
+    try:
+        out["resumen"] = actor_summary(conn, actor["actor_id"])
+        out["por_anio"] = actor_by_year(conn, actor["actor_id"])
+        out["actos_total"] = sum(row["n_actos"] for row in out["resumen"])
+        if actos_limit:
+            out["actos"] = actor_actos(conn, actor["actor_id"], actos_limit)
+        n_personal = conn.execute(
+            "select count(*) from v_actor_actos_personal where actor_id = ?", (actor["actor_id"],)).fetchone()[0]
+        if personal:
+            out["personal"] = {
+                "por_tipo": [dict(row) for row in conn.execute(
+                    "select tipo_acto, count(*) as n_actos, min(fecha) as primera_fecha, max(fecha) as ultima_fecha "
+                    "from v_actor_actos_personal where actor_id = ? group by 1 order by 2 desc", (actor["actor_id"],))],
+                "actos": actor_actos(conn, actor["actor_id"], actos_limit or 30, personal=True),
+            }
+        elif n_personal:
+            out["personal_omitidos"] = n_personal
+    except sqlite3.OperationalError:          # the views are created by `reso facts`
+        out.setdefault("resumen", [])
+    out["nota"] = ACTOR_NOTE
+    return out
+
+
+def _attach_actor(conn, entities: list[dict]) -> None:
+    """Add actor_id, actor_nombre, actor_tipo and rut to the persona / organizacion / rut rows."""
+    ids = [e["id"] for e in entities if e.get("tipo") in ("persona", "organizacion", "rut")]
+    if not ids:
+        return
+    found: dict[int, tuple] = {}
+    try:
+        for start in range(0, len(ids), 500):
+            part = ids[start:start + 500]
+            for row in conn.execute(
+                    "select ae.entity_id, a.actor_id, a.nombre, a.tipo, a.rut from actor_entities ae "
+                    f"join actores a on a.actor_id = ae.actor_id where ae.entity_id in ({_marks(part)})", part):
+                found[row[0]] = tuple(row)[1:]
+    except sqlite3.OperationalError:
+        return
+    for entity in entities:
+        if entity["id"] in found:
+            actor_id, nombre, tipo, rut = found[entity["id"]]
+            entity.update(actor_id=actor_id, actor_nombre=nombre, actor_tipo=tipo)
+            if rut:
+                entity["rut"] = rut
 
 
 def _marks(values) -> str:
@@ -473,20 +614,38 @@ def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> 
     if tipo:
         condition += " and e.tipo = ?"
         params.append(tipo.lower())
-    rows = conn.execute(
-        "with canon(cid) as (select distinct coalesce(a.canonical_id, e.id) from entities e "
-        f"left join entity_aliases a on a.entity_id = e.id where {condition}) "
-        "select c.id, c.tipo, c.nombre, c.valor_norm, "
-        "(select count(distinct re.resolucion_id) from resolucion_entities re "
-        " where re.entity_id = c.id or re.entity_id in "
-        " (select entity_id from entity_aliases where canonical_id = c.id)) as resoluciones "
-        "from canon join entities c on c.id = canon.cid "
-        "order by resoluciones desc, length(c.valor_norm), c.id limit ?",
-        [*params, limit],
-    )
+    order = "order by resoluciones desc, length(c.valor_norm), c.id limit ?"
+    try:        # one row per actor: every name form of a party folds into the form the actor shows
+        rows = conn.execute(
+            "with canon(cid) as (select distinct case when e.tipo in ('persona', 'organizacion') "
+            "then coalesce(ac.entity_id, a.canonical_id, e.id) else coalesce(a.canonical_id, e.id) end "
+            "from entities e left join entity_aliases a on a.entity_id = e.id "
+            "left join actor_entities ae on ae.entity_id = e.id "
+            f"left join actores ac on ac.actor_id = ae.actor_id where {condition}) "
+            "select c.id, c.tipo, c.nombre, c.valor_norm, "
+            "(select count(distinct re.resolucion_id) from resolucion_entities re "
+            " where re.entity_id = c.id or re.entity_id in "
+            " (select entity_id from entity_aliases where canonical_id = c.id) or re.entity_id in "
+            " (select m.entity_id from actor_entities mine join actor_entities m on m.actor_id = mine.actor_id "
+            "  where mine.entity_id = c.id)) as resoluciones "
+            "from canon join entities c on c.id = canon.cid " + order,
+            [*params, limit],
+        ).fetchall()
+    except sqlite3.OperationalError:        # a database created before the actor layer
+        rows = conn.execute(
+            "with canon(cid) as (select distinct coalesce(a.canonical_id, e.id) from entities e "
+            f"left join entity_aliases a on a.entity_id = e.id where {condition}) "
+            "select c.id, c.tipo, c.nombre, c.valor_norm, "
+            "(select count(distinct re.resolucion_id) from resolucion_entities re "
+            " where re.entity_id = c.id or re.entity_id in "
+            " (select entity_id from entity_aliases where canonical_id = c.id)) as resoluciones "
+            "from canon join entities c on c.id = canon.cid " + order,
+            [*params, limit],
+        ).fetchall()
     out = [dict(row) for row in rows]
     _attach_variants(conn, out)
     _attach_persona_flag(conn, out)
+    _attach_actor(conn, out)
     return out
 
 
@@ -515,9 +674,29 @@ def _attach_persona_flag(conn, entities: list[dict]) -> None:
 
 
 def _attach_variants(conn, entities: list[dict]) -> None:
-    """Add `variantes` (the other forms of the alias group) to the entities that have any."""
+    """Add `variantes` (the other name forms of the party) to the entities that have any: the forms of
+    the actor when the entity is the one its actor shows, else those of the alias group."""
     by_id = {entity["id"]: entity for entity in entities}
     ids = list(by_id)
+    done: set[int] = set()
+    try:
+        for start in range(0, len(ids), 500):
+            part = ids[start:start + 500]
+            for row in conn.execute(
+                "select ac.entity_id, e.id, e.nombre, ae.via from actores ac "
+                "join actor_entities ae on ae.actor_id = ac.actor_id join entities e on e.id = ae.entity_id "
+                f"where ac.entity_id in ({_marks(part)}) and e.id <> ac.entity_id "
+                "and e.tipo in ('persona', 'organizacion') order by e.id",
+                part,
+            ):
+                by_id[row[0]].setdefault("variantes", []).append(
+                    {"id": row[1], "nombre": row[2], "metodo": row[3]}
+                )
+            done.update(row[0] for row in conn.execute(
+                f"select entity_id from actores where entity_id in ({_marks(part)})", part))
+    except sqlite3.OperationalError:          # a database created before the actor layer
+        pass
+    ids = [entity_id for entity_id in ids if entity_id not in done]
     for start in range(0, len(ids), 500):
         part = ids[start:start + 500]
         for row in conn.execute(
@@ -532,7 +711,8 @@ def _attach_variants(conn, entities: list[dict]) -> None:
 
 
 def get_entity(conn, entity_id: int) -> dict | None:
-    """The canonical entity of `entity_id`'s alias group, counting the whole group's resolutions."""
+    """The entity shown for `entity_id`'s party (actor, else alias group), counting the resolutions of
+    every form of it. `variantes` lists the other name forms (never a C.I.)."""
     group = entity_group(conn, entity_id)
     row = conn.execute(
         "select e.id, e.tipo, e.nombre, e.valor_norm, "
@@ -545,6 +725,7 @@ def get_entity(conn, entity_id: int) -> dict | None:
     entity = dict(row)
     _attach_variants(conn, [entity])
     _attach_persona_flag(conn, [entity])
+    _attach_actor(conn, [entity])
     return entity
 
 

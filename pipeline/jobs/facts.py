@@ -2,7 +2,7 @@
 beneficiary, case key), the building-parameter details and the traffic-fine rows.
 
 Writes only its own tables (pipeline/sql/facts.sql): organos, actos, acto_urbanismo,
-multas_transito, multas_transito_docs, facts_meta. A resolution is pending while it has no
+multas_transito, multas_transito_docs, acto_partes, facts_meta. A resolution is pending while it has no
 `actos` row written by the current extractor version from its current payload, so new
 resolutions, re-parsed ones and a version bump are all picked up by the next run.
 """
@@ -16,7 +16,9 @@ from collections import Counter
 
 from pipeline import db
 from pipeline.transforms import acto_classifier as ac
+from pipeline.transforms import actores as act
 from pipeline.transforms import multas_parser as mp
+from pipeline.transforms.entity_extractor import norm_org
 
 FACTS_SQL = db.SCHEMA_PATH.parent / "facts.sql"
 VERSION = f"{ac.EXTRACTOR}+{mp.PARSER}"
@@ -151,6 +153,113 @@ def link(conn) -> dict:
     return {"casos_unidos": casos, "reintentar_entidades": cur.rowcount}
 
 
+_PARTES_SQL = """
+select a.resolucion_id, a.tipo_acto, a.subtipo, a.beneficiario_entity_id, a.beneficiario_rut, r.resumen,
+       be.valor_norm
+from actos a join resoluciones r on r.id = a.resolucion_id
+left join entities be on be.id = a.beneficiario_entity_id
+where a.tipo_acto <> 'multas_transito_lote'
+"""
+# Organizations of the resolutions whose act has no usable beneficiary (for the 'resumen' rule).
+_ORGS_SIN_PARTE_SQL = """
+select a.resolucion_id, e.id, e.valor_norm
+from actos a join resolucion_entities re on re.resolucion_id = a.resolucion_id
+join entities e on e.id = re.entity_id and e.tipo = 'organizacion'
+left join entities be on be.id = a.beneficiario_entity_id
+where a.tipo_acto in ({tipos}) and (a.beneficiario_entity_id is null or be.valor_norm in ({solo}))
+group by a.resolucion_id, e.id
+"""
+_CESIONARIOS_SQL = """
+select a.resolucion_id, re.entity_id
+from actos a join resolucion_entities re on re.resolucion_id = a.resolucion_id and re.rol = 'proveedor'
+join entities e on e.id = re.entity_id and e.tipo = 'organizacion'
+where a.tipo_acto = 'convenio' and a.subtipo = 'cesion_creditos'
+group by a.resolucion_id, re.entity_id order by a.resolucion_id, re.entity_id
+"""
+
+
+def build_partes(conn) -> tuple[dict[tuple[int, int], tuple[str, str, int]], Counter]:
+    """(resolucion_id, entity_id) -> (rol, fuente, principal) for every act, and how each was linked.
+
+    The party of an act is, in this order: the beneficiary entity the classifier chose ('beneficiario'),
+    unless it is the tax office and the summary does not name it; the RUT entity of beneficiario_rut when
+    no name was linked ('rut'); the one organization of the resolution that the summary names ('resumen').
+    The last two only for the kinds of act where they were measured to work (transforms/actores.py).
+    A cesión de créditos also gets its assignee ('proveedor' role in the entities) as 'cesionario'.
+    Traffic-fine lists are skipped: a plate is never linked to an actor.
+    """
+    actor_of = dict(conn.execute("select entity_id, actor_id from actor_entities"))
+    rut_entity = dict(conn.execute("select valor_norm, id from entities where tipo = 'rut'"))
+    orgs: dict[int, list[tuple[int, str]]] = {}
+    sql = _ORGS_SIN_PARTE_SQL.format(tipos=",".join("?" * len(act.RESUMEN_TIPOS)),
+                                     solo=",".join("?" * len(act.SOLO_SI_EN_RESUMEN)))
+    for rid, entity_id, valor in conn.execute(sql, (*sorted(act.RESUMEN_TIPOS), *sorted(act.SOLO_SI_EN_RESUMEN))):
+        orgs.setdefault(rid, []).append((entity_id, valor))
+    wanted: dict[tuple[int, int], tuple[str, str, int]] = {}
+    principal_actor: dict[int, int] = {}
+    how: Counter = Counter()
+    for rid, tipo, _subtipo, entity_id, rut, resumen, valor in conn.execute(_PARTES_SQL):
+        rol = act.ROL_POR_TIPO.get(tipo, "interesado")
+        fuente = None
+        resumen_flat = None
+        if entity_id is not None:
+            if valor in act.SOLO_SI_EN_RESUMEN:
+                resumen_flat = f" {norm_org(resumen or '')} "
+                if not act.named_in(resumen_flat, valor):
+                    entity_id = None
+                    how["descartado_no_nombrado"] += 1
+            if entity_id is not None:
+                fuente = "beneficiario"
+        if entity_id is None and tipo in act.RUT_UNICO_TIPOS and rut and rut in rut_entity:
+            entity_id, fuente = rut_entity[rut], "rut"
+        if entity_id is None and tipo in act.RESUMEN_TIPOS and rid in orgs:
+            if resumen_flat is None:
+                resumen_flat = f" {norm_org(resumen or '')} "
+            named: dict[int, int] = {}           # actor -> one of its entities, for the organizations named
+            for org_id, org_valor in orgs[rid]:
+                if org_valor not in act.NO_PARTE and " " in org_valor and act.named_in(resumen_flat, org_valor):
+                    named.setdefault(actor_of.get(org_id, org_id), org_id)
+            if len(named) == 1:
+                entity_id, fuente = next(iter(named.values())), "resumen"
+        if entity_id is None:
+            how["sin_parte"] += 1
+            continue
+        wanted[(rid, entity_id)] = (rol, fuente, 1)
+        principal_actor[rid] = actor_of.get(entity_id, entity_id)
+        how[fuente] += 1
+    seen: set[tuple[int, int]] = set()
+    for rid, entity_id in conn.execute(_CESIONARIOS_SQL):
+        actor = actor_of.get(entity_id, entity_id)
+        if principal_actor.get(rid) in (None, actor) or (rid, actor) in seen or (rid, entity_id) in wanted:
+            continue
+        seen.add((rid, actor))
+        wanted[(rid, entity_id)] = ("cesionario", "proveedor", 0)
+        how["cesionario"] += 1
+    return wanted, how
+
+
+def link_partes(conn) -> dict:
+    """Bring acto_partes in line with build_partes. Idempotent; written as a diff in small batches."""
+    wanted, how = build_partes(conn)
+    current = {
+        (row[0], row[1]): (row[2], row[3], row[4])
+        for row in conn.execute("select resolucion_id, entity_id, rol, fuente, principal from acto_partes")
+    }
+    stale = [key for key in current if key not in wanted]
+    changed = [(*key, *row) for key, row in wanted.items() if current.get(key) != row]
+    for start in range(0, len(stale), BATCH):        # first: frees the one-principal-per-act slot
+        conn.executemany("delete from acto_partes where resolucion_id = ? and entity_id = ?", stale[start:start + BATCH])
+        conn.commit()
+    for start in range(0, len(changed), BATCH):
+        conn.executemany(
+            "insert into acto_partes (resolucion_id, entity_id, rol, fuente, principal) values (?, ?, ?, ?, ?) "
+            "on conflict (resolucion_id, entity_id) do update set rol = excluded.rol, fuente = excluded.fuente, "
+            "principal = excluded.principal", changed[start:start + BATCH])
+        conn.commit()
+    return {"partes": len(wanted), "partes_escritas": len(changed), "partes_borradas": len(stale),
+            "partes_por_fuente": dict(how.most_common())}
+
+
 def run_facts(conn, limit: int | None = None, rebuild: bool = False) -> dict:
     ensure_schema(conn)
     with db.pipeline_run(conn, "facts") as metrics:
@@ -192,6 +301,7 @@ def run_facts(conn, limit: int | None = None, rebuild: bool = False) -> dict:
                 conn.commit()
         conn.commit()
         linked = link(conn)
+        linked.update(link_partes(conn))
         metrics.update(
             extractor=VERSION, rebuild=rebuild, resolutions=len(ids), por_tipo=dict(per_tipo.most_common()),
             multas_docs=docs, multas_filas=fines, multas_docs_incompletos=incomplete,
@@ -204,7 +314,8 @@ def summary_line(m: dict) -> str:
     tipos = ", ".join(f"{tipo}={n}" for tipo, n in list(m["por_tipo"].items())[:8]) or "-"
     return (f"facts: {m['resolutions']} resolutions in {m['seconds']}s [{tipos}], "
             f"{m['multas_filas']} traffic-fine rows in {m['multas_docs']} lists "
-            f"({m['multas_docs_incompletos']} incomplete), {m['casos_unidos']} cases linked")
+            f"({m['multas_docs_incompletos']} incomplete), {m['casos_unidos']} cases linked, "
+            f"{m['partes']} act parties ({m['partes_escritas']} written)")
 
 
 def _run(args) -> int:

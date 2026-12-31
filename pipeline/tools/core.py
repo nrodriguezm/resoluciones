@@ -230,7 +230,8 @@ _FTS_NEAR_RE = re.compile(r'fts5: syntax error near "(.*)"', re.S)
 # Lowercase codes with underscores, in actos / multas_transito / acto_urbanismo and the views over them.
 _CODE_COLUMNS = (
     "tipo_acto subtipo etapa etapa_alcanzada resultado motivo procedimiento tipo_recurso decision "
-    "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza"
+    "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza "
+    "grupo actor_tipo"
 ).split()
 _CODE_WRAPPED_RE = re.compile(
     r"\b(?:reso_norm|upper)\s*\(\s*(?:\w+\.)?(" + "|".join(_CODE_COLUMNS) + r")\s*\)", re.I)
@@ -495,14 +496,49 @@ def _resolve_resolucion(conn, numero_or_id) -> dict:
     )
 
 
-def _resolve_entity(conn, entity_id, name, tipo=None) -> dict:
+_RUT_ONLY_RE = re.compile(r"(?:RUT\W*)?(?:\d\W?){12}", re.I)
+
+
+def _resolve_rut(conn, rut) -> dict:
+    """The entity that stands for the actor with this RUT (12 digits, any punctuation)."""
+    digits = re.sub(r"\D", "", str(rut))
+    if len(digits) != 12:
+        raise ToolError("invalid_arguments", f"a RUT has 12 digits, got {rut!r}",
+                        "pass the number as printed, e.g. '216605180015' or '21 660518 0015'")
+    actors = q.actors_by_rut(conn, digits)
+    if len(actors) > 1:
+        raise ToolError("ambiguous", f"{len(actors)} actors carry RUT {digits} in the source",
+                        "call again with actor_id", candidates=actors)
+    if actors:
+        entity = q.get_entity(conn, actors[0]["entity_id"] or actors[0]["actor_id"])
+        if entity is not None:
+            return entity
+    row = conn.execute("select id from entities where tipo = 'rut' and valor_norm = ?", (digits,)).fetchone()
+    if row is None:
+        raise ToolError("not_found", f"no resolution loaded mentions RUT {digits}",
+                        "search_resoluciones in keyword mode with the number in double quotes also finds "
+                        "RUTs written with dots or spaces")
+    return q.get_entity(conn, row[0])
+
+
+def _resolve_entity(conn, entity_id, name, tipo=None, rut=None, actor_id=None) -> dict:
+    if actor_id is not None:
+        actor = q.get_actor(conn, int(actor_id))
+        entity = q.get_entity(conn, actor["entity_id"] or actor["actor_id"]) if actor else None
+        if entity is None:
+            raise ToolError("not_found", f"no actor with id {actor_id}", "use find_entities: its rows carry actor_id")
+        return entity
     if entity_id is not None:
         entity = q.get_entity(conn, int(entity_id))
         if entity is None:
             raise ToolError("not_found", f"no entity with id {entity_id}", "use find_entities")
         return entity
+    if rut not in (None, ""):
+        return _resolve_rut(conn, rut)
     if not name or not str(name).strip():
-        raise ToolError("invalid_arguments", "give entity_id or name")
+        raise ToolError("invalid_arguments", "give entity_id, actor_id, rut or name")
+    if _RUT_ONLY_RE.fullmatch(str(name).strip()):
+        return _resolve_rut(conn, name)
     matches = q.find_entities(conn, str(name), tipo=tipo, limit=15)
     if not matches:
         raise ToolError("not_found", f"no entity matching {name!r}",
@@ -513,12 +549,17 @@ def _resolve_entity(conn, entity_id, name, tipo=None) -> dict:
         if wanted in (m["valor_norm"], q.norm(m["nombre"]),
                       *(q.norm(v["nombre"]) for v in m.get("variantes", [])))
     ]
-    if len(exact) == 1:
-        return exact[0]
+    if len({m.get("actor_id", ("e", m["id"])) for m in exact}) == 1:
+        return q.get_entity(conn, exact[0]["id"]) or exact[0]
     if len(matches) == 1:
-        return matches[0]
+        return q.get_entity(conn, matches[0]["id"]) or matches[0]
     raise ToolError("ambiguous", f"{len(matches)}+ entities match {name!r}",
                     "call again with entity_id", candidates=matches)
+
+
+def _actor_block(conn, entity: dict, actos_limit: int = 0, personal: bool = False) -> dict | None:
+    actor = q.actor_of(conn, entity["id"])
+    return q.actor_block(conn, actor, actos_limit=actos_limit, personal=personal) if actor else None
 
 
 # ---------------------------------------------------------------- tools
@@ -638,6 +679,12 @@ _CODE_VALUE_SPECS = (
     ("regimen", "multas_transito, v_multas_por_matricula, v_multas_por_tipo",
      "select regimen, count(*) from multas_transito group by 1"),
 )
+_ACTOR_CODE_SPECS = (
+    ("grupo", "v_actor_actos, v_actor_resumen, v_actor_resumen_anual",
+     "select grupo, count(*) from v_actor_actos group by 1"),
+    ("rol", "v_actor_actos, v_actor_resumen, acto_partes", "select rol, count(*) from acto_partes group by 1"),
+    ("actor_tipo", "actores.tipo, actor_tipo in the views", "select tipo, count(*) from actores group by 1"),
+)
 _SUBTIPO_ALIASES = (
     "actos.subtipo / v_actos.subtipo, by tipo_acto. The views rename it: v_multas.motivo (multa), "
     "v_adjudicaciones.procedimiento (adjudicacion), v_recursos.tipo_recurso and v_peticiones.tipo_recurso "
@@ -672,6 +719,13 @@ def _code_values(conn) -> dict:
                               "by_tipo_acto": {tipo: _capped(pairs) for tipo, pairs in sorted(by_tipo.items())}}
         out["decision"] = {"in": "v_recursos, v_peticiones (derived from resultado)",
                            "values": ["rechazado", "acogido", "acogido_parcial", "otro"]}
+        for key, where, sql in _ACTOR_CODE_SPECS:
+            try:
+                values = _capped(tuple(row) for row in conn.execute(sql))
+            except sqlite3.Error:        # a database without the actor layer
+                continue
+            if values:
+                out[key] = {"in": where, "values": values}
     except sqlite3.Error:        # a database without the facts tier
         pass
     return out
@@ -682,6 +736,9 @@ _TABLE_NOTES = {
     "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
     "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
     "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
+    "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
+    "actor_entities": "entity_id -> actor_id for every persona / organizacion entity and for the RUT entity of an actor (via = how it was linked). No C.I. entities.",
+    "acto_partes": "which entity each act (actos.resolucion_id) is about and in which capacity (rol); principal = 1 for the party of the act. Read it through v_actor_actos.",
     "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
     "resolucion_entities": "which resolution mentions which entity, with rol and a contexto snippet. An entity can appear with several roles in one resolution: count(distinct resolucion_id).",
     "chunks": "text pieces of each resolution that were embedded (seq 0 = summary + opening).",
@@ -713,6 +770,10 @@ _VIEW_NOTES = {
     "v_multas": f"Administrative fines (not traffic). {_PER_RES}.",
     "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero_ultimo, source_url = its latest resolution.",
     "v_multas_por_matricula": "One row per traffic fine; fecha_resolucion is the only date (no fecha). Filter matricula = 'ABC1234'.",
+    "v_actor_actos": "One row per (actor, act): everything decided about a company, body, organization or person under any spelling. Filter actor_id (from find_entities) or actor_rut = '216605180015'. grupo = compras | pagos | gasto_observado | sanciones | exoneraciones | convenios | permisos | recursos | judicial | otros; rol = its capacity; monto in moneda. No personnel acts, no traffic fines.",
+    "v_actor_actos_personal": "Personnel acts of a person (designations, leave, disciplinary files...), same columns as v_actor_actos with grupo = 'personal'. Sensitive: only for a question about the personnel acts of one named person, or aggregates without names.",
+    "v_actor_resumen": "One row per actor, grupo, rol and moneda: n_actos, n_con_monto, total (in that moneda; null moneda = acts without amount), primera_fecha, ultima_fecha. For rankings group by actor_ranking within one grupo and one moneda.",
+    "v_actor_resumen_anual": "v_actor_resumen per year (anio).",
 }
 
 _QUERY_NOTES = [
@@ -726,7 +787,8 @@ _QUERY_NOTES = [
     "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen. OK: select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '\"reiterar el gasto\"' limit 5.",
     "Joins: join on resolucion_id = resoluciones.id, never on numero (the source publishes a few numbers twice, so numero is not unique). Every per-resolution view carries resolucion_id; per-case views carry resolucion_id_ultimo.",
     "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. The same person or company can exist under several entities (short and full name, with and without S.A.): entity_aliases links them, so to count all resolutions of one use coalesce((select canonical_id from entity_aliases a where a.entity_id = e.id), e.id) as the grouping key, or the entity tools, which do it.",
-    "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in v_actos, v_adjudicaciones, v_multas, v_recursos, v_peticiones, v_exoneraciones and v_exoneraciones_no_tributarias (last column), in entities and in the entity tools' rows. In a ranking or top-N list, name only the rows with posible_persona_fisica = 0 and report the others as a count with their combined figure: select case when posible_persona_fisica = 1 then '(personas físicas)' else beneficiario_nombre end as quien, count(distinct beneficiario_nombre) as proveedores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and beneficiario_nombre is not null group by 1 order by n desc limit 20. Name such a person only when the user asked about that specific person or supplier.",
+    "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in v_actos, v_adjudicaciones, v_multas, v_recursos, v_peticiones, v_exoneraciones, v_exoneraciones_no_tributarias, the v_actor_* views, entities, actores and the entity tools' rows. In a ranking or top-N list never name them: group by actor_ranking, which is the actor's canonical name for companies and bodies and the single label '(personas físicas)' for every individual. Name such a person only when the user asked about that specific person or supplier.",
+    "Actors and rankings: one company appears under several spellings (Difer SRL, DIFER S.R.L.), so NEVER group on beneficiario_nombre / empresa / infractor: group on actor_ranking (or actor_id). v_actos, v_adjudicaciones and v_multas end with actor_id, actor_nombre, actor_tipo, actor_ranking. Most reiterated suppliers: select actor_ranking as quien, count(distinct actor_id) as actores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20. With amounts, one currency at a time: select actor_ranking, sum(n_actos) as n, sum(total) as total from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20. Everything about one company or RUT: entity_resolutions(rut = ...) or select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'. Acts without a linked party have actor_id null: say how many were left out.",
     "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' are reserved for internal use (none exist now).",
     "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
     "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
@@ -1049,30 +1111,40 @@ def find_entities(text: str, tipo: str | None = None, limit: int = 20, *, db_pat
 
 
 def entity_resolutions(entity_id: int | None = None, name: str | None = None,
-                       limit: int = 30, *, db_path=None) -> dict:
-    """Resolutions mentioning an entity. See TOOLS."""
+                       limit: int = 30, rut: str | None = None, actor_id: int | None = None,
+                       incluir_personal: bool = False, *, db_path=None) -> dict:
+    """Resolutions mentioning an entity, and the summary of its actor. See TOOLS."""
     limit = _limit(limit, 30, 200)
     conn = connect_ro(db_path)
     try:
-        entity = _resolve_entity(conn, entity_id, name)
+        entity = _resolve_entity(conn, entity_id, name, rut=rut, actor_id=actor_id)
         rows = q.entity_resolutions(conn, entity["id"], limit=limit)
         for row in rows:
             row.pop("rol", None)
-        return {"entity": entity, "total": entity["resoluciones"], "returned": len(rows),
-                "truncated": entity["resoluciones"] > len(rows), "resoluciones": rows}
+        out = {"entity": entity, "total": entity["resoluciones"], "returned": len(rows),
+               "truncated": entity["resoluciones"] > len(rows), "resoluciones": rows}
+        actor = _actor_block(conn, entity, actos_limit=limit, personal=bool(incluir_personal))
+        if actor is not None:
+            out["actor"] = actor
+        return out
     finally:
         conn.close()
 
 
 def related_entities(entity_id: int | None = None, name: str | None = None,
-                     limit: int = 20, *, db_path=None) -> dict:
+                     limit: int = 20, rut: str | None = None, actor_id: int | None = None,
+                     *, db_path=None) -> dict:
     """Entities co-mentioned with one. See TOOLS."""
     limit = _limit(limit, 20, 100)
     conn = connect_ro(db_path)
     try:
-        entity = _resolve_entity(conn, entity_id, name)
+        entity = _resolve_entity(conn, entity_id, name, rut=rut, actor_id=actor_id)
         rows = q.related_entities(conn, entity["id"], limit=limit)
-        return {"entity": entity, "count": len(rows), "related": rows}
+        out = {"entity": entity, "count": len(rows), "related": rows}
+        actor = _actor_block(conn, entity)
+        if actor is not None:
+            out["actor"] = actor
+        return out
     finally:
         conn.close()
 
@@ -1139,6 +1211,8 @@ _P_FROM = {"type": "string", "description": "Earliest fecha, ISO yyyy-mm-dd, inc
 _P_TO = {"type": "string", "description": "Latest fecha, ISO yyyy-mm-dd, inclusive."}
 _P_ENTITY_ID = {"type": "integer", "description": "Entity id from find_entities (preferred)."}
 _P_ENTITY_NAME = {"type": "string", "description": "Entity name, used when entity_id is not given. If several entities match, the candidates are returned so you can pick an id."}
+_P_RUT = {"type": "string", "description": "RUT of a company (12 digits, any punctuation), instead of entity_id or name."}
+_P_ACTOR_ID = {"type": "integer", "description": "actor_id from find_entities or the v_actor_* views, instead of entity_id."}
 _P_NUMERO = {"type": "string", "description": "Resolution numero ('925/26/5110', '5678/26'), internal id (digits) or expediente ('2026-1071-98-000293')."}
 
 TOOLS: list[Tool] = [
@@ -1238,12 +1312,15 @@ TOOLS: list[Tool] = [
         "of `text`, ignoring case and accents, with how many resolutions mention each. Known "
         "variants of one person or company (short/full name, with/without legal suffix) come back "
         "as ONE row with the other forms under `variantes` and the resolutions of all of them "
-        "counted. Returns entity ids for entity_resolutions / related_entities. An organizacion row "
+        "counted. Returns entity ids for entity_resolutions / related_entities. Rows of people, "
+        "organizations and RUTs also carry the actor they belong to: actor_id, actor_nombre (the "
+        "canonical name), actor_tipo (empresa, organismo_publico, organizacion, persona_fisica) and "
+        "rut when known; a RUT number as `text` finds the company. An organizacion row "
         "has posible_persona_fisica: true when the 'company' may be a natural person trading under "
         "their own name (count those in rankings, do not list their names).",
         _obj(
             {
-                "text": {"type": "string", "description": "Name or part of it, e.g. 'constructora del sur', '2026-1071-98-000293', 'ley 19889'."},
+                "text": {"type": "string", "description": "Name or part of it, e.g. 'constructora del sur', '2026-1071-98-000293', 'ley 19889', or a RUT '216605180015'."},
                 "tipo": {"type": "string", "description": "Restrict to one tipo: persona, organizacion, unidad, expediente, resolucion, norma, ci, rut, padron, matricula, monto, licitacion."},
                 "limit": {"type": "integer", "description": "Default 20, max 100.", "minimum": 1, "maximum": 100},
             },
@@ -1253,12 +1330,19 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "entity_resolutions",
-        "Resolutions that mention one entity, newest first, each with the roles the entity plays "
-        "there (e.g. proveedor, funcionario, cita, propio) and a context snippet. `total` is the "
-        "exact number of resolutions mentioning it.",
+        "Everything about one company, body, organization or person: give entity_id, actor_id, rut or "
+        "name. Returns the resolutions that mention it under any spelling, newest first, each with the "
+        "roles it plays there (e.g. proveedor, funcionario, cita, propio) and a context snippet "
+        "(`total` = exact number of resolutions), and `actor`: its canonical name, tipo, rut, "
+        "`resumen` (acts per grupo: compras, pagos, gasto_observado, sanciones, exoneraciones, "
+        "convenios, permisos, recursos, judicial, otros; per rol and moneda, with n_actos, total, "
+        "first and last date), `por_anio` and `actos` (the acts themselves, newest first, with "
+        "tipo_acto, monto, moneda, numero, fecha, source_url). Never add totals of different monedas. "
+        "Personnel acts of a person are left out unless incluir_personal is true.",
         _obj(
-            {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME,
-             "limit": {"type": "integer", "description": "Default 30, max 200.", "minimum": 1, "maximum": 200}},
+            {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME, "rut": _P_RUT, "actor_id": _P_ACTOR_ID,
+             "incluir_personal": {"type": "boolean", "description": "Also return the personnel acts (designations, leave, disciplinary files) of the person. Only when the user asks about the personnel acts of that specific person. Default false."},
+             "limit": {"type": "integer", "description": "Resolutions and acts to return. Default 30, max 200.", "minimum": 1, "maximum": 200}},
         ),
         entity_resolutions,
     ),
@@ -1269,9 +1353,10 @@ TOOLS: list[Tool] = [
         "entity's total, `lift` = how many times more often they appear together than if they were "
         "independent, `score` = compartidas * ln(lift), the ranking key). Officials who sign most "
         "resolutions therefore do not show up as related to everything. "
-        "Use it to explore who/what is connected to a person, company or expediente.",
+        "Use it to explore who/what is connected to a person, company or expediente. Also returns "
+        "`actor` with the summary of its acts per grupo (see entity_resolutions).",
         _obj(
-            {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME,
+            {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME, "rut": _P_RUT, "actor_id": _P_ACTOR_ID,
              "limit": {"type": "integer", "description": "Default 20, max 100.", "minimum": 1, "maximum": 100}},
         ),
         related_entities,

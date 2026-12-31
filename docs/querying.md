@@ -35,8 +35,8 @@ but only counts what was crawled: check the date range first.
 | `count_resoluciones` | same filters, plus `match` (`all` / `any` / `raw`), `min_similarity`, `top_n` | `total`, `by_year`, `by_departamento`, `by_tema`, `sample`, and `meaning`: what exactly was counted |
 | `get_resolucion` | `numero_or_id`, `max_chars` | the full record: text, entities grouped by tipo, `source_url` |
 | `find_entities` | `text`, `tipo`, `limit` | entities whose name contains every word, with how many resolutions mention each |
-| `entity_resolutions` | `entity_id` or `name`, `limit` | resolutions mentioning the entity, with its roles and context |
-| `related_entities` | `entity_id` or `name`, `limit` | entities appearing in the same resolutions |
+| `entity_resolutions` | `entity_id`, `name`, `rut` or `actor_id`; `limit`, `incluir_personal` | resolutions mentioning the entity under any spelling, with its roles and context, plus `actor`: what was decided about it per group and currency |
+| `related_entities` | `entity_id`, `name`, `rut` or `actor_id`; `limit` | entities appearing in the same resolutions |
 | `related_resolutions` | `numero_or_id`, `limit` | related resolutions and why (shared entities, similarity) |
 | `list_topics` | `departamento`, `limit` | departamento / tema catalogue with counts and date ranges |
 
@@ -306,20 +306,61 @@ Views: `v_actos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_exce
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
 `v_multas_ranking_mensual`, `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`.
+Actors: `v_actor_actos`, `v_actor_actos_personal`, `v_actor_resumen`, `v_actor_resumen_anual` (below).
 
 `v_actos`, `v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`, `v_exoneraciones` and
-`v_exoneraciones_no_tributarias` end with `posible_persona_fisica` (1 = the beneficiary, supplier,
+`v_exoneraciones_no_tributarias` carry `posible_persona_fisica` (1 = the beneficiary, supplier,
 infractor or appellant is a `persona` entity or an organization flagged as a possible natural
 person). The rule is conservative and computed from the data (`pipeline/transforms/persona_fisica.py`):
 an organization is flagged unless its name carries a legal suffix, an organization word, or
 vocabulary that only organizations use. `reso aliases` refreshes it for every organization on each
-run; the entity tools return it on organization rows. Rankings name only the rows with 0:
+run; the entity tools return it on organization rows. Rankings group on `actor_ranking` (see Actors
+below), which names only the rows with 0 and counts every spelling of a company together:
 
 ```bash
-uv run reso sql "select case when posible_persona_fisica = 1 then '(personas físicas)' else beneficiario_nombre end quien,
-                        count(distinct beneficiario_nombre) proveedores, count(*) n
-                 from v_actos where tipo_acto = 'reiteracion_gasto' and beneficiario_nombre is not null
+uv run reso sql "select actor_ranking quien, count(distinct actor_id) actores, count(*) n
+                 from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null
                  group by 1 order by n desc limit 20"
+```
+
+#### Actors
+
+An actor is one real-world party: `empresa`, `organismo_publico`, `organizacion` or
+`persona_fisica`. `reso aliases` builds `actores` (`actor_id`, `tipo`, `nombre`, `rut`, `n_ruts`,
+`n_variantes`, `posible_persona_fisica`, `nombre_ranking`) and `actor_entities` (`entity_id` ->
+`actor_id`, `via`) from evidence only:
+
+- the alias links (same C.I., same RUT in the same passage, signer, legal suffix); the C.I. is a
+  join key and is stored nowhere in the actor tables;
+- a `persona` and an `organizacion` entity with the same name that appear in the same resolution
+  (a sole proprietor);
+- a RUT printed in the same passage as the name; two names that both carry a legal suffix and
+  share no word are not merged by a common RUT (a copied number);
+- `rut_unico`: the beneficiary of an award, payment, reiteration, fine, closure or appeal whose
+  resolution prints exactly one RUT other than the Intendencia's. Measured against the same-passage
+  rule where both exist: 1,393 of 1,397 agree; agreements are excluded (8 of 43 disagree).
+
+`reso facts` fills `acto_partes` (`resolucion_id`, `entity_id`, `rol`, `fuente`, `principal`): the
+beneficiary of the act, else the RUT the act states, else the only organization the summary names
+(fines, payments, exemptions, agreements); the assignee of a cession of credits is a second party
+(`rol = 'cesionario'`). Traffic fines by plate are never linked. The views:
+
+| View | One row per | Columns |
+|---|---|---|
+| `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm` |
+| `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive |
+| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha` |
+| `v_actor_resumen_anual` | the same and `anio` | the same |
+
+`v_actos`, `v_adjudicaciones` and `v_multas` end with `actor_id`, `actor_nombre`, `actor_tipo`,
+`actor_ranking` (`actor_ranking` = the canonical name, or `(personas físicas)` for every natural
+person). Amounts are per `moneda` and are never added across currencies.
+
+```bash
+uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'
+uv run reso sql "select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'"
+uv run reso sql "select actor_ranking, sum(n_actos) n, sum(total) total from v_actor_resumen
+                 where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20"
 ```
 
 `describe_schema` lists under `code_values` every value of the code columns (`tipo_acto`, `subtipo`
@@ -349,7 +390,7 @@ uv run reso sql "select anio, etapa_alcanzada, resultado, altura_reglamentaria_m
 ```bash
 uv run reso sql "select tipo_recurso, decision, count(*) n from v_recursos group by 1, 2 order by n desc"
 uv run reso sql "select tributo, resultado, count(*) n from v_exoneraciones group by 1, 2 order by n desc"
-uv run reso sql "select beneficiario_nombre, count(*) n, sum(monto) total, moneda
+uv run reso sql "select actor_ranking, count(*) n, sum(monto) total, moneda
                  from v_adjudicaciones where resultado = 'autoriza' group by 1, 4 order by n desc limit 10"
 ```
 

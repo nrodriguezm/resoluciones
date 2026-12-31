@@ -166,7 +166,8 @@ def test_existing_database_gets_the_column_and_the_views(conn):
     assert [row[1] for row in c.execute("pragma table_info(v_multas)")] == ["numero"]      # old view kept
     assert aliases_job.run_aliases(c)["posible_persona_fisica"] == 3        # `reso aliases` fills it
     facts_job.run_facts(c)                                   # `reso facts` recreates the views
-    assert [row[1] for row in c.execute("pragma table_info(v_multas)")][-1] == "posible_persona_fisica"
+    columns = [row[1] for row in c.execute("pragma table_info(v_multas)")]
+    assert "posible_persona_fisica" in columns and columns[-4:] == ACTOR_COLUMNS      # appended after it
     c.close()
 
 
@@ -178,6 +179,8 @@ def _acto(c, resolucion_id, tipo_acto, entity_id, nombre, subtipo=None):
         (resolucion_id, tipo_acto, subtipo, entity_id, nombre, f"RES:{resolucion_id}"))
 
 
+ACTOR_COLUMNS = ["actor_id", "actor_nombre", "actor_tipo", "actor_ranking"]
+VIEWS_WITH_ACTOR = ("v_actos", "v_adjudicaciones", "v_multas")
 VIEWS_WITH_FLAG = ("v_actos", "v_adjudicaciones", "v_multas", "v_recursos", "v_peticiones", "v_exoneraciones",
                    "v_exoneraciones_no_tributarias")
 
@@ -192,8 +195,12 @@ def test_views_and_tools_expose_the_flag(conn):
     _acto(conn, 5, "exoneracion", 55, "Bordados Aparentes", "tasas")
     _acto(conn, 6, "licencia", 1, "Fulano Inexistente")              # a persona entity
     conn.commit()
-    for view in VIEWS_WITH_FLAG:                                    # appended: the last column
-        assert [row[1] for row in conn.execute(f"pragma table_info({view})")][-1] == "posible_persona_fisica", view
+    for view in VIEWS_WITH_FLAG:        # appended: the last column, until the actor columns came after it
+        columns = [row[1] for row in conn.execute(f"pragma table_info({view})")]
+        if view in VIEWS_WITH_ACTOR:
+            assert columns[-5:] == ["posible_persona_fisica", *ACTOR_COLUMNS], view
+        else:
+            assert columns[-1] == "posible_persona_fisica", view
     rows = dict(conn.execute("select resolucion_id, posible_persona_fisica from v_actos"))
     assert rows == {1: 1, 2: 1, 3: 0, 4: 1, 5: 0, 6: 1}
     assert dict(conn.execute("select empresa, posible_persona_fisica from v_adjudicaciones")) == {
@@ -217,8 +224,10 @@ def test_views_and_tools_expose_the_flag(conn):
     found = call_tool("find_entities", {"text": "mengana ficticio", "tipo": "organizacion"})["entities"]
     assert [e["posible_persona_fisica"] for e in found] == [False]
     assert call_tool("entity_resolutions", {"entity_id": 54})["entity"]["posible_persona_fisica"] is True
-    related = call_tool("related_entities", {"entity_id": 60})["related"]           # the RUT
-    assert [e["posible_persona_fisica"] for e in related if e["tipo"] == "organizacion"] == [True]
+    by_rut = call_tool("related_entities", {"entity_id": 60})        # the RUT: it is the supplier itself (one actor)
+    assert by_rut["entity"]["tipo"] == "organizacion" and by_rut["entity"]["posible_persona_fisica"] is True
+    assert by_rut["entity"]["rut"] == "219999990013" and by_rut["actor"]["posible_persona_fisica"] is True
+    assert [e for e in by_rut["related"] if e["tipo"] in ("organizacion", "rut")] == []
     schema = call_tool("describe_schema", {})
     assert any(col.startswith("posible_persona_fisica") for col in schema["tables"]["entities"]["columns"])
     assert "posible_persona_fisica" in " ".join(schema["notes"])

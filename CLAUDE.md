@@ -84,8 +84,8 @@ scripts/backfill.sh 2022 50        # the retrieval loop (start year, disk cap in
 ## Database
 
 - Local SQLite file `data/resoluciones.db` (FTS5 + sqlite-vec). Postgres/Supabase is a later option (#10).
-- Core tables: `raw_documents`, `resoluciones` (+ `resoluciones_fts`), `chunks` (+ `chunks_vec`), `entities` (+ `entities_fts`, trigram), `resolucion_entities`, `entity_extractions`, `entity_aliases`, `pipeline_runs`
-- Facts: `actos`, `acto_urbanismo`, `organos`, `multas_transito`, `multas_transito_docs`, and the `v_*` views (`v_excepciones_altura`, `v_exoneraciones`, `v_adjudicaciones`, `v_multas_*`, ...). `uv run reso tool describe_schema` is the reference
+- Core tables: `raw_documents`, `resoluciones` (+ `resoluciones_fts`), `chunks` (+ `chunks_vec`), `entities` (+ `entities_fts`, trigram), `resolucion_entities`, `entity_extractions`, `entity_aliases`, `actores` + `actor_entities` (one row per real-world party; `reso aliases`), `pipeline_runs`
+- Facts: `actos`, `acto_partes` (which actor an act is about; `reso facts`), `acto_urbanismo`, `organos`, `multas_transito`, `multas_transito_docs`, and the `v_*` views (`v_excepciones_altura`, `v_exoneraciones`, `v_adjudicaciones`, `v_multas_*`, `v_actor_actos`, `v_actor_resumen`, ...). `uv run reso tool describe_schema` is the reference
 - Classification: `cls_labels`, `cls_seeds`, `cls_gold`. Alerts: `watches`, `watch_hits`, `eval_runs`
 - Group and filter categories on `resoluciones.departamento_norm` / `tema_norm` (canonical; alias map in `pipeline/config/category_aliases.py`), never on the raw `departamento` / `tema`
 - Schema changes must be additive (`pipeline/db.py::_migrate`: guarded `alter table ... add column`, new tables, new indexes) and backfills must commit in small batches (`db.refresh_derived`): other jobs write to the same file

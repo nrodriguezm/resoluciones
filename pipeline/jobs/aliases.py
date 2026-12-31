@@ -10,13 +10,16 @@ such variants, conservatively and only on hard evidence, in this order:
               share a word (otherwise the C.I. was attached to the wrong name, or the source
               has a typo).
 2. 'rut'      organizaciones attached to the same RUT (same contexto rule). An organization
-              seen with two RUTs is left alone; the Intendencia's own RUT never counts.
+              seen with two RUTs is left alone; the Intendencia's own RUT never counts; two
+              names that both carry a legal suffix and have nothing in common are not linked
+              (two companies cannot share a RUT: one attachment is wrong).
 3. 'firmante' a short and a long form of a signer: the words of the short form appear in order
               in the long one, starting with the same first name, AND both sign (rol
               'firmante') with the same office title in resoluciones.firmante. A short form
               that fits two unrelated long forms is left alone.
 4. 'sufijo'   an organization and the same name with a legal suffix (SA, SAS, SRL, LTDA), when
-              exactly one suffixed form exists.
+              exactly one suffixed form exists. Also 'X S', what is left of 'X S.A.' when the
+              source breaks the suffix.
 
 There is no fuzzy matching anywhere: every link is an exact identifier or an exact word
 subsequence backed by a second piece of evidence.
@@ -33,14 +36,20 @@ natural person trading under their own name, 0 = not): the rule is in
 pipeline/transforms/persona_fisica.py, and an alias group shares one value (a group with a
 legal-suffix form is a company). Recomputed for all organizations on every run (in memory, a
 few seconds at most); only the rows whose value changed are written.
+
+Last, it builds the actor layer (tables `actores` and `actor_entities`, see build_actores and
+pipeline/transforms/actores.py): one row per real-world party, with every entity that stands for
+it. Also recomputed in memory on every run and written as a diff.
 """
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from pipeline import db
+from pipeline.transforms import actores as act
 from pipeline.transforms import persona_fisica as pf
 from pipeline.transforms.entity_extractor import IMM_RUT, norm_persona
 from pipeline.transforms.html_parser import SIGNER_SEP
@@ -122,10 +131,27 @@ def _shared_identifier(conn, owner_tipo: str, ident_tipo: str, method: str, labe
     for ident, owners in sorted(owners_of.items()):
         usable = sorted(owner for owner in owners if len(idents_of[owner]) == 1)
         skipped[f"{method}_homonimo"] += len(owners) - len(usable) if len(owners) > 1 else 0
+        if owner_tipo == "organizacion":
+            # 'A SA' and 'B SA' cannot share a RUT: names that both carry a legal suffix and have nothing
+            # in common stay apart. The most seen name starts the group; a name joins the first group it
+            # does not contradict.
+            clusters: list[list[int]] = []
+            for owner in sorted(usable, key=lambda o: (-owners[o], o)):
+                for cluster in clusters:
+                    if not act.names_conflict([names[c] for c in cluster], [names[owner]]):
+                        cluster.append(owner)
+                        break
+                else:
+                    clusters.append([owner])
+            skipped[f"{method}_nombres_distintos"] += len(clusters) - 1 if clusters else 0
+            for cluster in clusters:
+                cluster.sort()
+                for i, a in enumerate(cluster):
+                    links.extend(Link(a, b, method, f"{label} {valor[ident]}") for b in cluster[i + 1:])
+            continue
         for i, a in enumerate(usable):
             for b in usable[i + 1:]:
-                if owner_tipo == "persona" and not (
-                        set(name_words(names[a])) & set(name_words(names[b]))):
+                if not set(name_words(names[a])) & set(name_words(names[b])):
                     skipped[f"{method}_sin_palabra_comun"] += 1
                     continue
                 links.append(Link(a, b, method, f"{label} {valor[ident]}"))
@@ -181,22 +207,28 @@ def _signer_links(conn, names: dict[int, str], skipped: Counter) -> list[Link]:
 
 def _suffix_links(conn, skipped: Counter) -> list[Link]:
     plain: dict[str, int] = {}
+    broken: dict[str, int] = {}
     suffixed: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for row in conn.execute("select id, valor_norm from entities where tipo = 'organizacion'"):
         stem, suffix = split_suffix(row["valor_norm"])
         if suffix is None:
             plain[stem] = row["id"]
+            if stem.endswith(" S") and len(stem) > 3:      # 'X S': what is left of 'X S.A.' when the source breaks it
+                broken[stem[:-2]] = row["id"]
         else:
             suffixed[stem].append((row["id"], suffix))
     links: list[Link] = []
     for stem, forms in sorted(suffixed.items()):
-        if stem not in plain:
+        if stem not in plain and stem not in broken:
             continue
         if len(forms) > 1:      # 'X SA' and 'X SRL' are different companies: which one is 'X'?
             skipped["sufijo_ambiguo"] += 1
             continue
         entity_id, suffix = forms[0]
-        links.append(Link(plain[stem], entity_id, "sufijo", f"mismo nombre sin '{suffix}'"))
+        if stem in plain:
+            links.append(Link(plain[stem], entity_id, "sufijo", f"mismo nombre sin '{suffix}'"))
+        if stem in broken:
+            links.append(Link(broken[stem], entity_id, "sufijo", f"mismo nombre con '{suffix}' cortado"))
     return links
 
 
@@ -342,6 +374,257 @@ def write_persona_flags(conn) -> dict:
             "persona_flags_written": len(changed)}
 
 
+# ---------------------------------------------------------------- actors
+
+_SAME_NAME_SQL = """
+select p.id, o.id from entities p
+join entities o on o.tipo = 'organizacion' and o.valor_norm = p.valor_norm
+where p.tipo = 'persona' and exists (
+  select 1 from resolucion_entities a
+  join resolucion_entities b on b.resolucion_id = a.resolucion_id and b.entity_id = o.id
+  where a.entity_id = p.id)
+"""
+# The RUT of an act's resolution, when the resolution carries exactly one besides the Intendencia's.
+_RUT_UNICO_SQL = """
+with unico as (
+  select re.resolucion_id, min(e.valor_norm) as rut
+  from resolucion_entities re join entities e on e.id = re.entity_id and e.tipo = 'rut'
+  where e.valor_norm <> ? group by 1 having count(distinct e.id) = 1)
+select a.beneficiario_entity_id, u.rut, count(*)
+from actos a join unico u on u.resolucion_id = a.resolucion_id
+join entities b on b.id = a.beneficiario_entity_id and b.tipo = 'organizacion'
+where a.tipo_acto in ({tipos}) group by 1, 2
+"""
+_ACTOR_COLUMNS = ("actor_id", "tipo", "nombre", "nombre_norm", "rut", "n_ruts", "n_variantes",
+                  "posible_persona_fisica", "nombre_ranking", "entity_id", "n_resoluciones")
+
+
+def _rut_owners(conn) -> dict[int, Counter]:
+    """organizacion entity id -> {RUT: resolutions where the RUT sits next to the name}."""
+    out: dict[int, Counter] = defaultdict(Counter)
+    for row in conn.execute(_SHARED_ID_SQL, ("rut", "organizacion")):
+        if row["ident_valor"] != IMM_RUT:
+            out[row["owner"]][row["ident_valor"]] += row["n"]
+    return out
+
+
+def _rut_unico(conn) -> dict[int, Counter]:
+    """organizacion entity id -> {RUT: acts naming it whose resolution has that single RUT}."""
+    out: dict[int, Counter] = defaultdict(Counter)
+    sql = _RUT_UNICO_SQL.format(tipos=",".join("?" * len(act.RUT_UNICO_TIPOS)))
+    try:
+        for entity_id, rut, n in conn.execute(sql, (IMM_RUT, *sorted(act.RUT_UNICO_TIPOS))):
+            out[entity_id][rut] += n
+    except sqlite3.OperationalError:         # a database without the facts tier yet
+        pass
+    return out
+
+
+def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], dict]:
+    """-> (actor_id -> row of `actores`, entity_id -> (actor_id, via), stats). Reads entity_aliases."""
+    ents = {
+        row[0]: (row[1], row[2], row[3], row[4]) for row in conn.execute(
+            "select id, tipo, valor_norm, nombre, posible_persona_fisica from entities "
+            "where tipo in ('persona', 'organizacion')")
+    }
+    parent = {entity_id: entity_id for entity_id in ents}
+    via: dict[int, str] = {}
+    stats: Counter = Counter()
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int, method: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+            stats[f"union_{method}"] += 1
+        for entity_id in (a, b):
+            via.setdefault(entity_id, method)
+
+    for entity_id, canonical_id, method in conn.execute(
+            "select entity_id, canonical_id, method from entity_aliases"):
+        if entity_id in ents and canonical_id in ents:
+            union(entity_id, canonical_id, method)
+    for persona_id, org_id in conn.execute(_SAME_NAME_SQL):
+        union(persona_id, org_id, "mismo_nombre")
+
+    def groups_now() -> dict[int, list[int]]:
+        out: dict[int, list[int]] = defaultdict(list)
+        for entity_id in ents:
+            out[find(entity_id)].append(entity_id)
+        return out
+
+    def org_names(members) -> list[str]:
+        return [ents[m][1] for m in members if ents[m][0] == "organizacion"]
+
+    # RUT of each group: next to one of its names ('rut'), else the single RUT of the acts that name it.
+    ruts: dict[int, Counter] = defaultdict(Counter)          # group root -> {rut: observations}
+    for entity_id, counter in _rut_owners(conn).items():
+        ruts[find(entity_id)].update(counter)
+    inferred: dict[int, Counter] = defaultdict(Counter)
+    for entity_id, counter in _rut_unico(conn).items():
+        if ents[entity_id][1] not in act.NO_PARTE:
+            inferred[find(entity_id)].update(counter)
+    rut_method: dict[int, str] = {root: "rut" for root in ruts}
+    for root, counter in inferred.items():
+        if root in ruts:
+            continue
+        if len(counter) == 1:
+            ruts[root].update(counter)
+            rut_method[root] = "rut_unico"
+        else:
+            stats["rut_unico_inconsistente"] += 1
+    # Groups that have one and the same RUT are one actor, unless their names say otherwise.
+    groups = groups_now()
+    by_rut: dict[str, list[int]] = defaultdict(list)
+    for root, counter in ruts.items():
+        if len(counter) == 1:
+            by_rut[next(iter(counter))].append(root)
+        else:
+            stats["grupos_con_varios_rut"] += 1
+    for rut, roots in sorted(by_rut.items()):
+        if len(roots) < 2:
+            continue
+        roots.sort(key=lambda r: (-ruts[r][rut], r))
+        clusters: list[list[int]] = []
+        for root in roots:
+            names = org_names(groups[root])
+            for cluster in clusters:
+                if not act.names_conflict([n for c in cluster for n in org_names(groups[c])], names):
+                    cluster.append(root)
+                    break
+            else:
+                clusters.append([root])
+        if len(clusters) > 1:
+            # The RUT belongs to the names seen with it most often; the other claim is dropped (a member of
+            # a consortium listed with its partner's number, a typo). An exact tie leaves both claims.
+            weight = [sum(ruts[root][rut] for root in cluster) for cluster in clusters]
+            best = max(range(len(clusters)), key=lambda i: (weight[i], -i))
+            if sorted(weight)[-2] < weight[best]:
+                for i, cluster in enumerate(clusters):
+                    if i != best:
+                        for root in cluster:
+                            del ruts[root]
+                        stats["rut_reclamo_descartado"] += 1
+                clusters = [clusters[best]]
+            else:
+                stats["rut_en_conflicto"] += 1
+        for cluster in clusters:
+            for root in cluster[1:]:
+                method = "rut_unico" if "rut_unico" in (rut_method[root], rut_method[cluster[0]]) else "rut"
+                union(root, cluster[0], method)
+
+    final_ruts: dict[int, Counter] = defaultdict(Counter)
+    for root, counter in ruts.items():
+        final_ruts[find(root)].update(counter)
+    groups = groups_now()
+    counts = {
+        row[0]: row[1] for row in conn.execute(
+            "select re.entity_id, count(distinct re.resolucion_id) from resolucion_entities re "
+            "join entities e on e.id = re.entity_id where e.tipo in ('persona', 'organizacion', 'rut') group by 1")
+    }
+
+    actores: dict[int, dict] = {}
+    mapping: dict[int, tuple[int, str]] = {}
+    for root, members in groups.items():
+        members.sort()
+        tipos = {ents[m][0] for m in members}
+        names = org_names(members)
+        # A natural person: a persona form, or a flagged organization form that no other form of the
+        # group contradicts (a legal suffix, or a name of several words that the rule took for a company).
+        company_form = any(pf.has_legal_suffix(n) for n in names) or any(
+            ents[m][0] == "organizacion" and ents[m][3] == 0 and " " in ents[m][1] for m in members)
+        flag = int("persona" in tipos or (any(ents[m][3] for m in members) and not company_form))
+        counter = final_ruts.get(root, Counter())
+        ranked = counter.most_common()
+        rut = None
+        if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
+            rut = ranked[0][0]
+        tipo = act.actor_tipo(tipos, names, bool(counter), bool(flag))
+        shown = min(members, key=lambda m: act.display_rank(
+            ents[m][0], ents[m][1], counts.get(m, 0), m, prefer_persona="persona" in tipos))
+        if len(members) == 1:
+            total = counts.get(members[0], 0)
+        else:
+            total = conn.execute(
+                "select count(distinct resolucion_id) from resolucion_entities "
+                f"where entity_id in ({','.join('?' * len(members))})", members).fetchone()[0]
+        actor_id = members[0]
+        nombre = ents[shown][2]
+        actores[actor_id] = dict(
+            actor_id=actor_id, tipo=tipo, nombre=nombre, nombre_norm=norm(nombre), rut=rut, n_ruts=len(counter),
+            n_variantes=len(members), posible_persona_fisica=flag,
+            nombre_ranking=act.RANKING_PERSONAS if flag else nombre, entity_id=shown, n_resoluciones=total)
+        for member in members:
+            mapping[member] = (actor_id, "canonico" if member == shown else via.get(member, "alias"))
+
+    # RUT entities: part of the actor that owns the RUT; a RUT nobody was linked to is an actor of its
+    # own (a company known only by its number); a RUT claimed by two actors stays unattached.
+    owners: dict[str, list[int]] = defaultdict(list)
+    for actor in actores.values():
+        if actor["rut"]:
+            owners[actor["rut"]].append(actor["actor_id"])
+    for entity_id, rut, nombre in conn.execute(
+            "select id, valor_norm, nombre from entities where tipo = 'rut' and valor_norm <> ?", (IMM_RUT,)).fetchall():
+        claimed = owners.get(rut, [])
+        if len(claimed) == 1:
+            mapping[entity_id] = (claimed[0], "rut_entidad")
+        elif not claimed:
+            label = f"RUT {rut}"
+            actores[entity_id] = dict(
+                actor_id=entity_id, tipo="empresa", nombre=label, nombre_norm=label, rut=rut, n_ruts=1,
+                n_variantes=1, posible_persona_fisica=0, nombre_ranking=label, entity_id=None,
+                n_resoluciones=counts.get(entity_id, 0))
+            mapping[entity_id] = (entity_id, "rut_entidad")
+            stats["actores_solo_rut"] += 1
+    by_tipo = Counter(actor["tipo"] for actor in actores.values())
+    out_stats = {
+        "actores": len(actores), "actores_por_tipo": dict(by_tipo.most_common()),
+        "actores_con_rut": sum(1 for a in actores.values() if a["rut"]),
+        "actores_con_variantes": sum(1 for a in actores.values() if a["n_variantes"] > 1),
+        "actores_detalle": dict(stats),
+    }
+    return actores, mapping, out_stats
+
+
+def write_actores(conn) -> dict:
+    """Bring `actores` and `actor_entities` in line with build_actores. Idempotent, written as a diff."""
+    actores, mapping, stats = build_actores(conn)
+    current = {row[0]: tuple(row) for row in conn.execute(f"select {', '.join(_ACTOR_COLUMNS)} from actores")}
+    wanted = {actor_id: tuple(row[c] for c in _ACTOR_COLUMNS) for actor_id, row in actores.items()}
+    changed = [row for actor_id, row in wanted.items() if current.get(actor_id) != row]
+    stale = [actor_id for actor_id in current if actor_id not in wanted]
+    marks = ", ".join("?" * len(_ACTOR_COLUMNS))
+    for start in range(0, len(changed), BATCH):
+        conn.executemany(
+            f"insert or replace into actores ({', '.join(_ACTOR_COLUMNS)}) values ({marks})",
+            changed[start:start + BATCH])
+        conn.commit()
+    for start in range(0, len(stale), BATCH):
+        part = stale[start:start + BATCH]
+        conn.execute(f"delete from actores where actor_id in ({','.join('?' * len(part))})", part)
+        conn.commit()
+    links = {row[0]: (row[1], row[2]) for row in conn.execute("select entity_id, actor_id, via from actor_entities")}
+    moved = [(entity_id, *row) for entity_id, row in mapping.items() if links.get(entity_id) != row]
+    gone = [entity_id for entity_id in links if entity_id not in mapping]
+    for start in range(0, len(moved), BATCH):
+        conn.executemany(
+            "insert or replace into actor_entities (entity_id, actor_id, via) values (?, ?, ?)",
+            moved[start:start + BATCH])
+        conn.commit()
+    for start in range(0, len(gone), BATCH):
+        part = gone[start:start + BATCH]
+        conn.execute(f"delete from actor_entities where entity_id in ({','.join('?' * len(part))})", part)
+        conn.commit()
+    stats.update(actores_written=len(changed), actores_removed=len(stale),
+                 actor_entities_written=len(moved), actor_entities_removed=len(gone))
+    return stats
+
+
 def run_aliases(conn, rebuild: bool = False) -> dict:
     with db.pipeline_run(conn, "aliases") as metrics:
         db.refresh_derived(conn)
@@ -373,6 +656,7 @@ def run_aliases(conn, rebuild: bool = False) -> dict:
             conn.commit()
         metrics.update(stats, rebuild=rebuild, written=len(changed), removed=len(stale))
         metrics.update(write_persona_flags(conn))
+        metrics.update(write_actores(conn))
     return metrics
 
 
@@ -380,7 +664,8 @@ def summary_line(m: dict) -> str:
     methods = ", ".join(f"{k}={v}" for k, v in m["groups_by_method"].items()) or "-"
     return (f"aliases: {m['groups']} groups, {m['aliases']} alias entities [{methods}] "
             f"({m['written']} written, {m['removed']} removed); "
-            f"{m['posible_persona_fisica']} of {m['organizaciones']} organizations may be natural persons")
+            f"{m['posible_persona_fisica']} of {m['organizaciones']} organizations may be natural persons; "
+            f"{m['actores']} actors ({m['actores_con_rut']} with RUT, {m['actores_con_variantes']} with variants)")
 
 
 def _run(args) -> int:

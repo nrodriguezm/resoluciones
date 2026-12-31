@@ -520,10 +520,14 @@ def test_related_entities_rank_by_lift_not_by_raw_counts(alias_conn):
 
     related = q.related_entities(conn, company)
     by_name = {e["valor_norm"]: e for e in related}
-    # the RUT (its 2 resolutions are both shared) and the decree come first; the two signers,
-    # who share 3 of the 4 resolutions but sign nearly everything, are not "related" to this company
-    assert [e["valor_norm"] for e in related[:2]] == ["219999990013", "DECRETO 77777"]
-    assert by_name["219999990013"]["compartidas"] == 2 and by_name["219999990013"]["lift"] > 10
+    # the decree comes first; the two signers, who share 3 of the 4 resolutions but sign nearly
+    # everything, are not "related" to this company. Its own RUT is the company itself (one actor):
+    # it is part of the group, not a related entity
+    assert related[0]["valor_norm"] == "DECRETO 77777"
+    assert by_name["DECRETO 77777"]["compartidas"] == 2 and by_name["DECRETO 77777"]["lift"] > 10
+    assert "219999990013" not in by_name
+    assert entity_id(conn, "rut", "219999990013") in q.entity_group(conn, company)
+    assert q.get_entity(conn, company)["rut"] == "219999990013"
     assert "ULISES RAMIRO ZABALETA" not in by_name and "BRUNILDA INES AYERZA SOSA" not in by_name
     assert "BRUNILDA AYERZA" not in by_name
     assert all(e["lift"] > 1 and e["score"] > 0 for e in related)

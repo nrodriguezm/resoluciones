@@ -101,6 +101,22 @@ create table if not exists multas_transito_docs (
   extractor       text not null
 );
 
+-- Parties of each act (`reso facts`, pass link_partes): which entity an act is about, and in which capacity.
+-- The actor is reached through actor_entities (`reso aliases`), so a later merge of two names needs no rewrite here.
+-- Traffic-fine rows (multas_transito) are never linked: a plate is not joined to a person or an actor.
+create table if not exists acto_partes (
+  resolucion_id integer not null references actos(resolucion_id) on delete cascade,
+  entity_id     integer not null references entities(id) on delete cascade,   -- a persona, organizacion or rut entity
+  rol           text not null,      -- capacity: adjudicatario | beneficiario | sancionado | exonerado | contraparte | cesionario
+                                    -- | recurrente | parte | titular | funcionario | interesado
+  fuente        text not null,      -- beneficiario (actos.beneficiario_entity_id) | rut (actos.beneficiario_rut, no name linked)
+                                    -- | resumen (the one organization the summary names) | proveedor (second party of a cesion)
+  principal     integer not null default 0,   -- 1 = the party of the act (at most one per act)
+  primary key (resolucion_id, entity_id)
+);
+create index if not exists acto_partes_entity on acto_partes(entity_id);
+create unique index if not exists acto_partes_principal on acto_partes(resolucion_id) where principal = 1;
+
 -- ------------------------------------------------------------------ views for the chatbot
 -- Conventions (a deployed bot reads these views: only ever APPEND columns, never rename or remove):
 --  * one row per resolution -> resolucion_id, numero, fecha, source_url, tema_norm, departamento_norm.
@@ -111,6 +127,9 @@ create table if not exists multas_transito_docs (
 --    1 = that party is a natural person (a persona entity, or an organizacion that `reso aliases` flagged as a
 --    possible sole proprietor, entities.posible_persona_fisica), 0 = a company or body, or no linked entity.
 --    The chatbot counts those rows in rankings instead of naming them.
+--  * actor_id, actor_nombre, actor_tipo, actor_ranking (appended to v_actos, v_adjudicaciones, v_multas): the party of
+--    the act as ONE actor whatever the spelling (tables actores / acto_partes). actor_ranking is the actor's name, or
+--    '(personas físicas)' for every natural person: rankings group on it. Null when the act has no linked party.
 
 create view if not exists v_actos as
 select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.departamento, r.tema,
@@ -119,11 +138,16 @@ select a.resolucion_id, r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, r.depa
        a.beneficiario_nombre, a.beneficiario_rut, a.beneficiario_entity_id, a.licitacion,
        a.n_personas, a.caso_clave, a.confianza, r.expediente, r.resumen, r.source_url,
        r.tema_norm, r.departamento_norm,
-       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
+       case when be.tipo = 'persona' then 1
+            else coalesce(be.posible_persona_fisica, ac.posible_persona_fisica, 0) end as posible_persona_fisica,
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking
 from actos a
 join resoluciones r on r.id = a.resolucion_id
 left join organos o on o.codigo = a.organo_emisor
-left join entities be on be.id = a.beneficiario_entity_id;
+left join entities be on be.id = a.beneficiario_entity_id
+left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+left join actor_entities ae on ae.entity_id = ap.entity_id
+left join actores ac on ac.actor_id = ae.actor_id;
 
 -- One row per real-world case: every resolution that shares a caso_clave, with the stage it reached
 -- and the outcome of its latest resolution.
@@ -324,9 +348,13 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.subt
        a.resultado, a.beneficiario_nombre as empresa, a.beneficiario_rut as rut, a.beneficiario_entity_id,
        a.licitacion, a.monto, a.moneda, a.resolucion_origen, a.caso_clave, a.confianza, r.resumen,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
-       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
+left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+left join actor_entities ae on ae.entity_id = ap.entity_id
+left join actores ac on ac.actor_id = ae.actor_id
 where a.tipo_acto = 'adjudicacion';
 
 -- APPEALS proper, one row per resolution that decides one: tipo_recurso = reposicion | apelacion | revocacion |
@@ -378,9 +406,13 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.etap
        a.subtipo as motivo, a.beneficiario_nombre as infractor, a.beneficiario_rut as rut,
        a.monto as monto_ur, a.moneda, a.decreto_numero, a.caso_clave, r.resumen,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
-       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
+left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+left join actor_entities ae on ae.entity_id = ap.entity_id
+left join actores ac on ac.actor_id = ae.actor_id
 where a.tipo_acto = 'multa';
 
 -- Access-to-information requests, one row per request (expediente).
@@ -401,6 +433,79 @@ select caso_clave, substr(max(fecha), 1, 4) as anio, max(fecha) as fecha,
        max(case when rn_last = 1 then expediente end) as expediente
 from x
 group by caso_clave;
+
+-- ACTORS. One row per (actor, act): everything the Intendencia decided about a company, body, organization or person,
+-- whatever the spelling of its name. rol = the capacity (adjudicatario, beneficiario, sancionado, exonerado, contraparte,
+-- cesionario, recurrente, parte, titular, interesado), principal = 1 when the actor is the party of the act.
+-- grupo: compras (adjudicacion: awards, direct purchases, extensions) | pagos (pago, incl. subtipo convalidacion) |
+-- gasto_observado (reiteracion_gasto) | sanciones (multa, clausura) | exoneraciones | convenios | permisos (transport and
+-- commercial permits, public space, viabilidad de uso, building exceptions) | recursos (appeals and petitions it filed) |
+-- judicial | otros. monto is in `moneda` (UYU, USD, EUR, UR, UI): never add different currencies.
+-- NOT here: personnel acts about employees (v_actor_actos_personal) and traffic fines by plate (never linked to actors).
+create view if not exists v_actor_actos as
+select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as actor_rut,
+       ac.posible_persona_fisica, ac.nombre_ranking as actor_ranking,
+       ap.rol, ap.principal,
+       case when a.tipo_acto = 'adjudicacion' then 'compras'
+            when a.tipo_acto = 'pago' then 'pagos'
+            when a.tipo_acto = 'reiteracion_gasto' then 'gasto_observado'
+            when a.tipo_acto in ('multa', 'clausura') then 'sanciones'
+            when a.tipo_acto = 'exoneracion' then 'exoneraciones'
+            when a.tipo_acto = 'convenio' then 'convenios'
+            when a.tipo_acto in ('permiso_transporte', 'permiso_comercial', 'espacio_publico', 'viabilidad_uso',
+                                 'excepcion_urbanistica', 'urbanismo_otros') then 'permisos'
+            when a.tipo_acto = 'recurso' then 'recursos'
+            when a.tipo_acto = 'accion_judicial' then 'judicial'
+            else 'otros' end as grupo,
+       a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
+       r.fecha, substr(r.fecha, 1, 4) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+from acto_partes ap
+join actor_entities ae on ae.entity_id = ap.entity_id
+join actores ac on ac.actor_id = ae.actor_id
+join actos a on a.resolucion_id = ap.resolucion_id
+join resoluciones r on r.id = a.resolucion_id
+where a.tipo_acto not in ('designacion', 'asignacion_tareas', 'contratacion', 'compensacion', 'horas_extras',
+                          'extension_horaria', 'licencia', 'traslado', 'renuncia_baja', 'personal_otros', 'sumario',
+                          'llamado_concurso');
+
+-- Personnel acts about a person (designations, tasks, hiring, pay supplements, overtime, leave, transfers, resignations,
+-- disciplinary files). SENSITIVE: kept out of v_actor_actos and of every summary. Use it only when the user asks about the
+-- personnel acts of one named person, or for aggregates without names. Same columns as v_actor_actos, grupo = 'personal'.
+create view if not exists v_actor_actos_personal as
+select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as actor_rut,
+       ac.posible_persona_fisica, ac.nombre_ranking as actor_ranking,
+       ap.rol, ap.principal, 'personal' as grupo,
+       a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
+       r.fecha, substr(r.fecha, 1, 4) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+from acto_partes ap
+join actor_entities ae on ae.entity_id = ap.entity_id
+join actores ac on ac.actor_id = ae.actor_id
+join actos a on a.resolucion_id = ap.resolucion_id
+join resoluciones r on r.id = a.resolucion_id
+where a.tipo_acto in ('designacion', 'asignacion_tareas', 'contratacion', 'compensacion', 'horas_extras',
+                      'extension_horaria', 'licencia', 'traslado', 'renuncia_baja', 'personal_otros', 'sumario',
+                      'llamado_concurso');
+
+-- Summary of an actor: one row per actor, grupo, rol and moneda. n_actos counts acts, n_con_monto those that state an
+-- amount, total is their sum in `moneda` (moneda is null on the row of the acts without amount). For the acts of one group
+-- add n_actos over its rows. Rankings: group by actor_ranking (it folds every natural person into one line) and filter
+-- one grupo and one moneda. Personnel acts are not included.
+create view if not exists v_actor_resumen as
+select actor_id, actor_nombre, actor_tipo, actor_rut, posible_persona_fisica, actor_ranking, grupo, rol, moneda,
+       count(*) as n_actos, count(monto) as n_con_monto, round(sum(monto), 2) as total,
+       min(fecha) as primera_fecha, max(fecha) as ultima_fecha
+from v_actor_actos
+group by actor_id, grupo, rol, moneda;
+
+-- The same per year of the resolution.
+create view if not exists v_actor_resumen_anual as
+select actor_id, actor_nombre, actor_tipo, actor_rut, posible_persona_fisica, actor_ranking, anio, grupo, rol, moneda,
+       count(*) as n_actos, count(monto) as n_con_monto, round(sum(monto), 2) as total,
+       min(fecha) as primera_fecha, max(fecha) as ultima_fecha
+from v_actor_actos
+group by actor_id, anio, grupo, rol, moneda;
 
 -- Traffic fines. IMPORTANT: the documents carry NO date, time or place of the offence. The only date
 -- is the approval date of the resolution that made the fine firm, so every date column here is

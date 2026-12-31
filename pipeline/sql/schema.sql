@@ -126,6 +126,35 @@ create table if not exists entity_aliases (
 );
 create index if not exists entity_aliases_canonical on entity_aliases(canonical_id);
 
+-- Actors (`reso aliases`, pipeline/transforms/actores.py): one row per real-world party. A group of
+-- persona / organizacion entities that are one company, body, organization or person, plus the RUT
+-- entity of its RUT. actor_id is the lowest entity id of the group (for a company known only by its
+-- RUT, the id of the RUT entity). No C.I. is stored here: it is only a join key inside the job.
+create table if not exists actores (
+  actor_id       integer primary key,
+  tipo           text not null,      -- empresa | organismo_publico | organizacion | persona_fisica
+  nombre         text not null,      -- canonical display name (legal-suffix form, else the most frequent form)
+  nombre_norm    text not null,      -- uppercase, no accents
+  rut            text,               -- 12 digits, when known; two actors can claim one RUT (a conflict in the source)
+  n_ruts         integer not null default 0,   -- distinct RUTs seen for the actor (more than 1: rut is the most frequent)
+  n_variantes    integer not null default 1,   -- name entities merged into the actor
+  posible_persona_fisica integer not null default 0,  -- 1 = a natural person (persona_fisica, or a sole proprietor)
+  nombre_ranking text not null,      -- nombre, or '(personas físicas)' when posible_persona_fisica = 1: group rankings on it
+  entity_id      integer,            -- the entity whose name is shown (null for an actor known only by RUT)
+  n_resoluciones integer not null default 0    -- resolutions that mention any of its forms
+);
+create index if not exists actores_rut on actores(rut);
+create index if not exists actores_nombre_norm on actores(nombre_norm);
+-- entity -> actor. via: canonico (the name shown) | ci | rut | firmante | sufijo (entity_aliases) |
+-- mismo_nombre (persona and organizacion with one name in one resolution) | rut_unico (the single RUT
+-- of the acts that name it) | rut_entidad (the RUT entity itself).
+create table if not exists actor_entities (
+  entity_id integer primary key references entities(id) on delete cascade,
+  actor_id  integer not null,
+  via       text not null
+);
+create index if not exists actor_entities_actor on actor_entities(actor_id);
+
 -- Telemetry: every job run writes a row.
 create table if not exists pipeline_runs (
   id          integer primary key,
