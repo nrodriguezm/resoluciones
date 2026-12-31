@@ -1,0 +1,37 @@
+{% macro errors(trace) %}
+{% if trace.errors %}
+<div class="box error" role="alert">
+  <strong>No se pudo calcular parte de esta página.</strong>
+  <ul>{% for e in trace.errors %}<li>{{ e.title }}: {{ e.message }}{% if e.hint %} <span class="muted">({{ e.hint }})</span>{% endif %}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro calc(trace) %}
+{% if trace.steps %}
+<details class="calc">
+  <summary>Cómo se calculó ({{ trace.steps|length }} consultas, {{ trace.total_ms|num }} ms)</summary>
+  <p class="muted">Cada cifra de esta página sale de una de estas llamadas a las herramientas de solo lectura
+  (<code>pipeline.tools</code>). Las de SQL se pueden pegar en <a href="/consulta">Consulta SQL</a> o en <code>uv run reso sql</code>.</p>
+  <ol>
+  {% for s in trace.steps %}
+    <li>
+      <strong>{{ s.title }}</strong>
+      <span class="muted">· {{ s.tool }}{% if s.ms is not none %} · {{ s.ms }} ms{% endif %}{% if s.cached %} · en caché (hasta 30 s){% endif %}{% if s.rows is defined %} · {{ s.rows }} filas{% if s.truncated %} (truncado){% endif %}{% endif %}</span>
+      {% if s.error %}<span class="bad">error: {{ s.error.message }}</span>{% endif %}
+      {% if s.sql %}<pre class="sql">{{ s.sql }}</pre>{% if s.params %}<div class="muted">parámetros: <code>{{ s.params|tojson }}</code></div>{% endif %}
+      {% else %}<pre class="sql">{{ s.tool }} {{ s.arguments }}</pre>{% endif %}
+    </li>
+  {% endfor %}
+  </ol>
+</details>
+{% endif %}
+{% endmacro %}
+
+{% macro reso_link(numero, id=None) %}{% if numero or id %}<a href="{{ reso_href(id if id else numero) }}">{{ numero or ('#' ~ id) }}</a>{% else %}—{% endif %}{% endmacro %}
+
+{% macro oficial(url) %}{% if url %}<a class="ext" href="{{ url }}" rel="noopener noreferrer" target="_blank">sitio oficial ↗</a>{% endif %}{% endmacro %}
+
+{% macro entity_link(id, nombre) %}{% if id %}<a href="/entidad/{{ id }}">{{ nombre }}</a>{% else %}{{ nombre or '—' }}{% endif %}{% endmacro %}
+
+{% macro badge(text, kind='') %}{% if text %}<span class="badge {{ kind }}">{{ text }}</span>{% endif %}{% endmacro %}

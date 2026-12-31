@@ -16,6 +16,7 @@ JOB_MODULES = [
     "pipeline.jobs.mcp",        # reso mcp
     "pipeline.jobs.ask",        # reso ask
     "pipeline.jobs.telegram",   # reso telegram
+    "pipeline.jobs.web",        # reso web
 ]
 
 

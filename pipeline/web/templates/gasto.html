@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, oficial, entity_link %}
+{% block title %}Gasto observado{% endblock %}
+{% block content %}
+<h1>Gasto observado y reiterado</h1>
+<p class="lead">Gastos que el Tribunal de Cuentas observó y que la Intendencia reiteró{% if mes %} en <strong>{{ mes }}</strong> (<a href="/gasto-observado">ver todo</a>){% endif %}.</p>
+<div class="box info">
+  <strong>Cómo leer esta página.</strong>
+  <ul>
+    <li>«Observado» <strong>no es «ilegal»</strong>: la reiteración es un mecanismo previsto (Constitución, art. 211 lit. B). Parte de los casos son facturas presentadas fuera de fecha.</li>
+    <li><span class="badge ok">exacto</span> la cantidad de reiteraciones (resoluciones clasificadas <code>reiteracion_gasto</code>) y su reparto por mes y departamento.</li>
+    <li><span class="badge warn">depende de la redacción</span> el <em>motivo</em> (se lee de los 330 caracteres que siguen a «observ…» en el texto), el <em>monto</em> (el del resumen oficial, cuando trae uno en pesos; ignora «más IVA» y facturas múltiples), el <em>beneficiario</em> (el del resumen, vinculado a una entidad) y las <em>causas</em> (frase exacta).</li>
+    <li>Solo se nombra al beneficiario cuando su nombre es el de una organización (forma jurídica o institución: SA, SRL, Ltda., cooperativa, asociación…). Las personas físicas y las empresas unipersonales que llevan el nombre de una persona se cuentan sin nombre; el resumen oficial de cada resolución sí lo trae.</li>
+  </ul>
+</div>
+
+{% if not resumen.n %}
+<p class="empty">No hay reiteraciones de gasto {% if mes %}en {{ mes }}{% else %}en lo descargado{% endif %}.</p>
+{% else %}
+<section class="tiles">
+  <div class="tile"><span class="k">Reiteraciones</span><span class="v">{{ resumen.n|num }}</span></div>
+  <div class="tile"><span class="k">Monto en pesos (resumen)</span><span class="v">$ {{ resumen.total_uyu|num(0) }}</span><span class="k">{{ resumen.con_monto_uyu }} de {{ resumen.n }} traen monto en $</span></div>
+  <div class="tile"><span class="k">Citan el art. 211</span><span class="v">{{ resumen.citan_211|num }}</span></div>
+  <div class="tile"><span class="k">Período</span><span class="v small">{{ resumen.desde }} a {{ resumen.hasta }}</span></div>
+</section>
+
+<section>
+  <h2>Por mes</h2>
+  <div class="cols">
+    <figure>{{ chart_meses }}<figcaption>Reiteraciones por mes de aprobación (* = mes con descarga parcial).</figcaption></figure>
+    <figure>{{ chart_total }}<figcaption>Monto reiterado en pesos, según el resumen (* = mes parcial).</figcaption></figure>
+  </div>
+  <div class="scroll"><table>
+    <thead><tr><th>Mes</th><th class="n">Reiteraciones</th><th class="n">Total $ (resumen)</th><th class="n">Con monto en $</th><th class="n">Otra moneda</th><th class="n">Sin monto</th><th>Cobertura del mes</th></tr></thead>
+    <tbody>{% for m in meses %}<tr><td><a href="/gasto-observado?{{ qs(mes=m.mes) }}">{{ m.mes }}</a></td><td class="n">{{ m.n }}</td><td class="n">{{ m.total_uyu|num }}</td><td class="n">{{ m.con_monto_uyu }}</td><td class="n">{{ m.otra_moneda }}</td><td class="n">{{ m.sin_monto }}</td>
+      <td>{% if m.completo %}<span class="badge ok">✓ completo</span>{% else %}<span class="badge warn">◐ parcial</span>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+
+<div class="cols">
+<section>
+  <h2>Por motivo de la observación <span class="badge warn">redacción</span></h2>
+  <figure>{{ chart_motivos }}</figure>
+  <div class="scroll"><table><thead><tr><th>Motivo citado</th><th class="n">Reiteraciones</th><th class="n">Total $</th></tr></thead>
+  <tbody>{% for r in motivos %}<tr><td>{{ r.motivo }}{% if r.nota %}<br><span class="muted small">{{ r.nota }}</span>{% endif %}</td><td class="n">{{ r.n }}</td><td class="n">{{ r.total_uyu|num }}</td></tr>{% endfor %}</tbody></table></div>
+  <p class="muted small">El art. 211 lit. B de la Constitución es la base para reiterar, no el motivo de la observación: lo citan {{ resumen.citan_211 }} de {{ resumen.n }} textos (contienen «211»).</p>
+</section>
+<section>
+  <h2>Por departamento <span class="badge ok">exacto</span></h2>
+  <figure>{{ chart_deptos }}</figure>
+  <div class="scroll"><table><thead><tr><th>Departamento</th><th class="n">Reiteraciones</th><th class="n">Total $</th></tr></thead>
+  <tbody>{% for r in deptos %}<tr><td><a href="/buscar?{{ qs(departamento=r.departamento, tipo_acto='reiteracion_gasto') }}">{{ r.departamento }}</a></td><td class="n">{{ r.n }}</td><td class="n">{{ r.total_uyu|num }}</td></tr>{% endfor %}</tbody></table></div>
+</section>
+</div>
+
+<section>
+  <h2>Por beneficiario (solo organizaciones) <span class="badge warn">redacción</span></h2>
+  {% if payees %}
+  <div class="scroll"><table><thead><tr><th>Organización</th><th class="n">Reiteraciones</th><th class="n">Meses</th><th class="n">Total $ (resumen)</th></tr></thead>
+  <tbody>{% for r in payees %}<tr><td>{{ entity_link(r.entity_id, r.nombre) }}</td><td class="n">{{ r.n }}</td><td class="n">{{ r.meses }}</td><td class="n">{{ r.total_uyu|num }}</td></tr>{% endfor %}</tbody></table></div>
+  {% else %}<p class="empty">Ninguna reiteración del período tiene una organización como beneficiaria identificada.</p>{% endif %}
+  {% if otros %}
+  <table class="narrow"><thead><tr><th>Resto (sin nombres)</th><th class="n">Reiteraciones</th><th class="n">Beneficiarios</th><th class="n">Total $</th></tr></thead>
+  <tbody>{% for r in otros %}<tr><td>{{ r.grupo }}</td><td class="n">{{ r.n }}</td><td class="n">{{ r.beneficiarios }}</td><td class="n">{{ r.total_uyu|num }}</td></tr>{% endfor %}</tbody></table>
+  {% endif %}
+</section>
+
+<section>
+  <h2>Series recurrentes</h2>
+  <p class="muted">Mismo beneficiario y misma oficina del expediente (los cuatro dígitos tras el año), dos o más reiteraciones, en todo lo descargado.
+  Con pocas semanas de datos casi ninguna serie abarca más de dos meses: «meses» dice cuántos meses distintos cubre cada una.</p>
+  {% if series %}
+  <div class="scroll"><table><thead><tr><th>Beneficiario</th><th>Oficina</th><th class="n">Reiteraciones</th><th class="n">Meses</th><th>Desde</th><th>Hasta</th><th class="n">Total $</th><th>Motivos</th><th>Resoluciones</th></tr></thead>
+  <tbody>{% for s in series %}<tr><td>{% if s.nombre %}{{ entity_link(s.entity_id, s.nombre) }}{% else %}<span class="muted">persona física o unipersonal</span>{% endif %}</td><td>{{ s.oficina }}</td><td class="n">{{ s.n }}</td><td class="n">{{ s.meses }}</td><td>{{ s.desde }}</td><td>{{ s.hasta }}</td><td class="n">{{ s.total_uyu|num }}</td><td>{{ s.motivos }}</td>
+    <td>{% for n in s.numeros|split_numeros %}{{ reso_link(n) }}{{ ', ' if not loop.last }}{% endfor %}</td></tr>{% endfor %}</tbody></table></div>
+  {% else %}<p class="empty">Todavía no hay beneficiarios con más de una reiteración.</p>{% endif %}
+  {% if causas %}
+  <h3>Causas declaradas, por frase exacta</h3>
+  <table class="narrow"><thead><tr><th>Causa (frase buscada)</th><th class="n">Reiteraciones</th><th class="n">Meses</th></tr></thead>
+  <tbody>{% for c in causas %}<tr><td>{{ c.causa }}</td><td class="n">{{ c.n }}</td><td class="n">{{ c.meses }}</td></tr>{% endfor %}</tbody></table>
+  {% endif %}
+</section>
+
+<section>
+  <h2>Listado</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Resolución</th><th>Fecha</th><th>Departamento</th><th>Motivo</th><th class="n">Monto</th><th>Organización</th><th>Origen</th><th>Resumen</th><th></th></tr></thead>
+    <tbody>{% for r in lista %}<tr><td>{{ reso_link(r.numero, r.id) }}</td><td>{{ r.fecha }}</td><td>{{ r.departamento }}</td><td>{{ r.motivo }}</td>
+      <td class="n">{% if r.monto is not none %}{{ r.moneda }} {{ r.monto|num }}{% else %}—{% endif %}</td><td>{{ entity_link(r.entity_id, r.organizacion) }}</td>
+      <td>{{ reso_link(r.resolucion_origen) }}</td><td class="wide">{{ r.resumen }}</td><td>{{ oficial(r.source_url) }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+{% endblock %}

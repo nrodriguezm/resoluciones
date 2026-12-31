@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Temas{% endblock %}
+{% block content %}
+<h1>Temas</h1>
+<p class="muted">Departamento y tema son las categorías del propio sitio (con sus variantes de escritura unificadas). El tipo de acto es una clasificación
+propia por reglas sobre el resumen. Todos los conteos son exactos sobre lo descargado.</p>
+
+<div class="cols">
+<section>
+  <h2>Por tipo de acto</h2>
+  {% if tipos %}
+  <figure>{{ chart_tipos }}</figure>
+  <details><summary>Ver como tabla</summary>
+  <table class="narrow"><thead><tr><th>Tipo de acto</th><th class="n">Resoluciones</th><th class="n">Casos</th><th class="n">Confianza alta</th></tr></thead>
+  <tbody>{% for x in tipos %}<tr><td><a href="/buscar?{{ qs(tipo_acto=x.tipo_acto) }}">{{ x.tipo_acto }}</a></td><td class="n">{{ x.n|num }}</td><td class="n">{{ x.casos|num }}</td><td class="n">{{ x.confianza_alta|num }}</td></tr>{% endfor %}</tbody></table>
+  </details>
+  {% else %}<p class="empty">Todavía no hay actos clasificados (<code>reso facts</code>).</p>{% endif %}
+</section>
+<section>
+  <h2>Por departamento</h2>
+  {% if deptos %}<figure>{{ chart_deptos }}</figure>{% else %}<p class="empty">No hay resoluciones.</p>{% endif %}
+</section>
+</div>
+
+<section>
+  <h2>Departamento › tema</h2>
+  {% for d in deptos %}
+  <details class="tree" {{ 'open' if loop.index <= 2 }}>
+    <summary><a href="/buscar?{{ qs(departamento=d.departamento) }}">{{ d.departamento }}</a> <span class="muted">{{ d.resoluciones|num }} resoluciones · {{ d.temas|length }} temas</span></summary>
+    <ul class="cols3">
+      {% for x in d.temas %}<li><a href="/buscar?{{ qs(departamento=d.departamento, tema=x.tema) }}">{{ x.tema }}</a> <span class="muted">{{ x.resoluciones }}</span></li>{% endfor %}
+    </ul>
+  </details>
+  {% endfor %}
+</section>
+{% endblock %}

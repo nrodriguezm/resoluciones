@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link, oficial, badge %}
+{% block title %}{{ e.nombre }}{% endblock %}
+{% block content %}
+<p class="crumbs">{{ TIPO_LABELS.get(e.tipo, e.tipo) }}</p>
+<h1>{{ e.nombre }}</h1>
+<p><span class="badge ok">exacto</span> <strong>{{ found.total|num }}</strong> resoluciones la mencionan en lo descargado{% if found.truncated %} (se muestran las {{ found.returned }} más nuevas){% endif %}.
+<span class="muted">Las entidades se extraen con reglas conservadoras: puede haber menciones en el texto que no figuren aquí; conviene cruzar con la <a href="/buscar?{{ qs(q='"' ~ e.nombre ~ '"', modo='keyword') }}">búsqueda de texto</a>.</span></p>
+{% if e.tipo == 'matricula' %}<p><a href="/multas?{{ qs(matricula=e.valor_norm) }}">Ver las multas de tránsito de esta matrícula</a></p>{% endif %}
+{% if variantes %}<p class="muted">También aparece como: {% for v in variantes %}{{ v.nombre }}{{ ', ' if not loop.last }}{% endfor %}.</p>{% endif %}
+
+<div class="cols">
+<section>
+  <h2>Roles</h2>
+  {% if roles %}<table class="narrow"><thead><tr><th>Rol</th><th class="n">Resoluciones (de las mostradas)</th></tr></thead>
+  <tbody>{% for rol, n in roles %}<tr><td>{{ rol }}</td><td class="n">{{ n }}</td></tr>{% endfor %}</tbody></table>
+  {% else %}<p class="empty">Sin roles registrados.</p>{% endif %}
+</section>
+<section>
+  <h2>Entidades relacionadas</h2>
+  {% if related %}
+  <div class="scroll"><table><thead><tr><th>Entidad</th><th>Tipo</th><th class="n">En común</th><th class="n">Sus resoluciones</th><th class="n">Lift</th></tr></thead>
+  <tbody>{% for x in related %}<tr><td><a href="/entidad/{{ x.id }}">{{ x.nombre }}</a></td><td>{{ x.tipo }}</td><td class="n">{{ x.compartidas }}</td><td class="n">{{ x.resoluciones }}</td><td class="n">{{ x.lift|num }}</td></tr>{% endfor %}</tbody></table></div>
+  <p class="muted small">«Lift»: cuántas veces más aparecen juntas que si fueran independientes. Con pocas semanas de datos destaca plantillas y alias antes que relaciones reales.</p>
+  {% else %}<p class="empty">No hay entidades asociadas más allá del azar en lo descargado.</p>{% endif %}
+</section>
+</div>
+
+<section>
+  <h2>Resoluciones</h2>
+  {% if found.resoluciones %}
+  <ol class="results compact">
+  {% for r in found.resoluciones %}
+    <li><div class="head">{{ reso_link(r.numero, r.id) }} <span class="muted">· {{ r.fecha }} · {{ r.departamento }} › {{ r.tema }}</span>
+        {% for rol in r.roles %}{{ badge(rol, 'soft') }}{% endfor %}</div>
+      <div class="resumen">{{ r.resumen }}</div>
+      {% if r.contexto %}<div class="snip">… {{ r.contexto }} …</div>{% endif %}
+      <div class="links">{{ oficial(r.source_url) }}</div></li>
+  {% endfor %}
+  </ol>
+  {% else %}<p class="empty">Ninguna resolución descargada menciona esta entidad.</p>{% endif %}
+</section>
+{% endblock %}

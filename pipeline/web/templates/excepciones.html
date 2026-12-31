@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "_macros.html" import reso_link %}
+{% block title %}Excepciones urbanísticas{% endblock %}
+{% block content %}
+<h1>Excepciones urbanísticas</h1>
+<p class="lead">Apartamientos de los parámetros de edificación (altura, ocupación, retiros…), <strong>un caso por fila</strong>: un proyecto de decreto enviado a la Junta y su promulgación cuentan una sola vez.</p>
+<p class="tabs"><a class="{{ 'on' if not only }}" href="/excepciones">Todos los casos</a> <a class="{{ 'on' if only }}" href="/excepciones?solo_altura=1">Solo los que superan la altura</a></p>
+<div class="box info">
+  <ul>
+    <li><strong>Etapa alcanzada</strong>: «proyecto» = pedido de anuencia enviado a la Junta Departamental, <em>todavía no es una autorización</em> (o su promulgación aún no fue descargada); «promulgación» y «directa» = otorgado.</li>
+    <li>Las alturas y padrones se leen del texto: «no consta» cuando el texto no los dice. La clasificación es por reglas.</li>
+    <li>Se publican unos 3 a 9 actos de este tipo por mes: con la cobertura actual esto es una muestra, no una serie de años.</li>
+  </ul>
+</div>
+{% if casos %}
+<p><span class="badge ok">exacto</span> <strong>{{ casos|length }}</strong> casos en lo descargado{% if not only %}, de los cuales <strong>{{ n_altura }}</strong> superan la altura reglamentaria según el texto{% endif %}.</p>
+<table class="narrow"><thead><tr><th>Etapa alcanzada</th><th>Resultado</th><th class="n">Casos</th><th class="n">Superan altura</th></tr></thead>
+<tbody>{% for r in resumen %}<tr><td>{{ ETAPAS.get(r.etapa_alcanzada, r.etapa_alcanzada) }}</td><td>{{ r.resultado }}</td><td class="n">{{ r.casos }}</td><td class="n">{{ r.superan_altura }}</td></tr>{% endfor %}</tbody></table>
+
+<div class="scroll"><table>
+  <thead><tr><th>Fechas</th><th>Etapa alcanzada</th><th>Resultado</th><th>Modificación</th><th>Altura</th><th class="n">Reglam. (m)</th><th class="n">Propuesta (m)</th><th>Padrones</th><th>Proyecto</th><th>Promulgación</th><th>Directa</th><th>Decreto</th><th>Resumen</th></tr></thead>
+  <tbody>
+  {% for c in casos %}
+  <tr><td>{{ c.fecha_inicio }}{% if c.fecha_fin != c.fecha_inicio %}<br>a {{ c.fecha_fin }}{% endif %}</td>
+    <td>{{ ETAPAS.get(c.etapa_alcanzada, c.etapa_alcanzada) }}</td><td>{{ c.resultado }}</td><td>{{ c.tipo_modificacion or '—' }}</td>
+    <td>{% if c.supera_altura %}<span class="badge warn">▲ supera</span>{% else %}—{% endif %}</td>
+    <td class="n">{{ c.altura_reglamentaria_m|num if c.altura_reglamentaria_m is not none else 'no consta' }}</td>
+    <td class="n">{{ c.altura_propuesta_m|num if c.altura_propuesta_m is not none else 'no consta' }}</td>
+    <td>{{ c.padrones or 'no consta' }}</td>
+    <td>{{ reso_link(c.numero_proyecto) }}</td><td>{{ reso_link(c.numero_promulgacion) }}</td><td>{{ reso_link(c.numero_directa) }}</td>
+    <td>{{ c.decreto_numero or '—' }}</td><td class="wide">{{ c.resumen }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% else %}
+<p class="empty">No hay {{ 'casos que superen la altura' if only else 'excepciones urbanísticas' }} en lo descargado.</p>
+{% endif %}
+{% endblock %}
