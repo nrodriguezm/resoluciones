@@ -113,6 +113,7 @@ def dbfile(tmp_path, monkeypatch, fake):
         ],
     )
     c.commit()
+    db.refresh_derived(c)      # rows written by hand: fill the stored canonical columns
     embed_job.run(c, embedder=fake)
     c.close()
     return path
@@ -361,7 +362,7 @@ def test_count_by_filters_is_exact(dbfile):
     assert {"year": "2041", "count": N_FILLER + 1} in r["by_year"]
     r = ok(call_tool("count_resoluciones", {"departamento": "gestion humana"}))
     assert r["total"] == 2   # with and without accent are the same department
-    assert sorted(r["filters"]["departamento"]) == ["GESTION HUMANA", "GESTIÓN HUMANA"]
+    assert r["filters"]["departamento"] == ["GESTION HUMANA"]      # the canonical value
     r = ok(call_tool("count_resoluciones", {"date_from": "2042-01-01", "date_to": "2042-12-31"}))
     assert r["total"] == 3 and r["by_year"] == [{"year": "2042", "count": 3}]
     assert {"departamento": "DESARROLLO URBANO", "count": 2} in r["by_departamento"]
@@ -460,7 +461,7 @@ def test_related_resolutions_and_topics(dbfile):
 
     r = ok(call_tool("list_topics", {}))
     assert r["departamentos"][0] == {"departamento": "SECRETARIA GENERAL", "resoluciones": N_FILLER}
-    assert r["temas_total"] == 6
+    assert r["temas_total"] == 5      # (GESTION HUMANA, LICENCIAS) is one row, not one per spelling
     # 'GESTIÓN HUMANA' and 'GESTION HUMANA' are one department in every breakdown
     assert sum(1 for d in r["departamentos"] if q.norm(d["departamento"]) == "GESTION HUMANA") == 1
     merged = [d for d in ok(call_tool("describe_schema", {}))["departamentos"] if q.norm(d["value"]) == "GESTION HUMANA"]

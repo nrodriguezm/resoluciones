@@ -123,6 +123,7 @@ def conn(tmp_path, monkeypatch, fake):
         links,
     )
     c.commit()
+    db.refresh_derived(c)      # rows written by hand: fill the stored canonical columns
     embed_job.run(c, embedder=fake)
     yield c
     c.close()

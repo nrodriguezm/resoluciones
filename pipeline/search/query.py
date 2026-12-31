@@ -15,12 +15,13 @@ A narrow filter therefore always returns whatever exists.
 import math
 import re
 import sqlite3
-import unicodedata
 from dataclasses import asdict, dataclass, field
 
 import sqlite_vec
 
+from pipeline.config.category_aliases import CANONICAL
 from pipeline.transforms import embedder as embedder_mod
+from pipeline.transforms.normalize import norm
 
 MODES = ("hybrid", "semantic", "keyword")
 RRF_K = 60
@@ -63,15 +64,6 @@ class SearchResult:
 
 
 # ---------------------------------------------------------------- text helpers
-
-def norm(text) -> str:
-    """Uppercase without accents, whitespace collapsed. Same shape as entities.valor_norm."""
-    if text is None:
-        return ""
-    decomposed = unicodedata.normalize("NFKD", str(text))
-    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return " ".join(stripped.upper().split())
-
 
 def _prepare(conn: sqlite3.Connection) -> None:
     conn.create_function("reso_norm", 1, norm, deterministic=True)
@@ -134,35 +126,64 @@ def _trim(text: str, chars: int = SNIPPET_CHARS) -> str:
 # ---------------------------------------------------------------- filters
 
 def _resolve_category(conn, column: str, value: str) -> list[str]:
-    """Stored values of departamento/tema matching user text, ignoring case and accents.
+    """Canonical values (departamento_norm / tema_norm) matching user text.
 
-    Exact matches win; without one, substring matches are used ('taxi' -> 'PERMISOS DE TAXI').
+    Case and accents are ignored and the reviewed aliases apply, so any spelling the source
+    ever used finds its canonical category. Exact matches win; without one, substring matches
+    are used ('taxi' -> 'PERMISOS DE TAXI'), also against the source spellings.
     """
-    wanted = norm(value)
-    values = [
-        row[0]
-        for row in conn.execute(
-            f"select distinct {column} from resoluciones where {column} is not null"
-        )
-    ]
-    exact = [v for v in values if norm(v) == wanted]
-    return exact or [v for v in values if wanted in norm(v)]
+    typed = norm(value)
+    wanted = CANONICAL[column](value)
+    if not typed or wanted is None:
+        return []
+    pairs = conn.execute(
+        f"select distinct {column}, {column}_norm from resoluciones where {column}_norm is not null"
+    ).fetchall()
+    exact = sorted({canon for _raw, canon in pairs if canon == wanted})
+    if exact:
+        return exact
+    return sorted({canon for raw, canon in pairs if typed in canon or typed in norm(raw)})
+
+
+ENTITY_FTS_MIN_CHARS = 3    # the trigram index cannot match anything shorter
 
 
 def _entity_condition(entity, alias: str = "e") -> tuple[str, list]:
-    """SQL condition on the entities table for free text (every word must appear) or an id."""
+    """SQL condition on the entities table for free text (every word must appear) or an id.
+
+    A word may appear in the key (valor_norm) or in the display name (nombre_norm). Words of
+    three or more characters go through the trigram index entities_fts in one MATCH; shorter
+    ones cannot use it and fall back to LIKE over the two stored columns.
+    """
     if isinstance(entity, int):
         return f"{alias}.id = ?", [entity]
-    tokens = _WORD.findall(norm(entity))
+    tokens = list(dict.fromkeys(_WORD.findall(norm(entity))))
     if not tokens:
         return "0", []
     parts, params = [], []
+    indexed = [token for token in tokens if len(token) >= ENTITY_FTS_MIN_CHARS]
+    if indexed:
+        parts.append(f"{alias}.id in (select rowid from entities_fts where entities_fts match ?)")
+        params.append(" AND ".join(f'"{token}"' for token in indexed))
     for token in tokens:
-        parts.append(
-            f"({alias}.valor_norm like ? escape '\\' or reso_norm({alias}.nombre) like ? escape '\\')"
-        )
-        params += [_like(token), _like(token)]
+        if len(token) < ENTITY_FTS_MIN_CHARS:
+            parts.append(
+                f"({alias}.valor_norm like ? escape '\\' or {alias}.nombre_norm like ? escape '\\')"
+            )
+            params += [_like(token), _like(token)]
     return " and ".join(parts), params
+
+
+def _entity_resolutions_sql(condition: str) -> str:
+    """Subquery: ids of the resolutions mentioning an entity matching `condition` (alias e),
+    or any other entity of the same alias group (entity_aliases)."""
+    return (
+        "select re.resolucion_id from resolucion_entities re where re.entity_id in ("
+        "with canon(cid) as (select coalesce(a.canonical_id, e.id) from entities e "
+        f"left join entity_aliases a on a.entity_id = e.id where {condition}) "
+        "select cid from canon union "
+        "select entity_id from entity_aliases where canonical_id in (select cid from canon))"
+    )
 
 
 def _filters(conn, departamento, tema, entity, date_from, date_to) -> tuple[str, list]:
@@ -174,14 +195,11 @@ def _filters(conn, departamento, tema, entity, date_from, date_to) -> tuple[str,
             matches = _resolve_category(conn, column, value)
             if not matches:
                 return "0", []
-            clauses.append(f"r.{column} in ({','.join('?' * len(matches))})")
+            clauses.append(f"r.{column}_norm in ({','.join('?' * len(matches))})")
             params += matches
     if entity is not None and entity != "":
         condition, entity_params = _entity_condition(entity)
-        clauses.append(
-            "r.id in (select re.resolucion_id from resolucion_entities re "
-            f"join entities e on e.id = re.entity_id where {condition})"
-        )
+        clauses.append(f"r.id in ({_entity_resolutions_sql(condition)})")
         params += entity_params
     if date_from:
         clauses.append("r.fecha >= ?")
@@ -372,60 +390,149 @@ def search(
 
 
 def topics(conn, departamento: str | None = None) -> list[dict]:
-    """Resolution counts per departamento / tema (the source's own categories)."""
+    """Resolution counts per departamento / tema, on the canonical values.
+
+    The source's spelling variants and the reviewed near-duplicates are already merged
+    (pipeline/config/category_aliases.py); `variantes` counts the source spellings behind a row.
+    """
     _prepare(conn)
     where, params = "", []
     if departamento:
         matches = _resolve_category(conn, "departamento", departamento)
         if not matches:
             return []
-        where = f"where departamento in ({','.join('?' * len(matches))})"
+        where = f"where departamento_norm in ({','.join('?' * len(matches))})"
         params = matches
     rows = conn.execute(
-        "select departamento, tema, count(*) as resoluciones, min(fecha) as desde, "
-        f"max(fecha) as hasta from resoluciones {where} "
-        "group by departamento, tema order by departamento, resoluciones desc, tema",
+        "select departamento_norm as departamento, tema_norm as tema, count(*) as resoluciones, "
+        "min(fecha) as desde, max(fecha) as hasta, "
+        "count(distinct coalesce(departamento, '') || '|' || coalesce(tema, '')) as variantes "
+        f"from resoluciones {where} "
+        "group by departamento_norm, tema_norm order by departamento_norm, resoluciones desc, tema_norm",
         params,
     )
     return [dict(row) for row in rows]
 
 
+def category_variants(conn, column: str = "tema") -> list[dict]:
+    """Canonical categories written in more than one way by the source, with each spelling."""
+    if column not in CANONICAL:
+        raise ValueError(f"column must be one of {tuple(CANONICAL)}")
+    groups: dict[str, list[dict]] = {}
+    for raw, canon, n in conn.execute(
+        f"select {column}, {column}_norm, count(*) from resoluciones "
+        f"where {column}_norm is not null group by 1, 2 order by 3 desc"
+    ):
+        groups.setdefault(canon, []).append({"valor": raw, "resoluciones": n})
+    return [
+        {"canonical": canon, "resoluciones": sum(v["resoluciones"] for v in variants),
+         "variantes": variants}
+        for canon, variants in sorted(groups.items()) if len(variants) > 1
+    ]
+
+
+# ---------------------------------------------------------------- entities
+
+_VISIBLE = "{alias}.tipo not like '\\_%' escape '\\'"     # tipos starting with '_' are internal
+
+
+def canonical_entity_id(conn, entity_id: int) -> int:
+    """The entity that stands for `entity_id`'s alias group (itself when it has no alias row)."""
+    row = conn.execute(
+        "select canonical_id from entity_aliases where entity_id = ?", (entity_id,)
+    ).fetchone()
+    return row[0] if row else entity_id
+
+
+def entity_group(conn, entity_id: int) -> list[int]:
+    """Ids of every entity in the alias group of `entity_id`, canonical first."""
+    canonical = canonical_entity_id(conn, entity_id)
+    members = [
+        row[0] for row in conn.execute(
+            "select entity_id from entity_aliases where canonical_id = ? order by entity_id",
+            (canonical,),
+        )
+    ]
+    return [canonical, *members]
+
+
+def _marks(values) -> str:
+    return ",".join("?" * len(values))
+
+
 def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> list[dict]:
-    """Entities whose name contains every word of `text`, with how many resolutions mention each."""
+    """Entities whose name contains every word of `text`, with how many resolutions mention each.
+
+    Variants linked by `reso aliases` are folded into their canonical entity: a search for
+    either form returns one row, counting the resolutions of the whole group, with the other
+    forms listed in `variantes`.
+    """
     _prepare(conn)
     condition, params = _entity_condition(text)
+    condition += " and " + _VISIBLE.format(alias="e")
     if tipo:
         condition += " and e.tipo = ?"
         params.append(tipo.lower())
     rows = conn.execute(
-        "select e.id, e.tipo, e.nombre, e.valor_norm, "
-        "count(distinct re.resolucion_id) as resoluciones "
-        "from entities e left join resolucion_entities re on re.entity_id = e.id "
-        f"where {condition} group by e.id "
-        "order by resoluciones desc, length(e.valor_norm), e.id limit ?",
+        "with canon(cid) as (select distinct coalesce(a.canonical_id, e.id) from entities e "
+        f"left join entity_aliases a on a.entity_id = e.id where {condition}) "
+        "select c.id, c.tipo, c.nombre, c.valor_norm, "
+        "(select count(distinct re.resolucion_id) from resolucion_entities re "
+        " where re.entity_id = c.id or re.entity_id in "
+        " (select entity_id from entity_aliases where canonical_id = c.id)) as resoluciones "
+        "from canon join entities c on c.id = canon.cid "
+        "order by resoluciones desc, length(c.valor_norm), c.id limit ?",
         [*params, limit],
     )
-    return [dict(row) for row in rows]
+    out = [dict(row) for row in rows]
+    _attach_variants(conn, out)
+    return out
+
+
+def _attach_variants(conn, entities: list[dict]) -> None:
+    """Add `variantes` (the other forms of the alias group) to the entities that have any."""
+    by_id = {entity["id"]: entity for entity in entities}
+    ids = list(by_id)
+    for start in range(0, len(ids), 500):
+        part = ids[start:start + 500]
+        for row in conn.execute(
+            "select a.canonical_id, e.id, e.nombre, a.method from entity_aliases a "
+            f"join entities e on e.id = a.entity_id where a.canonical_id in ({_marks(part)}) "
+            "order by e.id",
+            part,
+        ):
+            by_id[row[0]].setdefault("variantes", []).append(
+                {"id": row[1], "nombre": row[2], "metodo": row[3]}
+            )
 
 
 def get_entity(conn, entity_id: int) -> dict | None:
+    """The canonical entity of `entity_id`'s alias group, counting the whole group's resolutions."""
+    group = entity_group(conn, entity_id)
     row = conn.execute(
         "select e.id, e.tipo, e.nombre, e.valor_norm, "
         "(select count(distinct resolucion_id) from resolucion_entities "
-        " where entity_id = e.id) as resoluciones from entities e where e.id = ?",
-        (entity_id,),
+        f" where entity_id in ({_marks(group)})) as resoluciones from entities e where e.id = ?",
+        (*group, group[0]),
     ).fetchone()
-    return dict(row) if row else None
+    if row is None:
+        return None
+    entity = dict(row)
+    _attach_variants(conn, [entity])
+    return entity
 
 
 def entity_resolutions(conn, entity_id: int, limit: int = 50) -> list[dict]:
-    """Resolutions mentioning an entity, newest first, with the roles and a context snippet."""
+    """Resolutions mentioning an entity (under any of its alias forms), newest first, with the
+    roles and a context snippet."""
+    group = entity_group(conn, entity_id)
     rows = conn.execute(
         "select r.id, r.numero, r.fecha, r.departamento, r.tema, r.resumen, r.source_url, "
         "group_concat(distinct re.rol) as roles, max(re.contexto) as contexto "
         "from resolucion_entities re join resoluciones r on r.id = re.resolucion_id "
-        "where re.entity_id = ? group by r.id order by r.fecha desc, r.id desc limit ?",
-        (entity_id, limit),
+        f"where re.entity_id in ({_marks(group)}) "
+        "group by r.id order by r.fecha desc, r.id desc limit ?",
+        (*group, limit),
     )
     out = []
     for row in rows:
@@ -437,25 +544,65 @@ def entity_resolutions(conn, entity_id: int, limit: int = 50) -> list[dict]:
     return out
 
 
-def related_entities(conn, entity_id: int, limit: int = 20) -> list[dict]:
-    """Entities appearing in the same resolutions, most shared resolutions first.
+RELATED_MIN_SUPPORT = 2          # shared resolutions needed once the entity has enough of its own
+RELATED_SUPPORT_FROM = 4         # ... which is from this many resolutions on
 
-    A resolution's own numero/expediente (rol 'propio') and amounts (tipo 'monto') are not
-    reported as related. Ties go to the rarer entity, which is the more specific link.
+
+def related_entities(conn, entity_id: int, limit: int = 20,
+                     min_support: int | None = None) -> list[dict]:
+    """Entities that appear with this one more than chance would explain, strongest first.
+
+    For every other entity: compartidas = resolutions in common, resoluciones = its own total,
+    lift = P(both) / (P(a) * P(b)) = compartidas * N / (mine * resoluciones). A signer present
+    in most resolutions has lift close to 1 however many it shares; a supplier seen only next
+    to this entity has a high one. Ranking is by score = compartidas * ln(lift): strength of
+    the association times how often it was observed, so one chance co-mention does not outrank
+    a repeated link. Entities sharing fewer than `min_support` resolutions are left out
+    (default 2 once the entity has 4 or more resolutions, else 1), and so are those with
+    lift <= 1 (no more than chance).
+
+    Alias groups (entity_aliases) count as one entity on both sides. A resolution's own
+    numero/expediente (rol 'propio'), amounts (tipo 'monto') and internal tipos ('_...') are
+    never reported.
     """
+    group = entity_group(conn, entity_id)
+    total = conn.execute("select count(*) from resoluciones").fetchone()[0]
+    mine = conn.execute(
+        f"select count(distinct resolucion_id) from resolucion_entities where entity_id in ({_marks(group)})",
+        group,
+    ).fetchone()[0]
+    if not mine or not total:
+        return []
+    if min_support is None:
+        min_support = RELATED_MIN_SUPPORT if mine >= RELATED_SUPPORT_FROM else 1
     rows = conn.execute(
-        "with mine as (select distinct resolucion_id from resolucion_entities where entity_id = ?) "
-        "select e.id, e.tipo, e.nombre, e.valor_norm, "
-        "count(distinct b.resolucion_id) as compartidas, "
+        "with mine as (select distinct resolucion_id from resolucion_entities "
+        f"              where entity_id in ({_marks(group)})), "
+        "shared as (select coalesce(a.canonical_id, b.entity_id) as cid, "
+        "           count(distinct b.resolucion_id) as compartidas "
+        "           from mine join resolucion_entities b on b.resolucion_id = mine.resolucion_id "
+        "           left join entity_aliases a on a.entity_id = b.entity_id "
+        f"           where b.entity_id not in ({_marks(group)}) and b.rol <> 'propio' "
+        "           group by cid having count(distinct b.resolucion_id) >= ?) "
+        "select e.id, e.tipo, e.nombre, e.valor_norm, shared.compartidas, "
         "(select count(distinct resolucion_id) from resolucion_entities "
-        " where entity_id = e.id) as resoluciones "
-        "from mine join resolucion_entities b on b.resolucion_id = mine.resolucion_id "
-        "join entities e on e.id = b.entity_id "
-        "where b.entity_id <> ? and b.rol <> 'propio' and e.tipo <> 'monto' "
-        "group by e.id order by compartidas desc, resoluciones asc, e.id limit ?",
-        (entity_id, entity_id, limit),
-    )
-    return [dict(row) for row in rows]
+        " where entity_id = e.id or entity_id in "
+        " (select entity_id from entity_aliases where canonical_id = e.id)) as resoluciones "
+        "from shared join entities e on e.id = shared.cid "
+        "where e.tipo <> 'monto' and " + _VISIBLE.format(alias="e"),
+        (*group, *group, min_support),
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        lift = item["compartidas"] * total / (mine * item["resoluciones"])
+        if lift <= 1.0:
+            continue
+        item["lift"] = round(lift, 2)
+        item["score"] = round(item["compartidas"] * math.log(lift), 3)
+        out.append(item)
+    out.sort(key=lambda e: (-e["score"], -e["compartidas"], e["resoluciones"], e["id"]))
+    return out[:limit]
 
 
 ENTITY_WEIGHT = 0.6
@@ -608,7 +755,7 @@ def find_resolucion(conn, numero_or_id) -> dict | None:
 
 STATS_TABLES = (
     "raw_documents", "resoluciones", "chunks", "chunks_vec", "entities",
-    "resolucion_entities", "pipeline_runs",
+    "resolucion_entities", "entity_extractions", "entity_aliases", "pipeline_runs",
 )
 
 

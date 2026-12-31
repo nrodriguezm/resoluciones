@@ -6,6 +6,8 @@ JOB_MODULES = [
     "pipeline.jobs.crawl",      # reso crawl
     "pipeline.jobs.parse",      # reso parse
     "pipeline.jobs.entities",   # reso entities
+    "pipeline.jobs.aliases",    # reso aliases
+    "pipeline.jobs.facts",      # reso facts
     "pipeline.jobs.embed",      # reso embed
     "pipeline.jobs.search",     # reso search / entity / related / topics
     "pipeline.jobs.run_all",    # reso run

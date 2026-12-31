@@ -180,6 +180,9 @@ def _iso_date(year, month, day) -> str | None:
     return f"{y:04d}-{m:02d}-{d:02d}"
 
 
+_LABELS = r"(Resoluci.n\s+N|Nro\.? de Expediente|Fecha de Aprobaci.n|Tema\s*:|Resumen\s*:)"
+
+
 def _after_label(header: list[str], label_re: str, to_end: bool = False) -> str | None:
     """Text following a header label: the first non-empty chunk, or everything up to the body."""
     for i, line in enumerate(header):
@@ -190,13 +193,12 @@ def _after_label(header: list[str], label_re: str, to_end: bool = False) -> str 
         for nxt in header[i + 1:]:
             if not to_end and _squash(" ".join(parts)):
                 break
+            if re.match(_LABELS, nxt, re.IGNORECASE):
+                break    # the next label: this field is empty (seen as tema = 'Resumen:')
             parts.append(nxt)
         value = _squash(" ".join(parts)).strip(" |")
         return value or None
     return None
-
-
-_LABELS = r"(Resoluci.n\s+N|Nro\.? de Expediente|Fecha de Aprobaci.n|Tema\s*:|Resumen\s*:)"
 
 
 def _header_fields(header: list[str]) -> dict[str, str | None]:

@@ -1,4 +1,4 @@
-"""`reso run`: crawl -> parse -> entities -> embed, in order. Each stage is idempotent."""
+"""`reso run`: crawl -> parse -> entities -> aliases -> embed, in order. Each stage is idempotent."""
 
 
 def register(subparsers):
@@ -20,7 +20,7 @@ def run(args) -> int:
         crawl += ["--to", args.date_to]
     if args.limit:
         crawl += ["--limit", str(args.limit)]
-    stages = [crawl, ["parse"], ["entities"]]
+    stages = [crawl, ["parse"], ["entities"], ["aliases"]]
     if not args.skip_embed:
         stages.append(["embed"])
     for argv in stages:

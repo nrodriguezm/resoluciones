@@ -239,9 +239,8 @@ def _limit(value, default: int, maximum: int) -> int:
 def _merge_variants(pairs) -> list[tuple]:
     """Sum (label, count) pairs whose labels differ only in case/accents.
 
-    The source writes the same departamento both ways ('ASESORIA JURIDICA', 'ASESORÍA
-    JURÍDICA'); a breakdown that kept them apart would misreport the ranking. The most
-    frequent spelling is shown. Sorted by count, largest first.
+    The breakdowns are computed on the canonical columns (departamento_norm / tema_norm), so
+    the labels arrive merged already; this only guards and sorts (by count, largest first).
     """
     merged: dict = {}
     for label, n in pairs:
@@ -310,12 +309,16 @@ def _resolve_entity(conn, entity_id, name, tipo=None) -> dict:
         return entity
     if not name or not str(name).strip():
         raise ToolError("invalid_arguments", "give entity_id or name")
-    matches = [m for m in q.find_entities(conn, str(name), tipo=tipo, limit=15) if not m["tipo"].startswith("_")]
+    matches = q.find_entities(conn, str(name), tipo=tipo, limit=15)
     if not matches:
         raise ToolError("not_found", f"no entity matching {name!r}",
                         "try fewer words, or search_resoluciones in keyword mode for the name")
     wanted = q.norm(name)
-    exact = [m for m in matches if m["valor_norm"] == wanted or q.norm(m["nombre"]) == wanted]
+    exact = [
+        m for m in matches
+        if wanted in (m["valor_norm"], q.norm(m["nombre"]),
+                      *(q.norm(v["nombre"]) for v in m.get("variantes", [])))
+    ]
     if len(exact) == 1:
         return exact[0]
     if len(matches) == 1:
@@ -374,13 +377,13 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
                 {"value": value, "count": n}
                 for value, n in _merge_variants(
                     tuple(row) for row in conn.execute(
-                        "select departamento, count(*) from resoluciones group by 1"
+                        "select departamento_norm, count(*) from resoluciones group by 1"
                     )
                 )[:top_n]
             ],
-            "temas_total": conn.execute("select count(distinct tema) from resoluciones").fetchone()[0],
+            "temas_total": conn.execute("select count(distinct tema_norm) from resoluciones").fetchone()[0],
             "temas_top": grouped(
-                "select tema, count(*) from resoluciones group by 1 order by 2 desc limit ?", (top_n,)
+                "select tema_norm, count(*) from resoluciones group by 1 order by 2 desc limit ?", (top_n,)
             ),
             "entity_tipos": grouped(
                 "select tipo, count(*) from entities where tipo not like '\\_%' escape '\\' "
@@ -410,27 +413,40 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
 _schema_cache: dict = {}
 
 _TABLE_NOTES = {
-    "resoluciones": "one row per resolution. fecha is ISO yyyy-mm-dd (approval date). texto is the full body (long: select substr(texto,1,500) or use snippet()). resumen is the one-line official summary.",
+    "resoluciones": "one row per resolution. fecha is ISO yyyy-mm-dd (approval date). texto is the full body (long: select substr(texto,1,500) or use snippet()). resumen is the one-line official summary. departamento_norm / tema_norm are the canonical categories (use them to group and filter); departamento / tema keep the source spelling.",
     "resoluciones_fts": "FTS5 index over numero, resumen, tema, texto; rowid = resoluciones.id.",
-    "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form.",
+    "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents.",
+    "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
+    "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
+    "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
     "resolucion_entities": "which resolution mentions which entity, with rol and a contexto snippet. An entity can appear with several roles in one resolution: count(distinct resolucion_id).",
     "chunks": "text pieces of each resolution that were embedded (seq 0 = summary + opening).",
     "chunks_vec": "sqlite-vec table, rowid = chunks.id, column embedding float[384] cosine. Prefer search_resoluciones for semantic search.",
     "raw_documents": "everything discovered in the daily indexes, fetched or not (crawl bookkeeping).",
     "pipeline_runs": "job telemetry.",
+    "actos": "STRUCTURED FACTS, one row per resolution (rule-based, `reso facts`): tipo_acto (closed vocabulary: select tipo_acto, count(*) from actos group by 1), subtipo, etapa (proyecto_decreto | promulgacion | directa | delegada), resultado (no_hace_lugar, no_accede, deniega, parcial, hace_lugar, accede, revoca, deja_sin_efecto, prorroga, modifica, sanciona, autoriza, remite_junta, otros), monto + moneda, beneficiario_nombre / beneficiario_entity_id, caso_clave, confianza (alta | media | baja).",
+    "acto_urbanismo": "building-parameter details of actos with tipo_acto = 'excepcion_urbanistica': supera_altura (0/1), altura_reglamentaria_m, altura_propuesta_m, niveles, padrones, precio_compensatorio (UI), exoneracion_pct.",
+    "organos": "issuing office per numero suffix (actos.organo_emisor): 'INTENDENTE' for NNNN/YY, else the suffix code such as '1500'.",
+    "multas_transito": "one row per traffic fine printed in the bulk fine lists (matricula, articulo, descripcion, categoria, banda_velocidad, monto_ur). No offence date, place, name or C.I. exists in the source: the only date is the resolution's fecha.",
+    "multas_transito_docs": "per fine list: rows parsed vs table lines vs highest row number (completo = 1 when they agree).",
+    "facts_meta": "internal bookkeeping of the facts tier.",
 }
 
 _QUERY_NOTES = [
     "Dates: resoluciones.fecha is text yyyy-mm-dd. Year = substr(fecha,1,4). Ranges: fecha >= '2024-01-01' and fecha <= '2024-12-31'.",
-    "departamento and tema are the source's own categories, stored in capitals, sometimes with and sometimes without accents ('ASESORIA JURIDICA' and 'ASESORÍA JURÍDICA' both exist). Compare with reso_norm(departamento) = 'ASESORIA JURIDICA' (reso_norm uppercases and strips accents) or use the departamento/tema arguments of the other tools, which already ignore case and accents.",
+    "departamento and tema are the source's own categories and it spells them inconsistently ('ASESORIA JURIDICA' and 'ASESORÍA JURÍDICA', three spellings of reiteración de gasto). ALWAYS group and filter on departamento_norm / tema_norm: uppercase, no accents, near-duplicates merged (departamento_norm = 'ASESORIA JURIDICA', tema_norm = 'REITERACION DE GASTO'). The departamento/tema arguments of the other tools already resolve any spelling to the canonical value. reso_norm(text) uppercases and strips accents for anything else.",
     "Keyword search in SQL: select r.id, r.numero, r.fecha, snippet(resoluciones_fts, 3, '[', ']', ' … ', 24) from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match ? order by bm25(resoluciones_fts) limit 20. Never use LIKE over texto when MATCH can do it.",
     "FTS5 MATCH syntax: tokenizer unicode61 remove_diacritics, so case and accents do not matter ('exoneracion' finds 'Exoneración'). Words separated by spaces are AND-ed; OR and NOT must be uppercase; \"exact phrase\" in double quotes; prefix with * (exonera* finds exonerar, exoneración; there is no stemming, so use prefixes for plurals/conjugations); NEAR(altura excepcion, 15) for proximity; restrict to a column with resumen: term or {resumen tema}: term. Tokens with punctuation (925/26, 2026-0513-98-000166) must go inside double quotes.",
     "Counting by keyword: select count(*) from resoluciones_fts where resoluciones_fts match ?. With filters join resoluciones on rowid = id.",
-    "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'.",
-    "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' (e.g. '_meta') are internal markers: always exclude them (e.tipo not like '\\_%' escape '\\').",
+    "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. The same person or company can exist under several entities (short and full name, with and without S.A.): entity_aliases links them, so to count all resolutions of one use coalesce((select canonical_id from entity_aliases a where a.entity_id = e.id), e.id) as the grouping key, or the entity tools, which do it.",
+    "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' are reserved for internal use (none exist now).",
     "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
     "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
     "Counts are only as complete as the crawl: check resoluciones.fecha_min / fecha_max and by_year before stating that something covers 'the last N years'.",
+    "Counting acts ('how many exemptions / awards / appeals / height exceptions'): use the structured facts, not keyword counts. Views (not listed under tables): v_actos (actos + numero, fecha, departamento, tema, resumen, source_url), v_casos (one row per caso_clave), v_decretos, v_excepciones_urbanisticas, v_excepciones_altura (cases whose text says the regulatory height is exceeded), v_exoneraciones, v_adjudicaciones, v_recursos, v_multas (administrative fines), v_acceso_informacion. Example: select resultado, count(*) from v_recursos group by 1.",
+    "caso_clave groups the resolutions of one case: a decree project sent to the Junta Departamental and its later promulgation share it (same expediente), so count(distinct caso_clave) or the v_casos / v_excepciones_* views count each case once; count(*) over actos would count it twice. etapa_alcanzada = 'proyecto_decreto' means not yet promulgated within the crawled dates.",
+    "actos is rule-based: tipo_acto = 'otros' and confianza <> 'alta' mark what the rules could not settle; resultado reflects the main verb of the summary. State the crawled date range with any count.",
+    "Traffic fines by plate: select * from v_multas_por_matricula where matricula = 'ABC1234' (uppercase, no spaces or dashes) returns every fine row with numero, fecha_resolucion and source_url. Rankings: v_multas_ranking_anual, v_multas_ranking_mensual, v_multas_totales, v_multas_por_tipo (by categoria and articulo), v_multas_top_matriculas. Their dates are the date the list was approved (fecha_resolucion), never the date of the offence, which the source does not publish; monto_ur is null for unpaid-patente rows (categoria 'patente_deuda'). Never join plates to person names or C.I.",
     "Always cite resolutions by numero and fecha, and give source_url when showing one.",
     "sql_query limits: one read-only statement, about 10 s, 200 rows by default, cells cut at 2000 chars. Aggregate in SQL instead of fetching rows to count them.",
 ]
@@ -530,7 +546,7 @@ def _knn_candidates(conn, blob: bytes, where: str, params: list, min_similarity:
         return []
     rows = conn.execute(
         "with knn as (select rowid, distance from chunks_vec where embedding match ? and k = ?) "
-        "select r.id as id, r.fecha as fecha, r.departamento as departamento, r.tema as tema, "
+        "select r.id as id, r.fecha as fecha, r.departamento_norm as departamento, r.tema_norm as tema, "
         "r.numero as numero, r.resumen as resumen, 1.0 - knn.distance as sim, "
         + (f"({where})" if where else "1") + " as pass "
         "from knn join chunks c on c.id = knn.rowid join resoluciones r on r.id = c.resolucion_id "
@@ -560,7 +576,7 @@ def _semantic_count(conn, query, where, params, min_similarity, top_n, embedder)
     else:
         rows = conn.execute(
             "select id, fecha, departamento, tema, numero, resumen, 1.0 - d as sim from ("
-            " select r.id as id, r.fecha as fecha, r.departamento as departamento, r.tema as tema,"
+            " select r.id as id, r.fecha as fecha, r.departamento_norm as departamento, r.tema_norm as tema,"
             " r.numero as numero, r.resumen as resumen,"
             " min(vec_distance_cosine(v.embedding, ?)) as d"
             " from chunks c join chunks_vec v on v.rowid = c.id"
@@ -657,7 +673,7 @@ def count_resoluciones(query: str = "", mode: str = "keyword", match: str = "all
         cond = ("where " + " and ".join(clauses)) if clauses else ""
         try:
             rows = conn.execute(
-                "select substr(r.fecha, 1, 4), r.departamento, r.tema, count(*) "
+                "select substr(r.fecha, 1, 4), r.departamento_norm, r.tema_norm, count(*) "
                 f"from resoluciones r {cond} group by 1, 2, 3",
                 args,
             ).fetchall()
@@ -738,8 +754,7 @@ def find_entities(text: str, tipo: str | None = None, limit: int = 20, *, db_pat
         raise ToolError("invalid_arguments", "text is required")
     conn = connect_ro(db_path)
     try:
-        rows = q.find_entities(conn, str(text), tipo=tipo or None, limit=limit + 5)
-        rows = [row for row in rows if not row["tipo"].startswith("_")][:limit]
+        rows = q.find_entities(conn, str(text), tipo=tipo or None, limit=limit)
         return {"text": text, "tipo": tipo or None, "count": len(rows), "entities": rows}
     finally:
         conn.close()
@@ -768,8 +783,7 @@ def related_entities(entity_id: int | None = None, name: str | None = None,
     conn = connect_ro(db_path)
     try:
         entity = _resolve_entity(conn, entity_id, name)
-        rows = q.related_entities(conn, entity["id"], limit=limit + 5)
-        rows = [row for row in rows if not row["tipo"].startswith("_")][:limit]
+        rows = q.related_entities(conn, entity["id"], limit=limit)
         return {"entity": entity, "count": len(rows), "related": rows}
     finally:
         conn.close()
@@ -932,8 +946,10 @@ TOOLS: list[Tool] = [
         "find_entities",
         "Look up entities (people, companies, municipal offices, expedientes, cited resolutions, "
         "norms, CI, RUT, padrones, vehicle plates, amounts, tenders) whose name contains every word "
-        "of `text`, ignoring case and accents, with how many resolutions mention each. Returns "
-        "entity ids for entity_resolutions / related_entities.",
+        "of `text`, ignoring case and accents, with how many resolutions mention each. Known "
+        "variants of one person or company (short/full name, with/without legal suffix) come back "
+        "as ONE row with the other forms under `variantes` and the resolutions of all of them "
+        "counted. Returns entity ids for entity_resolutions / related_entities.",
         _obj(
             {
                 "text": {"type": "string", "description": "Name or part of it, e.g. 'constructora del sur', '2026-1071-98-000293', 'ley 19889'."},
@@ -957,8 +973,11 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "related_entities",
-        "Entities that appear in the same resolutions as a given entity, most shared resolutions "
-        "first (`compartidas` = resolutions in common, `resoluciones` = that entity's total). "
+        "Entities that appear in the same resolutions as a given entity more than chance explains, "
+        "strongest association first (`compartidas` = resolutions in common, `resoluciones` = that "
+        "entity's total, `lift` = how many times more often they appear together than if they were "
+        "independent, `score` = compartidas * ln(lift), the ranking key). Officials who sign most "
+        "resolutions therefore do not show up as related to everything. "
         "Use it to explore who/what is connected to a person, company or expediente.",
         _obj(
             {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME,

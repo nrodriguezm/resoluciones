@@ -273,3 +273,82 @@ call_tool("count_resoluciones", {"query": "licitación adjudic*", "match": "raw"
 ```
 
 `call_tool` validates the arguments against the schema, never raises, and adds `elapsed_ms`.
+
+## Structured facts
+
+`uv run reso facts` (rule-based, no model; `--limit N`, `--rebuild`) classifies every resolution
+and stores what it *is*, so counts do not depend on keyword luck. It runs after `reso entities`
+in the crawl loop and only reprocesses resolutions that are new, re-parsed, or classified by an
+older rule version.
+
+| Table | One row per | Main columns |
+|---|---|---|
+| `actos` | resolution | `organo_emisor`, `tipo_acto`, `subtipo`, `etapa`, `resultado`, `decreto_numero`, `resolucion_origen`, `monto`, `moneda`, `beneficiario_nombre`, `beneficiario_entity_id`, `n_personas`, `caso_clave`, `confianza`, `reglas` |
+| `acto_urbanismo` | building-parameter act | `tipo_modificacion`, `supera_altura`, `altura_reglamentaria_m`, `altura_propuesta_m`, `niveles`, `padrones`, `precio_compensatorio` (UI), `exoneracion_pct` |
+| `organos` | issuing office | `codigo` (`INTENDENTE` or the numero suffix), `nombre` |
+| `multas_transito` | traffic fine printed in a bulk list | `matricula`, `articulo`, `descripcion`, `categoria`, `banda_velocidad`, `monto_ur`, `descargos` |
+| `multas_transito_docs` | bulk fine list | `filas`, `lineas_tabla`, `fila_max`, `completo` |
+
+- `etapa`: `proyecto_decreto` (sent to the Junta Departamental), `promulgacion` (the decree came
+  back and is enacted), `directa` (the Intendente decides), `delegada` (an office decides).
+- `resultado`: `no_hace_lugar`, `no_accede`, `deniega`, `parcial`, `hace_lugar`, `accede`, `revoca`,
+  `deja_sin_efecto`, `prorroga`, `modifica`, `sanciona`, `autoriza`, `remite_junta`, `otros`.
+- `caso_clave` is the expediente (`EXP:...`; else `DEC:` decree number, else `RES:` numero). A decree
+  project and its promulgation share it, so **count cases, not rows**: `count(distinct caso_clave)`
+  or the `v_casos` / `v_excepciones_*` views. An expediente can also hold another kind of act
+  (typically the later "reiteración de gasto"), so filter by `tipo_acto` first.
+- `confianza` is `baja` for `tipo_acto = 'otros'` and `media` when only the tema or no clear verb
+  decided. `reglas` says which rules fired.
+
+Views: `v_actos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`,
+`v_exoneraciones`, `v_adjudicaciones`, `v_recursos`, `v_multas` (administrative fines),
+`v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
+`v_multas_ranking_mensual`, `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`.
+
+### 12. Facts: what kinds of acts are there
+
+```bash
+uv run reso sql "select tipo_acto, count(*) n, count(distinct caso_clave) casos
+                 from actos group by 1 order by n desc"
+```
+
+### 13. Facts: buildings allowed above the regulatory height, each case once
+
+```bash
+uv run reso sql "select anio, etapa_alcanzada, resultado, altura_reglamentaria_m, altura_propuesta_m,
+                        padrones, numero_proyecto, numero_promulgacion, numero_directa
+                 from v_excepciones_altura order by fecha_inicio"
+```
+
+`etapa_alcanzada = 'proyecto_decreto'` is a request still at the Junta (not yet an authorization);
+`promulgacion` and `directa` are granted. Heights are null when the text does not state them.
+
+### 14. Facts: outcomes of appeals, exemptions and awards
+
+```bash
+uv run reso sql "select subtipo, resultado, count(*) n from v_recursos group by 1, 2 order by n desc"
+uv run reso sql "select subtipo, resultado, count(*) n from v_exoneraciones group by 1, 2 order by n desc"
+uv run reso sql "select beneficiario_nombre, count(*) n, sum(monto) total, moneda
+                 from v_adjudicaciones where resultado = 'autoriza' group by 1, 4 order by n desc limit 10"
+```
+
+### 15. Traffic fines: one plate, and the rankings
+
+```bash
+uv run reso sql "select numero, fecha_resolucion, articulo, descripcion, monto_ur, source_url
+                 from v_multas_por_matricula where matricula = 'ABC1234'"
+uv run reso sql "select * from v_multas_totales"
+uv run reso sql "select * from v_multas_ranking_anual order by anio_resolucion, puesto"
+uv run reso sql "select categoria, articulo, descripcion, n_multas, total_ur from v_multas_por_tipo
+                 order by n_multas desc limit 15"
+uv run reso sql "select matricula, n_multas, total_ur, n_resoluciones from v_multas_top_matriculas limit 20"
+```
+
+What these lists are: the fines an office confirmed in bulk on one day. Each row has a plate, the
+article, a description and the amount in UR. They carry **no offence date, time or place, and no
+name or C.I.**; `fecha_resolucion`, `anio_resolucion` and `mes_resolucion` are the day the list was
+approved. `monto_ur` is null for `patente_deuda` rows (25% of the annual patente, not printed).
+`categoria` is a closed vocabulary derived from the description; `banda_velocidad` is filled for
+speeding (`hasta_20`, `21_a_30`, `31_a_doble`, `doble_o_mas`). Plates are never joined to people.
+`select * from multas_transito_docs where completo = 0` lists any document whose table was not
+parsed in full.

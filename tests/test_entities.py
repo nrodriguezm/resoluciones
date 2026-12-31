@@ -363,11 +363,14 @@ def test_job_extracts_links_and_is_idempotent(conn):
     assert nombre.fetchone()[0] == "Brunilda Ayçaguer"
     assert {r[0] for r in conn.execute("select distinct extractor from resolucion_entities")} == {"rules-v1"}
 
-    # the resolution without mentions is marked, so nothing is pending on the next run
-    marker = conn.execute(
-        "select count(*) from resolucion_entities re join entities e on e.id = re.entity_id "
-        "where e.tipo = ?", (job.MARKER_TIPO,)).fetchone()[0]
-    assert marker == 1
+    # every resolution is tracked, the one without mentions too, so nothing is pending next run
+    tracked = conn.execute(
+        "select resolucion_id, mentions from entity_extractions where extractor = 'rules-v1' "
+        "order by resolucion_id").fetchall()
+    assert [r["resolucion_id"] for r in tracked] == [1, 2, 3, 4] and tracked[3]["mentions"] == 0
+    assert sum(r["mentions"] for r in tracked) == counts[1]
+    assert conn.execute("select count(*) from entities where tipo like '\\_%' escape '\\'").fetchone()[0] == 0
+    assert conn.execute("select count(*) from entities where nombre_norm is null").fetchone()[0] == 0
     second = job.run_entities(conn)
     assert second["resolutions"] == 0 and second["mentions"] == 0
     assert _counts(conn) == counts

@@ -32,7 +32,13 @@ create table if not exists resoluciones (
   firmante      text,
   source_url    text,
   payload_hash  text,             -- hash of the raw payload this row was parsed from
-  parsed_at     text not null default (datetime('now'))
+  parsed_at     text not null default (datetime('now')),
+  -- Canonical categories (pipeline/config/category_aliases.py): uppercase, no accents, reviewed
+  -- aliases merged. Group and filter on these; departamento / tema keep the source spelling.
+  -- Databases created before these columns get them from pipeline/db.py (alter table), which
+  -- also creates the indexes over them.
+  departamento_norm text,
+  tema_norm     text
 );
 create index if not exists resoluciones_fecha on resoluciones(fecha);
 create index if not exists resoluciones_depto_tema_fecha on resoluciones(departamento, tema, fecha);
@@ -72,7 +78,7 @@ create table if not exists chunks (
 
 -- Entities mentioned in resolutions. (tipo, valor_norm) identifies an entity.
 -- tipo: persona | organizacion | unidad | expediente | resolucion | norma | ci | rut | padron | matricula
---       | monto | licitacion. Tipos starting with '_' are internal markers (e.g. '_meta'); skip them in queries.
+--       | monto | licitacion. Tipos starting with '_' are reserved for internal use and never shown.
 -- rol:  propio (the resolution's own numero/expediente) | cita | funcionario | ciudadano | pasante | firmante
 --       | nomina | proveedor | '' (unknown)
 create table if not exists entities (
@@ -80,6 +86,9 @@ create table if not exists entities (
   tipo        text not null,
   valor_norm  text not null,      -- normalized key: uppercase, no accents, canonical punctuation
   nombre      text not null,      -- display form as first seen
+  nombre_norm text,               -- normalize.norm(nombre): the display name can differ from the key
+                                  -- (aliases such as UDELAR, 'RUT n (Org Name)'), so it is searchable too.
+                                  -- Indexed with valor_norm in entities_fts (trigram), see pipeline/db.py
   unique (tipo, valor_norm)
 );
 create table if not exists resolucion_entities (
@@ -92,6 +101,28 @@ create table if not exists resolucion_entities (
 );
 create index if not exists resolucion_entities_entity on resolucion_entities(entity_id);
 create index if not exists resolucion_entities_rol on resolucion_entities(rol, entity_id, resolucion_id);
+
+-- Which resolutions an extractor has processed, including those where it found nothing.
+-- A resolution is pending for an extractor while it has no row here or its payload_hash differs
+-- from resoluciones.payload_hash (the document changed since the extraction).
+create table if not exists entity_extractions (
+  resolucion_id integer not null references resoluciones(id) on delete cascade,
+  extractor     text not null,
+  extracted_at  text not null default (datetime('now')),
+  mentions      integer not null default 0,
+  payload_hash  text,
+  primary key (resolucion_id, extractor)
+);
+
+-- Variants of one person or organization (`reso aliases`). One row per non-canonical entity;
+-- an entity without a row is its own canonical. method: 'ci' | 'rut' | 'firmante' | 'sufijo'.
+create table if not exists entity_aliases (
+  entity_id    integer primary key references entities(id) on delete cascade,
+  canonical_id integer not null references entities(id) on delete cascade,
+  method       text not null,
+  evidence     text
+);
+create index if not exists entity_aliases_canonical on entity_aliases(canonical_id);
 
 -- Telemetry: every job run writes a row.
 create table if not exists pipeline_runs (
