@@ -13,6 +13,14 @@ The table starts after the header line and ends at the next numeral of the RESUE
 Many rows arrive as UTF-8 bytes inside an ISO-8859-1 page ('mÃ¡ximas'); they are repaired per run of
 broken characters, so a row that mixes both encodings is fixed too.
 
+Defects of the source that are recovered (the row is kept and flagged `dudosa`): the row number
+printed without its dot ('1031 SAA 1234 ART. ...'), the row number missing ('. SAA 1234 ART. ...',
+taken from the position in the table), the UR glued to the text and the UR missing.
+
+`regimen` separates the two legal bases that share these lists: 'transito' (the traffic ordinance,
+amount in UR) and 'sucive_patente' (Art 7007, circulating with unpaid patente: a fine of 25% of the
+annual patente under the Texto Ordenado del SUCIVE, no UR amount printed).
+
 Pure functions, no database access. See docs/catalog/traffic-fines-study.md.
 """
 from __future__ import annotations
@@ -22,11 +30,13 @@ from dataclasses import dataclass, field
 
 from pipeline.transforms.entity_extractor import norm_matricula, norm_text
 
-PARSER = "multas-v1"
+PARSER = "multas-v2"
 
 _HEADER_RE = re.compile(r"^\s*Matr[ií]cula\s+Art[ií]culo\b.*$", re.I | re.M)
 _END_RE = re.compile(r"^\s*\d{1,2}\s*[º°o]?\s*\.\s*-")              # '2.- Notifíquese ...'
 _ROW_START_RE = re.compile(r"^\s*(?P<fila>\d{1,6})\s*\.(?!\s*-)\s*(?P<rest>\S.*)$")
+_ROW_NO_DOT_RE = re.compile(r"^\s*(?P<fila>\d{1,6})\s+(?P<rest>[A-Za-z].*)$")     # '1031 SAA 1234 ART. ...'
+_ROW_NO_NUMBER_RE = re.compile(r"^\s*\.\s*(?P<rest>\S.*)$")                        # '. SAA 1234 ART. ...'
 # plate, then 'ART. 13.3.A:' / 'Art 7007:' (a dash may glue the plate to it)
 _HEAD_RE = re.compile(
     r"^(?P<plate>.+?)\s*-?\s*(?i:art)\.?\s*(?P<art>[\w./]*\w)\s*:\s*(?P<tail>.*)$"
@@ -41,6 +51,10 @@ _TOTAL_RE = re.compile(r"(?i)\btotal(?:\s+de)?(?:\s+(?:multas|infracciones|regis
 _MOJIBAKE_RE = re.compile(r"[\u00c2-\u00f4][\u0080-\u00bf\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192"
                           r"\u02c6\u02dc\u2013\u2014\u2018-\u201e\u2020-\u2022\u2026\u2030\u2039\u203a"
                           r"\u20ac\u2122]{1,3}")
+# Half-converted pairs: the accented letter already right, followed by the second byte of its UTF-8
+# form ('má¡ximas', 'señ±ales').
+_HALF_RE = re.compile("|".join(
+    f"(?<={ch}){re.escape(ch.encode('utf-8')[1:].decode('latin-1'))}" for ch in "áéíóúñ"))
 
 
 def _to_bytes(text: str) -> bytes:
@@ -70,7 +84,10 @@ def repair_encoding(text: str) -> tuple[str, bool]:
         changed = True
         return good
 
-    return _MOJIBAKE_RE.sub(fix, text), changed
+    text = _MOJIBAKE_RE.sub(fix, text)
+    if _HALF_RE.search(text):
+        text, changed = _HALF_RE.sub("", text), True
+    return text, changed
 
 
 # Closed vocabulary. First match wins; tested on the normalized, repaired description.
@@ -81,20 +98,30 @@ _CATEGORIAS = [
     ("exceso_velocidad", re.compile(r"VELOCIDAD")),
     ("luz_roja", re.compile(r"SENALES LUMINOSAS")),
     ("zona_exclusion", re.compile(r"ZONA DE EXCLUSION|CIRC PROHIB")),
-    ("estacionamiento", re.compile(r"\bESTACION|\bEST\b|GARAJE")),
+    ("estacionamiento", re.compile(r"(?<!FRENO DE )\bESTACION|\bESTAC\b|\bEST\b|GARAJE|CONTENEDOR")),
     ("licencia", re.compile(r"LICENCIA")),
     ("documentacion", re.compile(r"DOCUMENTACION|INSPECCION TECNICA")),
     ("celular", re.compile(r"CELULAR")),
     ("cinturon_casco", re.compile(r"CASCO|CINTURON|RETENCION INFANTIL|ASIENTO DELANTERO|CHALECO|ACOMPANANTE")),
-    ("matricula", re.compile(r"PLACA")),
+    ("matricula", re.compile(r"PLACA|MATRICULAS? NO VIGENTE")),
     ("luces_equipamiento", re.compile(
-        r"\bLUZ|LUCES|FAROS|LAMPARAS|ESPEJO|SILENCIADOR|ESCAPE|CUBIERTAS|FRENOS|LETREROS|SENALAR INCORRECTAMENTE")),
+        r"\bLUZ|LUCES|FAROS|LAMPARAS|ESPEJO|SILENCIADOR|ESCAPE|CUBIERTAS|FRENOS?\b|LETREROS|SENALAR INCORRECTAMENTE"
+        r"|\bCARECER DE\b|PARA ?GOLPE|PARABRISAS|MALETIN|CONTAMINANTES|SALIENTE")),
     ("senalizacion_maniobras", re.compile(
-        r"SENALAMIENTO|CARTEL|PREFERENCIA|CONTRAMANO|GIRO|MARCHA|ADELANTAR|DISTANCIA")),
+        r"SENALAMIENTO|CARTEL|PREFERENCIA|CONTRAMANO|GIRO|MARCHA|ADELANTAR|DISTANCIA"
+        r"|\bSENDAS?\b|ROTONDA|CICLOVIA|PASO A NIVEL|MOVIMIENTO EN FORMA INSEGURA")),
     ("conducta", re.compile(r"IMPRUDENCIA|SIN CUIDADO|PERSONAL INSPECTIVO|DESOBEDIENCIA")),
     ("abandono_obstruccion", re.compile(r"ABANDONADO|OBSTACULICEN|GUINCHADO|ACERAS|BASURA")),
 ]
 CATEGORIAS = tuple(name for name, _ in _CATEGORIAS) + ("otros",)
+# Used only when the description matches nothing (a typo in the source: 'Superar las máximas
+# permitidas', 'documentacióin'): the article decides. Prefix match on the printed article.
+_ARTICULO_CATEGORIA = [
+    ("7007", "patente_deuda"), ("13.3.", "exceso_velocidad"), ("15.4", "luz_roja"),
+    ("18.", "estacionamiento"), ("3.1.", "licencia"), ("4.1.", "documentacion"),
+]
+_ARTICULO_BANDA = {"13.3.A": "hasta_20", "13.3.B": "21_a_30", "13.3.C": "31_a_doble", "13.3.D": "doble_o_mas"}
+REGIMENES = ("transito", "sucive_patente")
 _BANDAS = [
     ("hasta_20", re.compile(r"HASTA 20")),
     ("21_a_30", re.compile(r"ENTRE 21 Y 30")),
@@ -103,23 +130,36 @@ _BANDAS = [
 ]
 
 
-def categoria(descripcion: str | None) -> str:
+def categoria(descripcion: str | None, articulo: str | None = None) -> str:
     text = norm_text(descripcion or "")
     for name, pattern in _CATEGORIAS:
         if pattern.search(text):
             return name
+    art = (articulo or "").upper()
+    for prefix, name in _ARTICULO_CATEGORIA:
+        if art and (art == prefix or (prefix.endswith(".") and art.startswith(prefix))):
+            return name
     return "otros"
 
 
-def banda_velocidad(descripcion: str | None) -> str | None:
-    """Speed band of a speeding fine, as the description states it (km/h over the limit)."""
+def banda_velocidad(descripcion: str | None, articulo: str | None = None) -> str | None:
+    """Speed band of a speeding fine, as the description states it (km/h over the limit).
+
+    When the description is damaged, the article gives it (13.3.A to 13.3.D are the four bands).
+    """
     text = norm_text(descripcion or "")
-    if "VELOCIDAD" not in text:
-        return None
-    for name, pattern in _BANDAS:
-        if pattern.search(text):
-            return name
+    if "VELOCIDAD" in text:
+        for name, pattern in _BANDAS:
+            if pattern.search(text):
+                return name
+    if "VELOCIDAD" in text or categoria(descripcion, articulo) == "exceso_velocidad":
+        return _ARTICULO_BANDA.get((articulo or "").upper())
     return None
+
+
+def regimen(categoria_: str) -> str:
+    """Legal base of the row: the traffic ordinance, or the SUCIVE fine for unpaid patente."""
+    return "sucive_patente" if categoria_ == "patente_deuda" else "transito"
 
 
 def plate_shape(matricula: str) -> str:
@@ -150,6 +190,7 @@ class MultaRow:
     reparada: bool
     dudosa: bool
     raw_line: str
+    regimen: str = "transito"
 
 
 @dataclass
@@ -178,7 +219,10 @@ class MultasDoc:
 
     @property
     def completo(self) -> bool:
-        """Every line of the table became a row, numbering has no gaps, and any stated total matches."""
+        """Every line of the table became a row, numbering has no gaps, and any stated total matches.
+
+        Rows recovered from a defect of the source count as rows; `filas_dudosas` says how many.
+        """
         return (
             self.filas > 0
             and self.filas == self.lineas_tabla
@@ -188,12 +232,28 @@ class MultasDoc:
         )
 
 
-def parse_row(line: str, *, has_descargos: bool | None = None) -> MultaRow | None:
-    """One table line -> MultaRow, or None when the line is not a fine row."""
+def parse_row(line: str, *, has_descargos: bool | None = None, fila_esperada: int | None = None) -> MultaRow | None:
+    """One table line -> MultaRow, or None when the line is not a fine row.
+
+    `fila_esperada` is the row number the table position calls for. It is needed to accept a line
+    whose number is missing, and it must agree with a number printed without its dot.
+    """
     fixed, reparada = repair_encoding(line)
+    dudosa = False
     start = _ROW_START_RE.match(fixed)
+    fila = int(start.group("fila")) if start else None
     if not start:
-        return None
+        start = _ROW_NO_DOT_RE.match(fixed)
+        if start:
+            fila = int(start.group("fila"))
+            if fila_esperada is not None and fila != fila_esperada:
+                return None
+        elif fila_esperada is not None:
+            start = _ROW_NO_NUMBER_RE.match(fixed)
+            fila = fila_esperada
+        if not start:
+            return None
+        dudosa = True
     head = _HEAD_RE.match(start.group("rest"))
     if not head:
         return None
@@ -202,7 +262,6 @@ def parse_row(line: str, *, has_descargos: bool | None = None) -> MultaRow | Non
     if not matricula or len(matricula) > 10:
         return None
     tail = head.group("tail")
-    dudosa = False
     descargos = None
     order = (_TAIL_DASH_RE, _TAIL_SPACE_RE) if has_descargos in (True, None) and tail.rstrip().endswith(
         ("No", "Sí", "Si", "SI", "NO", "-")) else (_TAIL_SPACE_RE, _TAIL_DASH_RE)
@@ -216,17 +275,20 @@ def parse_row(line: str, *, has_descargos: bool | None = None) -> MultaRow | Non
         dudosa = True
     if match is None:
         desc, ur = tail.strip(), None            # keep the plate even when the tail is unreadable
+        dudosa = True                            # (in the UR layouts this is a row printed without its UR)
     else:
         desc, ur = match.group("desc").strip(), _ur(match.group("ur"))
         if match.re is _TAIL_DASH_RE:
             descargos = match.group("desc2") or None
     desc = re.sub(r"\bIugar\b", "lugar", desc).strip(" -")    # typing noise in the source: capital I for l
+    articulo = head.group("art").upper()
+    cat = categoria(desc, articulo)
     return MultaRow(
-        fila=int(start.group("fila")), matricula=matricula, matricula_raw=plate_raw,
-        forma=plate_shape(matricula), articulo=head.group("art").upper(),
-        descripcion=desc, categoria=categoria(desc), banda_velocidad=banda_velocidad(desc),
+        fila=fila, matricula=matricula, matricula_raw=plate_raw,
+        forma=plate_shape(matricula), articulo=articulo,
+        descripcion=desc, categoria=cat, banda_velocidad=banda_velocidad(desc, articulo),
         monto_ur=ur, descargos=descargos,
-        reparada=reparada, dudosa=dudosa, raw_line=line,
+        reparada=reparada, dudosa=dudosa, raw_line=line, regimen=regimen(cat),
     )
 
 
@@ -250,7 +312,7 @@ def parse_multas(texto: str, resumen: str | None = None) -> MultasDoc | None:
         if _END_RE.match(line):
             break
         doc.lineas_tabla += 1
-        row = parse_row(line, has_descargos=has_descargos)
+        row = parse_row(line, has_descargos=has_descargos, fila_esperada=(doc.fila_max or 0) + 1)
         if row is None:
             doc.lineas_no_fila += 1
             doc.unparsed.append(line)
@@ -264,7 +326,6 @@ def parse_multas(texto: str, resumen: str | None = None) -> MultasDoc | None:
             doc.filas_duplicadas += 1
             continue
         seen.add(row.fila)
+        doc.fila_max = max(doc.fila_max or 0, row.fila)
         doc.rows.append(row)
-    if seen:
-        doc.fila_max = max(seen)
     return doc

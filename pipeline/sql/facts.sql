@@ -4,6 +4,7 @@
 -- Everything here can be rebuilt from `resoluciones` with `reso facts --rebuild`.
 -- Only 'create ... if not exists' statements: db.connect() runs this file on every connection.
 -- After editing a view, `reso facts` notices the change and recreates the v_ views.
+-- A column added to a table here also needs its guarded `alter table` in facts.ensure_schema (_ADDED_COLUMNS).
 
 -- Issuing offices: 'INTENDENTE' or the last block of a delegated numero ('1794/26/1000' -> '1000').
 create table if not exists organos (
@@ -49,13 +50,16 @@ create table if not exists acto_urbanismo (
   resolucion_id          integer primary key references actos(resolucion_id) on delete cascade,
   tipo_modificacion      text,      -- modificacion_cualificada | modificacion_simple | tolerancia | implantacion | otros
   altura_reglamentaria_m real,
-  altura_propuesta_m     real,      -- highest "alcanzando ... metros" / "altura máxima de" figure in the text
+  altura_propuesta_m     real,      -- highest "alcanzando ... metros" / "altura máxima de +N" figure in the text
   niveles                integer,
-  supera_altura          integer not null default 0,   -- 1 when the text says the height limit is exceeded
+  supera_altura          integer not null default 0,   -- 1 when the act lets a building go above the zone's height limit
   padrones               text,      -- comma separated, digits only
   precio_compensatorio   real,      -- Unidades Indexadas (UI)
   exoneracion_pct        real,      -- % of the precio compensatorio that is waived, when stated
-  notes                  text       -- other departures seen: estacionamiento, retiro, FOS, acordamiento ...
+  notes                  text,      -- other departures seen: estacionamiento, retiro, FOS, acordamiento ...
+  regimen_altura         text       -- only when supera_altura = 1: 'apartamiento' (a departure from the rules: modificación
+                                    -- cualificada / simple, tolerancia) | 'decreto_37912' (Alturas en Avenidas: extra height
+                                    -- the decree allows against payment, no departure declared)
 );
 
 -- One row per fine line of the bulk traffic-fine resolutions (tipo_acto = 'multas_transito_lote').
@@ -73,6 +77,8 @@ create table if not exists multas_transito (
   descargos     text,               -- 'No' / 'Sí', only where the table has that column (/1500)
   reparada      integer not null default 0,   -- 1 = the row had UTF-8 bytes read as Latin-1 and was repaired
   raw_line      text not null,      -- the line as stored in resoluciones.texto
+  regimen       text,               -- 'transito' (traffic ordinance, UR) | 'sucive_patente' (Art 7007: fine of 25% of the patente for circulating with unpaid patente)
+  dudosa        integer not null default 0,   -- 1 = recovered from a defect of the source (row number or UR missing or glued): check raw_line
   primary key (resolucion_id, fila)
 );
 create index if not exists multas_transito_matricula on multas_transito(matricula);
@@ -88,8 +94,8 @@ create table if not exists multas_transito_docs (
   fila_max        integer,          -- highest row number printed
   filas_duplicadas integer not null default 0,  -- lines whose row number was already used (kept out)
   lineas_no_fila  integer not null default 0,   -- lines in the table area that are not a fine row
-  filas_reparadas integer not null default 0,   -- rows whose encoding was repaired
-  filas_dudosas   integer not null default 0,   -- rows parsed by a fallback pattern (check raw_line)
+  filas_reparadas integer not null default 0,   -- rows with accented letters that came as UTF-8 bytes and were re-decoded (routine, not an error)
+  filas_dudosas   integer not null default 0,   -- rows recovered from a defect of the source (multas_transito.dudosa = 1)
   total_declarado integer,          -- total stated by the document, when it states one
   completo        integer not null, -- 1 when filas = lineas_tabla = fila_max (and = total_declarado if stated)
   extractor       text not null
@@ -157,7 +163,7 @@ with x as (
   select a.caso_clave, a.resolucion_id, a.etapa, a.resultado, a.subtipo, a.decreto_numero,
          r.numero, r.fecha, r.resumen,
          u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
-         u.supera_altura, u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes,
+         u.supera_altura, u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
          row_number() over (partition by a.caso_clave order by r.fecha, r.id) as rn_first
   from actos a
@@ -189,23 +195,36 @@ select caso_clave,
        max(case when etapa = 'promulgacion' then numero end) as numero_promulgacion,
        max(case when etapa in ('directa', 'delegada') then numero end) as numero_directa,
        count(*) as n_resoluciones,
-       max(case when rn_first = 1 then resumen end) as resumen
+       max(case when rn_first = 1 then resumen end) as resumen,
+       max(regimen_altura) as regimen_altura     -- 'apartamiento' | 'decreto_37912' (wins when both appear) | null
 from x
 group by caso_clave;
 
--- The owner's headline question: cases where the height limit is exceeded.
+-- The owner's headline question: cases where a building is allowed above the zone's height limit.
+-- Counts a case when any of its resolutions (a) says so in its summary, VISTO or operative part ("exceder / superar la
+-- altura", "sobre la altura máxima", "sobre el nivel de gálibo", a level added above the acordamiento), (b) gives a
+-- measured excess or a proposed height above the regulatory one anywhere in its text, or (c) authorises a building
+-- under Decreto 37.912 (Alturas en Avenidas). regimen_altura tells (a)/(b) = 'apartamiento' from (c) = 'decreto_37912':
+-- only the first are exceptions in the legal sense, the second is extra height the decree itself allows for a price.
 -- Granted and in force = etapa_alcanzada in ('promulgacion','directa','delegada') and resultado = 'autoriza'.
 -- etapa_alcanzada = 'proyecto_decreto' means the request is still at the Junta (or its promulgation is not crawled yet).
+-- Not counted: heights only discussed in the reports of an impact study (tipo_acto = 'urbanismo_otros').
 create view if not exists v_excepciones_altura as
 select * from v_excepciones_urbanisticas where supera_altura = 1;
 
--- Tax and fee exemptions, one row per case.
+-- Exemptions from TRIBUTES (taxes and tasas), one row per case: contribución inmobiliaria, patente, espectáculos
+-- públicos, baldíos, tasas and tarifas, and the exemptions whose summary does not name the tribute (tributo is null).
+-- Not here: exemptions from prices (v_exoneraciones_no_tributarias) and from the precio compensatorio of a building
+-- (v_excepciones_urbanisticas.exoneracion_pct). A revoked exemption stays, with resultado = 'deja_sin_efecto';
+-- etapa_alcanzada = 'proyecto_decreto' is a request still at the Junta. General rules about exemptions (a decree that
+-- lets the Intendencia exempt a class of properties) are cases too: read `beneficiario` and `resumen`.
 create view if not exists v_exoneraciones as
 with x as (
   select a.*, r.numero, r.fecha, r.resumen,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
   from actos a join resoluciones r on r.id = a.resolucion_id
   where a.tipo_acto = 'exoneracion'
+    and (a.subtipo is null or a.subtipo not in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa'))
 )
 select caso_clave,
        substr(max(fecha), 1, 4) as anio,
@@ -228,6 +247,39 @@ select caso_clave,
 from x
 group by caso_clave;
 
+-- Exemptions from charges that are NOT tributes, one row per case. concepto: uso_sala (hire of a room or venue),
+-- documentos_vehiculares (plates and vehicle documents), canon (concession or market-stall fee), servicios (cost of a
+-- municipal service, e.g. traffic inspectors at an event), precio_compensatorio, multa. Same columns as
+-- v_exoneraciones except `concepto` in the place of `tributo`.
+create view if not exists v_exoneraciones_no_tributarias as
+with x as (
+  select a.*, r.numero, r.fecha, r.resumen,
+         row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
+  from actos a join resoluciones r on r.id = a.resolucion_id
+  where a.tipo_acto = 'exoneracion'
+    and a.subtipo in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa')
+)
+select caso_clave,
+       substr(max(fecha), 1, 4) as anio,
+       max(fecha) as fecha,
+       case max(case etapa when 'promulgacion' then 3 when 'directa' then 2 when 'delegada' then 2
+                           when 'proyecto_decreto' then 1 else 0 end)
+         when 3 then 'promulgacion'
+         when 2 then max(case when etapa in ('directa', 'delegada') then etapa end)
+         when 1 then 'proyecto_decreto' end as etapa_alcanzada,
+       max(case when rn_last = 1 then resultado end) as resultado,
+       max(case when rn_last = 1 then subtipo end) as concepto,
+       max(beneficiario_nombre) as beneficiario,
+       max(beneficiario_rut) as beneficiario_rut,
+       max(monto) as monto_estimado,
+       max(case when monto is not null then moneda end) as moneda,
+       max(decreto_numero) as decreto_numero,
+       count(*) as n_resoluciones,
+       group_concat(numero, ', ') as numeros,
+       max(case when rn_last = 1 then resumen end) as resumen
+from x
+group by caso_clave;
+
 -- Awards and their extensions, one row per resolution.
 create view if not exists v_adjudicaciones as
 select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.subtipo as procedimiento,
@@ -236,16 +288,42 @@ select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.organo_emisor, a.subt
 from actos a join resoluciones r on r.id = a.resolucion_id
 where a.tipo_acto = 'adjudicacion';
 
--- Appeals and petitions, one row per resolution.
+-- APPEALS proper, one row per resolution that decides one: tipo_recurso = reposicion | apelacion | revocacion |
+-- jerarquico | anulacion, or null when the summary only says "recurso". A reposición with apelación en subsidio is one
+-- row, typed reposicion. Not here: administrative petitions (v_peticiones) and the lifting of the stay that an appeal
+-- against a tender carries (actos.subtipo = 'efecto_suspensivo': a procedural step, nothing is decided on the appeal).
+-- decision groups resultado: rechazado (no_hace_lugar, no_accede, deniega) | acogido (hace_lugar, accede) |
+-- acogido_parcial (parcial) | otro (the act revokes or amends an earlier decision on an appeal, or the summary does
+-- not state the outcome). "Appeals rejected" = decision = 'rechazado'.
 create view if not exists v_recursos as
 select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recurso, a.resultado,
        a.beneficiario_nombre as recurrente, a.resolucion_origen as resolucion_impugnada,
        case when a.resolucion_origen like '%/%/%'
             then substr(a.resolucion_origen, instr(a.resolucion_origen, '/') + 4)
             when a.resolucion_origen is not null then 'INTENDENTE' end as organo_impugnado,
-       a.caso_clave, a.confianza, r.resumen
+       a.caso_clave, a.confianza, r.resumen,
+       case when a.resultado in ('no_hace_lugar', 'no_accede', 'deniega') then 'rechazado'
+            when a.resultado in ('hace_lugar', 'accede') then 'acogido'
+            when a.resultado = 'parcial' then 'acogido_parcial'
+            else 'otro' end as decision
 from actos a join resoluciones r on r.id = a.resolucion_id
-where a.tipo_acto = 'recurso';
+where a.tipo_acto = 'recurso' and (a.subtipo is null or a.subtipo not in ('peticion', 'efecto_suspensivo'));
+
+-- Administrative petitions (peticiones administrativas, art. 318 of the Constitution), one row per resolution.
+-- They ask for a decision; they do not challenge one, so they are not appeals. Same columns as v_recursos.
+create view if not exists v_peticiones as
+select r.numero, r.fecha, substr(r.fecha, 1, 4) as anio, a.subtipo as tipo_recurso, a.resultado,
+       a.beneficiario_nombre as recurrente, a.resolucion_origen as resolucion_impugnada,
+       case when a.resolucion_origen like '%/%/%'
+            then substr(a.resolucion_origen, instr(a.resolucion_origen, '/') + 4)
+            when a.resolucion_origen is not null then 'INTENDENTE' end as organo_impugnado,
+       a.caso_clave, a.confianza, r.resumen,
+       case when a.resultado in ('no_hace_lugar', 'no_accede', 'deniega') then 'rechazado'
+            when a.resultado in ('hace_lugar', 'accede') then 'acogido'
+            when a.resultado = 'parcial' then 'acogido_parcial'
+            else 'otro' end as decision
+from actos a join resoluciones r on r.id = a.resolucion_id
+where a.tipo_acto = 'recurso' and a.subtipo = 'peticion';
 
 -- Administrative fines (not traffic), one row per resolution.
 create view if not exists v_multas as
@@ -279,7 +357,7 @@ create view if not exists v_multas_por_matricula as
 select m.matricula, r.numero, r.fecha as fecha_resolucion, m.articulo, m.descripcion, m.categoria,
        m.banda_velocidad, m.monto_ur, m.descargos, m.forma, m.fila,
        case when r.numero like '%/%/%' then substr(r.numero, length(r.numero) - 3) end as organo_emisor,
-       r.tema, m.resolucion_id, r.source_url
+       r.tema, m.resolucion_id, r.source_url, m.regimen
 from multas_transito m join resoluciones r on r.id = m.resolucion_id;
 
 -- Fines per year of the resolution and category, ranked inside each year.
@@ -324,7 +402,8 @@ select m.categoria, m.articulo, max(m.descripcion) as descripcion, m.banda_veloc
        count(*) as n_multas, count(distinct m.matricula) as n_matriculas,
        round(sum(m.monto_ur), 2) as total_ur, min(m.monto_ur) as ur_min, max(m.monto_ur) as ur_max,
        sum(count(*)) over (partition by m.categoria) as n_multas_categoria,
-       min(r.fecha) as primera_fecha_resolucion, max(r.fecha) as ultima_fecha_resolucion
+       min(r.fecha) as primera_fecha_resolucion, max(r.fecha) as ultima_fecha_resolucion,
+       max(m.regimen) as regimen
 from multas_transito m join resoluciones r on r.id = m.resolucion_id
 group by m.categoria, m.articulo, m.banda_velocidad;
 

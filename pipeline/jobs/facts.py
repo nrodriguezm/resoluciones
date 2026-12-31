@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sqlite3
 import time
 from collections import Counter
 
@@ -21,12 +22,25 @@ FACTS_SQL = db.SCHEMA_PATH.parent / "facts.sql"
 VERSION = f"{ac.EXTRACTOR}+{mp.PARSER}"
 BATCH = 100
 _VIEW_RE = re.compile(r"create view if not exists (\w+)", re.I)
+# Columns added to this tier's tables after their first release (additive; facts.sql has them for a new file).
+_ADDED_COLUMNS = [
+    ("acto_urbanismo", "regimen_altura", "text"),
+    ("multas_transito", "regimen", "text"),
+    ("multas_transito", "dudosa", "integer not null default 0"),
+]
 
 
 def ensure_schema(conn) -> None:
     """Create the tables, seed the office lookup and (re)create the views when their SQL changed."""
     sql = FACTS_SQL.read_text()
     conn.executescript(sql)
+    for table, column, decl in _ADDED_COLUMNS:          # before the views that read them are (re)created
+        if column not in {row[1] for row in conn.execute(f"pragma table_info({table})")}:
+            try:
+                conn.execute(f"alter table {table} add column {column} {decl}")
+            except sqlite3.OperationalError as exc:      # another process added it meanwhile
+                if "duplicate column" not in str(exc).lower():
+                    raise
     conn.executemany(
         "insert or ignore into organos (codigo, nombre, fuente) values (?, ?, 'catalogo')", ac.ORGANOS.items()
     )
@@ -91,16 +105,19 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     if u is not None:
         conn.execute(
             "insert into acto_urbanismo (resolucion_id, tipo_modificacion, altura_reglamentaria_m, altura_propuesta_m, "
-            "niveles, supera_altura, padrones, precio_compensatorio, exoneracion_pct, notes) values (?,?,?,?,?,?,?,?,?,?)",
+            "niveles, supera_altura, padrones, precio_compensatorio, exoneracion_pct, notes, regimen_altura) "
+            "values (?,?,?,?,?,?,?,?,?,?,?)",
             (rid, u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
-             int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes),
+             int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura),
         )
     if multas is not None:
         conn.executemany(
             "insert into multas_transito (resolucion_id, fila, matricula, matricula_raw, forma, articulo, descripcion, "
-            "categoria, banda_velocidad, monto_ur, descargos, reparada, raw_line) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "categoria, banda_velocidad, monto_ur, descargos, reparada, raw_line, regimen, dudosa) "
+            "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(rid, r.fila, r.matricula, r.matricula_raw, r.forma, r.articulo, r.descripcion, r.categoria,
-              r.banda_velocidad, r.monto_ur, r.descargos, int(r.reparada), r.raw_line) for r in multas.rows],
+              r.banda_velocidad, r.monto_ur, r.descargos, int(r.reparada), r.raw_line, r.regimen, int(r.dudosa))
+             for r in multas.rows],
         )
         conn.execute(
             "insert into multas_transito_docs (resolucion_id, layout, lote, lineas_tabla, filas, fila_max, "

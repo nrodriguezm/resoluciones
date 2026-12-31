@@ -317,6 +317,56 @@ _MONTO_RES = [
     re.compile(rf"(?<![\w.,])(?P<num>{_MONEY_NUM})[ ]+(?P<cur>UR|UI|U\.R\.|U\.I\.|Unidades[ ]Reajustables|Unidades[ ]Indexadas)(?![\w])"),
 ]
 
+# Bank account numbers are printed like amounts ('C.A: $ 110656371- 00001', or a '$ 3077540600'
+# cell under a 'Nro de Cuenta' column): they are not money.
+_CUENTA_CUE_RE = re.compile(
+    r"(?i)(?:\bC[.:][ ]?[AC]\b[.:]?|\bcta\b\.?|\bcuenta(?:[ ]corriente)?|\bcaja[ ]de[ ]ahorros?)"
+    r"[ ]*(?:N\S{0,3}[ ]*)?:?[ ]*$"
+)
+_CUENTA_TAIL_RE = re.compile(r"[ ]?-[ ]?\d{3,}")
+_CUENTA_HEADER_RE = re.compile(r"(?i)\bcuenta\b")
+_CELL_SEP = " | "
+
+
+def _account_cells(text: str) -> list[tuple[int, int]]:
+    """Spans of the cells that sit under a '... Cuenta' header in a ' | ' separated table."""
+    spans: list[tuple[int, int]] = []
+    columns: list[int] = []
+    width = 0
+    offset = 0
+    for line in text.split("\n"):
+        cells = line.split(_CELL_SEP)
+        if len(cells) < 3:
+            columns, width = [], 0
+        else:
+            header = [i for i, cell in enumerate(cells)
+                      if _CUENTA_HEADER_RE.search(cell) and not re.search(r"\d{4}", cell)]
+            if header:
+                columns, width = header, len(cells)
+            elif columns and len(cells) == width:
+                at = offset
+                for i, cell in enumerate(cells):
+                    if i in columns:
+                        spans.append((at, at + len(cell)))
+                    at += len(cell) + len(_CELL_SEP)
+        offset += len(line) + 1
+    return spans
+
+
+def monto_matches(text: str):
+    """Every amount written in `text` as a regex match (groups 'cur' and 'num'), bank accounts left out."""
+    cells = _account_cells(text) if _CELL_SEP in text else []
+    for pattern in _MONTO_RES:
+        for m in pattern.finditer(text):
+            if any(start <= m.start() < end for start, end in cells):
+                continue
+            if re.fullmatch(r"\d{6,}", m.group("num")) and (
+                _CUENTA_TAIL_RE.match(text, m.end()) or _CUENTA_CUE_RE.search(text[max(0, m.start() - 40):m.start()])
+            ):
+                continue
+            yield m
+
+
 _LICIT_RE = re.compile(
     r"(?P<kind>(?i:licitaci[oó]n(?:es)?[ ]+p[uú]blicas?|licitaci[oó]n(?:es)?[ ]+abreviadas?"
     r"|compras?[ ]+directas?(?:[ ]+por[ ]+excepci[oó]n)?|concurso[ ]+de[ ]+precios))"
@@ -388,7 +438,7 @@ _OTOK = rf"(?:{_SUFFIX}(?![\w])|[{_U}][\w&\-]*)"
 _OCONN = r"(?:de[ ]la|de[ ]los|de[ ]las|del|de|y|e|&|DE[ ]LA|DE[ ]LOS|DEL|DE|Y)"
 _ONAME = rf"{_OTOK}(?:[ ]+(?:{_OCONN}[ ]+)?{_OTOK}){{0,9}}"
 _ORG_CUE_RE = re.compile(
-    r"(?<![\w])(?P<cue>(?i:empresa|firma|proveedor[a]?))[ ]+(?:(?i:unipersonal|adjudicataria)[ ]+)?"
+    r"(?<![\w])(?P<cue>(?i:empresas?|firmas?|proveedor(?:a|es|as)?))[ ]+(?:(?i:unipersonal(?:es)?|adjudicatarias?)[ ]+)?"
     rf"(?:(?i:denominada)[ ]+)?(?P<name>{_ONAME})"
 )
 _ORG_SUFFIX_RE = re.compile(
@@ -493,11 +543,10 @@ def _identifiers(doc: _Doc, text: str, src: int, own_numero, own_expediente) -> 
             if value[:3] not in _MATRICULA_NOT:
                 doc.add("matricula", value, f"{value[:-4]} {value[-4:]}" if len(value) == 7 else value,
                         "", m.start("plate"), m.end("plate"), src)
-    for pattern in _MONTO_RES:
-        for m in pattern.finditer(text):
-            value = norm_monto(m.group("cur"), m.group("num"))
-            if value and not value.endswith(" 0.00"):
-                doc.add("monto", value, value, "", m.start(), m.end(), src)
+    for m in monto_matches(text):
+        value = norm_monto(m.group("cur"), m.group("num"))
+        if value and not value.endswith(" 0.00"):
+            doc.add("monto", value, value, "", m.start(), m.end(), src)
     for m in _LICIT_RE.finditer(text):
         code = re.sub(r"\s", "", m.group("code"))
         kind = norm_text(m.group("kind"))
@@ -672,13 +721,32 @@ def _organizations(doc: _Doc, text: str, src: int) -> None:
         name = " ".join(tokens)
         add_org(name, m.end("name") - len(name), m.end("name"), 1)
     for m in _ORG_CUE_RE.finditer(text):
-        if norm_text(m.group("cue")) == "FIRMA" and not re.search(r"(?i:\b(?:la|una)[ ]+)$", text[:m.start()]):
+        cue = norm_text(m.group("cue"))
+        if cue in ("FIRMA", "FIRMAS") and not re.search(r"(?i:\b(?:las?|una)[ ]+)$", text[:m.start()]):
             continue
-        tokens = _org_tokens(m.group("name"), backward=False)
-        if not tokens or (len(tokens) == 1 and len(tokens[0]) < 3):
-            continue
-        name = " ".join(tokens)
-        add_org(name, m.start("name"), m.start("name") + len(name), 2)
+        # 'las empresas A y B SA': one name per side of the 'y' (a singular cue names one firm,
+        # 'Ficticia y Cía'). The plural is also how kinds of firms are named ('las empresas
+        # Constructoras de Obras'), so it needs a legal suffix or a RUT to count as names.
+        plural = cue not in ("EMPRESA", "FIRMA", "PROVEEDOR", "PROVEEDORA")
+        parts = [(m.start("name"), m.group("name"))]
+        if plural:
+            raw_name = m.group("name").rstrip(" ,.")
+            if not (re.search(rf"(?<![\w])(?:{_SUFFIX}|SOCIEDAD[ ]AN[OÓ]NIMA)$", raw_name)
+                    or re.match(r"[ ]*,?[ ]*R\.?U\.?T\b", text[m.end("name"):])):
+                continue
+            if any(norm_text(word).strip(".") in _ORG_STOP for word in raw_name.split()):
+                continue                    # a description runs through the names: not a clean list
+            parts, at = [], m.start("name")
+            for piece in re.split(r"([ ]+[YyEe][ ]+)", m.group("name")):
+                if piece.strip() not in ("Y", "y", "E", "e"):
+                    parts.append((at, piece))
+                at += len(piece)
+        for start, raw in parts:
+            tokens = _org_tokens(raw, backward=False)
+            if not tokens or (len(tokens) == 1 and len(tokens[0]) < 3):
+                continue
+            name = " ".join(tokens)
+            add_org(name, start, start + len(name), 2)
     for m in _ORG_ONG_RE.finditer(text):
         add_org(m.group("name"), m.start("name"), m.end("name"), 2)
     for m in _ORG_HEAD_RE.finditer(text):

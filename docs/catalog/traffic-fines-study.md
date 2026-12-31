@@ -152,6 +152,38 @@ the owner.
   18.381 (98 such resolutions in December 2026); a request for fines by camera and month is a
   realistic way to get the dimensions the resolutions lack.
 
+## Follow-up on the loaded data (2026-12-31, issue #33)
+
+Measured on a snapshot with April to December 2026 (9,701 resolutions parsed, 11,229 listed).
+
+- **Volume**: 197 lists, 310,324 fine rows, all lists complete (`multas-v2`). 124 are `MULTAS CGM`
+  (111 from the División Tránsito, 13 from Movilidad) and 73 `MULTAS PATENTES`.
+- **Recognition**: a list is recognised by its table header (`Matrícula Artículo ...`). On every
+  fetched resolution this agrees one to one with the index metadata (tema `MULTAS CGM` /
+  `MULTAS PATENTES`, summary "cuya matrícula se detalla"): 197 and 197. No other resolution has a
+  table of that kind; the other plate-dense acts are prescriptions, taxi-permit fines, vehicle
+  destruction lots and patente exemptions.
+- **November and December 2026**: the daily indexes of both months (walked on 2026-12-31) list no
+  fine list, and no resolution at all numbered `/1500` (Movilidad) or `/4700` (División Tránsito):
+  both series stop on 2026-10-09 (861/26/1500, 217/26/4700), while they produced 26 to 151 and 7
+  to 40 resolutions a month before. So the lists are not being missed by the parser: they are not
+  in the listings. Whether the offices issued none or publish late cannot be told from the data;
+  the whole series stopping, permits included, points to late publication [INFERRED].
+- **Approval dates**: lists are approved in batches on few days (1 to 4 dates a month). 22 lists
+  were listed but not yet fetched in that snapshot (10 of 2026-04-21, 12 of 2026-08-26).
+- **"Repaired" rows** (119,754): rows whose accented letters came as UTF-8 bytes inside the
+  Latin-1 page. Only eight byte pairs are involved (á, ñ, í, ó, é, Ó, Ñ, ú). It is the normal
+  state of the CGM lists, not damage. An independent byte-level re-read of all rows from the raw
+  HTML gave the same plate, article, text and amount.
+- **Source defects** (5 rows, flagged `dudosa`): a row number without its dot (2), a missing row
+  number (1), the UR glued to the text (1), the UR not printed (1).
+- **Two kinds of fine**: `MULTAS PATENTES` rows (Art 7007, 117,251 rows, 38%) are fines too, but
+  under the SUCIVE tax rules (25% of the annual patente, no UR printed), not the traffic
+  ordinance. `multas_transito.regimen` is `sucive_patente` for them and `transito` for the rest.
+  The tema is not a safe proxy: one `MULTAS PATENTES` resolution carries 107 ordinary fines.
+- **Categories**: `otros` holds 31 rows (driving-school, passengers, taxi-meter and similar rare
+  articles). When a description is damaged the article decides the category.
+
 ## Recommended next steps
 
 1. Let the crawl reach a month that contains `MULTAS CGM` rows (September 2026 or earlier) and

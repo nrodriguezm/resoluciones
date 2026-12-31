@@ -88,7 +88,7 @@
       "citable_sql": "select numeros from v_exoneraciones",
       "min_cited": 2,
       "coverage_caveat": true,
-      "notes": "The view counts every exemption case, including room hire (uso_sala) and vehicle documents, which are charges and not taxes. The accepted alternative keeps only taxes and drops revoked exemptions."
+      "notes": "Since facts-v2 the view counts exemptions from tributes only (taxes and tasas, and the few whose tribute is not named); room hire, vehicle documents, fees and service costs are in v_exoneraciones_no_tributarias. The accepted alternative keeps the four named tributes and drops revoked exemptions."
     },
     {
       "id": "09-prescripcion",
@@ -233,7 +233,7 @@
       "citable_sql": "select numero from v_recursos",
       "min_cited": 1,
       "coverage_caveat": true,
-      "notes": "v_recursos includes administrative petitions; counting appeals proper (reposición, apelación) is accepted, and so is counting partly upheld appeals as upheld."
+      "notes": "Since facts-v2 v_recursos has appeals proper only (petitions are in v_peticiones); restricting to reposición and apelación is accepted, and so is counting partly upheld appeals as upheld."
     },
     {
       "id": "23-convenios",

@@ -410,3 +410,25 @@ def test_cli_subcommand(conn, capsys):
     assert capsys.readouterr().out.startswith("entities: 2 resolutions, ")
     assert cli.main(["entities", "--rebuild"]) == 0
     assert capsys.readouterr().out.startswith("entities: 4 resolutions, ")
+
+
+def test_bank_accounts_are_not_amounts():
+    """An account number printed with the currency of the account is not money."""
+    text = ("RESUELVE:\n1.- Aprobar los ganadores según el siguiente detalle:\n"
+            "Proyecto | Responsable | Nro de Cédula o RUT | Medio de pago | Nro de Cuenta | Monto | SPFI\n"
+            "Plaza Ficticia | Colectivo Ficticio | 219999990013 | Banco Ficticio | $ 9077540600 | $ 123.200,oo | 201\n"
+            "Rieles Ficticios | Colectivo Dos | 219999990014 | BROU | C.A: $ 990656371- 00001 | $ 74.647,oo | 202\n"
+            "2.- El pago se hará a la cuenta que indicaron los ganadores, caja de ahorros $ 000196172-00001.-\n"
+            "3.- La Facultad Ficticia transferirá la cantidad de $ 11935000 (pesos uruguayos once millones).-")
+    ms = extract_entities(text, firmante="-")
+    assert keys(ms, "monto") == {
+        ("monto", "UYU 123200.00", ""), ("monto", "UYU 74647.00", ""), ("monto", "UYU 11935000.00", "")}
+
+
+def test_plural_cue_names_each_firm():
+    ms = extract_entities("SE ADJUDICA LA LICITACIÓN PÚBLICA Nº P999998 A LAS EMPRESAS ZUNILDO QUEBRACHO FICTICIO NAHUEL "
+                          "Y INVENTADA SOCIEDAD ANONIMA.", firmante="-")
+    assert {k[1] for k in keys(ms, "organizacion")} == {"ZUNILDO QUEBRACHO FICTICIO NAHUEL", "INVENTADA SA"}
+    # the plural also names kinds of firms: no legal suffix, no RUT, no entity
+    ms = extract_entities("Se intima a las empresas Constructoras de Obras a retirar los materiales.", firmante="-")
+    assert not keys(ms, "organizacion")

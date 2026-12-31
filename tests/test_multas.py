@@ -76,6 +76,54 @@ def test_missing_row_is_reported_as_incomplete():
     assert not doc.completo and doc.filas == 3 and doc.fila_max == 4
 
 
+DEFECTS_TEXT = """RESUELVE:
+1.- Aplicar a los propietarios de los vehículos cuya matrícula se detalla en la siguiente planilla, las multas impuestas.
+Matrícula Artículo UR
+ . 123ZZQW ART. 13.3.A: Superar las velocidades máximas permitidas (hasta 20 km) 5
+2 . ZZE5002 ART. 15.4: No respetar señ±ales luminosas 6
+3 ZZE5003 ART. 13.3.A: Superar las máximas permitidas (hasta 20 km) 5
+4. ZZE5004 ART. 18.9.1: Estacionar en lugar prohibido o regulado2
+5. ZZE5005 ART. 18.9.1: Estacionar en lugar prohibido o regulado
+2.- Notifíquese personalmente a los infractores a sus efectos.
+"""
+
+
+def test_source_defects_are_recovered_and_flagged():
+    doc = mp.parse_multas(DEFECTS_TEXT, RESUMEN)
+    assert (doc.filas, doc.lineas_tabla, doc.fila_max, doc.lineas_no_fila, doc.completo) == (5, 5, 5, 0, True)
+    one, two, three, four, five = doc.rows
+    # row number missing: taken from the position
+    assert (one.fila, one.matricula, one.monto_ur, one.dudosa) == (1, "123ZZQW", 5, True)
+    # half-converted accent, not a defect of the row
+    assert two.descripcion == "No respetar señales luminosas" and two.reparada and not two.dudosa
+    assert two.categoria == "luz_roja"
+    # row number without its dot, and a description with a word missing: the article decides
+    assert (three.fila, three.matricula, three.dudosa) == (3, "ZZE5003", True)
+    assert (three.categoria, three.banda_velocidad, three.monto_ur) == ("exceso_velocidad", "hasta_20", 5)
+    assert (four.monto_ur, four.dudosa) == (2, True)             # UR glued to the text
+    assert (five.monto_ur, five.dudosa, five.categoria) == (None, True, "estacionamiento")   # UR not printed
+    assert doc.filas_dudosas == 4
+    # a number without dot that does not continue the numbering is not taken as a row
+    broken = mp.parse_multas(DEFECTS_TEXT.replace("3 ZZE5003", "7 ZZE5003"), RESUMEN)
+    assert not broken.completo and broken.lineas_no_fila == 1
+    assert mp.parse_row("ZZE5003 ART. 15.4: No respetar señales luminosas 6") is None
+
+
+def test_regimen_and_category_edges():
+    assert mp.regimen("patente_deuda") == "sucive_patente" and mp.regimen("luz_roja") == "transito"
+    assert all(r.regimen == "sucive_patente" for r in mp.parse_multas(PATENTE_TEXT, RESUMEN).rows)
+    assert {r.regimen for r in mp.parse_multas(CGM_TEXT, RESUMEN).rows} == {"transito"}
+    assert mp.categoria("Carecer de freno de estacionamiento o no funciona adecuadamente") == "luces_equipamiento"
+    assert mp.categoria("ESTAC. VEHIC DE CARGA") == "estacionamiento"
+    assert mp.categoria("No mantiene distancia al contenedor") == "estacionamiento"
+    assert mp.categoria("Carecer de bocina o no funciona") == "luces_equipamiento"
+    assert mp.categoria("Circulación incorrecta en rotondas") == "senalizacion_maniobras"
+    assert mp.categoria("No exhibir documentacióin del vehículo", "4.1.1") == "documentacion"
+    assert mp.categoria("algo nunca visto", "99.9") == "otros"
+    assert mp.banda_velocidad("Conducir a velocidad o forma imprudente o desatenta", "13.1") is None
+    assert mp.banda_velocidad("Estacionar en doble fila", "18.2.1") is None
+
+
 def test_not_a_fines_list():
     assert mp.parse_multas("RESUELVE:\n1.- Aplicar una multa de UR 20 a la empresa Ficticia SA.", "Se aplica una multa") is None
     assert all(mp.categoria(d) in mp.CATEGORIAS for d in ("Estacionar en lugar prohibido", "algo nunca visto"))
@@ -128,3 +176,26 @@ def test_job_stores_rows_and_views_answer(conn):
 
     assert job.run_facts(conn)["resolutions"] == 0          # idempotent
     assert conn.execute("select count(*) from multas_transito").fetchone()[0] == 9
+
+
+def test_regimen_column_separates_patente_fines(conn):
+    job.run_facts(conn)
+    split = dict(conn.execute("select regimen, count(*) from multas_transito group by 1").fetchall())
+    assert split == {"transito": 6, "sucive_patente": 3}
+    assert conn.execute("select count(*) from multas_transito where dudosa = 1").fetchone()[0] == 0
+    row = conn.execute("select regimen, monto_ur from v_multas_por_matricula where matricula = 'ZZD4001'").fetchone()
+    assert tuple(row) == ("sucive_patente", None)
+    assert {r["regimen"] for r in conn.execute("select regimen from v_multas_por_tipo where categoria = 'patente_deuda'")} == {"sucive_patente"}
+
+
+def test_columns_are_added_to_a_table_from_the_first_release(conn):
+    conn.executescript(
+        "drop view if exists v_multas_por_matricula; drop view if exists v_multas_por_tipo; drop table multas_transito;"
+        "create table multas_transito (resolucion_id integer not null, fila integer not null, matricula text not null, "
+        "matricula_raw text not null, forma text, articulo text, descripcion text, categoria text not null, "
+        "banda_velocidad text, monto_ur real, descargos text, reparada integer not null default 0, "
+        "raw_line text not null, primary key (resolucion_id, fila));"
+        "delete from facts_meta;"
+    )
+    assert job.run_facts(conn)["multas_filas"] == 9
+    assert conn.execute("select count(*) from v_multas_por_matricula where regimen = 'sucive_patente'").fetchone()[0] == 3

@@ -1,4 +1,4 @@
-"""Structured facts (facts-v1). Every name, number, parcel and company below is invented."""
+"""Structured facts (facts-v2). Every name, number, parcel and company below is invented."""
 import pytest
 
 from pipeline import db
@@ -28,11 +28,42 @@ def classify(resumen, numero="4100/26", texto="", **kw):
     ("Se reitera el gasto dispuesto por Resolución Nº 9732/26/5000 que dejó sin efecto un pago, cód. 663.-", "reiteracion_gasto", "autoriza"),
     ("Se autoriza licencia adelantada a la funcionaria Brunilda Ayçaguer.", "licencia", "autoriza"),
     ("Se celebra el día del pan con manteca en la explanada.", "otros", "otros"),
+    # access to information: more information handed over, a reserve, and the office that is not a request
+    ("Se amplía la solicitud de acceso a la información pública tramitada por expediente Nº 2026-1090-98-009003.-", "acceso_informacion", "accede"),
+    ("No acceso a la solicitud de acceso a la información pública tramitada por expediente Nº 2026-1090-98-009004.-", "acceso_informacion", "no_accede"),
+    ("Se declara reservada la información referente a los proyectos para la Plaza Ficticia y se notifica al/la interesado/a.-", "acceso_informacion", "no_accede"),
+    ("TRASLADO/ ASIGNACIÓN DE FUNCIONES/ EXTENSIÓN HORARIA - SE TRASLADA AL FUNCIONARIO SR. ULISES IRIGOITÍA, AL DEPARTAMENTO DE SECRETARÍA GENERAL, PARA DESEMPEÑAR FUNCIONES EN LA UNIDAD DE ACCESO A LA INFORMACIÓN PÚBLICA.-", "traslado", "autoriza"),
+    ("PROTOCOLO-SE APRUEBA EL PROTOCOLO DE ACTUACIÓN ANTE SOLICITUDES DE ACCESO A LA INFORMACIÓN PRESENTADAS POR PERSONAS FÍSICAS O JURÍDICAS.-", "reglamentacion", "autoriza"),
+    # a job title is not street naming; an office name is not a building permit
+    ("DESIGNACIÓN INTERINA/TAREAS Y RESPONSABILIDADES - SE MODIFICA PARCIALMENTE EL NUMERAL 3º DE LA RESOLUCIÓN Nº 9500/26, EN LO QUE RESPECTA AL FUNCIONARIO ING. ULISES IRIGOITÍA, ESTABLECIENDO QUE LA NUEVA NOMENCLATURA DEL PUESTO ASIGNADO ES DIRECCIÓN UNIDAD FICTICIA, CÓDIGO D9999-2.-", "designacion", "modifica"),
+    ("PROMULGACIÓN - SE PROMULGA EL DECRETO Nº 49.944 Y SE DESIGNA CON EL NOMBRE DE BRUNILDA AYÇAGUER A LA VÍA CONOCIDA COMO PASAJE FICTICIO.-", "nomenclatura", "autoriza"),
+    ("PROMULGACIÓN -SE PROMULGA EL DECRETO Nº 49.914 Y SE FACULTA A ESTA INTENDENCIA PARA EXONERAR DEL IMPUESTO DE CONTRIBUCIÓN INMOBILIARIA A AQUELLOS INMUEBLES RESPECTO DE LOS CUALES SE PRESENTEN SOLICITUDES DE PERMISOS DE IMPLANTACIÓN O CONSTRUCCIÓN DE PARQUES INDUSTRIALES.-", "exoneracion", "autoriza"),
+    ("Se designa a la funcionaria Arq. Brunilda Ayçaguer para desempeñar las funciones inherentes a la Gerencia de Permisos de Implantación y Construcción.-", "designacion", "autoriza"),
+    # the decision on the appeal is the outcome; what 'por la cual' quotes is not
+    ("RECURSO - SE DEJA SIN EFECTO LA RESOLUCIÓN N.º 9830/25 Y SE DESESTIMA EL RECURSO DE REPOSICIÓN INTERPUESTO POR FICTICIA SA CONTRA LA RESOLUCIÓN N.º 9355/20.-", "recurso", "no_hace_lugar"),
+    ("DEJAR SIN EFECTO -SE DEJA SIN EFECTO LA RESOLUCIÓN Nº 9359/25, POR LA CUAL SE DISPUSO NO HACER LUGAR AL RECURSO DE REPOSICIÓN INTERPUESTO POR LA EMPRESA FICTICIA SA.-", "recurso", "deja_sin_efecto"),
+    ("Se ratifica la adjudicación de la Licitación Abreviada A999959, no haciendo lugar al recurso de revocación interpuesto por la empresa FICTICIA S.A.", "recurso", "no_hace_lugar"),
 ])
 def test_tipo_and_resultado(resumen, tipo, resultado):
     acto = classify(resumen)
     assert (acto.tipo_acto, acto.resultado) == (tipo, resultado)
     assert acto.tipo_acto in ac.TIPOS_ACTO and acto.resultado in ac.RESULTADOS and acto.etapa in ac.ETAPAS
+
+
+@pytest.mark.parametrize("resumen, tipo, subtipo", [
+    ("RECURSOS - SE LEVANTA AL AMPARO DEL ARTÍCULO 73 DEL TOCAF EL EFECTO SUSPENSIVO DE LOS RECURSOS INTERPUESTOS POR FICTICIA SA.-", "recurso", "efecto_suspensivo"),
+    ("RECURSO -NO SE HACE LUGAR AL RECURSO INTERPUESTO DE APELACIÓN EN SUBSIDIO POR LA ASOCIACIÓN CIVIL FICTICIA.-", "recurso", "apelacion"),
+    ("PETICIÓN - NO SE HACE LUGAR A LA PETICIÓN ADMINISTRATIVA FORMULADA POR FICTICIA SA.-", "recurso", "peticion"),
+    ("EXONERACIÓN - SE EXONERA EL 100% DEL COSTO DEL USO DE LA SALA AZUL DEL CENTRO DE CONFERENCIAS PARA LA JORNADA FICTICIA.-", "exoneracion", "uso_sala"),
+    ("EXONERACIÓN - SE DESCUENTA EL MONTO DE $ 324.789,52 RESPECTO DEL CANON QUE DEBE ABONAR EL CLUB FICTICIO.-", "exoneracion", "canon"),
+    ("EXONERACIÓN: SE EXONERA A LA FUNDACIÓN FICTICIA DEL PAGO DEL 100% DE LA TASA GENERAL RESPECTO AL INMUEBLE PADRÓN NO. 999004.-", "exoneracion", "tasas"),
+])
+def test_subtipo(resumen, tipo, subtipo):
+    acto = classify(resumen)
+    assert (acto.tipo_acto, acto.subtipo) == (tipo, subtipo)
+    in_sql = job.FACTS_SQL.read_text()
+    for name in ac.EXONERACION_NO_TRIBUTARIA + ac.RECURSO_NO_ES_RECURSO:     # the views repeat these lists
+        assert f"'{name}'" in in_sql
 
 
 def test_organo_etapa_and_confidence():
@@ -77,6 +108,83 @@ def test_stages_share_one_case():
     assert not classify(RETIRO).urbanismo.supera_altura
 
 
+# ---- height: what the summary leaves to the body
+
+TORRES = ("IMPLANTACIÓN. SE AUTORIZA LA SOLICITUD DE IMPLANTACIÓN URBANA DE LA PROPUESTA RESIDENCIAL Y COMERCIAL, EN EL MARCO "
+          "DEL DECRETO N.º 37.912 (ARTÍCULO 4º, SOBRE SUPERACIÓN DE ALTURAS MÁXIMAS), UBICADA EN LOS PREDIOS EMPADRONADOS "
+          "CON LOS NOS. 999.133 Y 999.688.-")
+TORRES_TEXTO = ("VISTO: la solicitud de implantación de una propuesta residencial y comercial, en el marco del Decreto N.º 37.912;\n"
+                "RESULTANDO: 1º) que el Servicio informa que: c) se plantea la construcción de 3 torres exentas de alturas "
+                "entre +43,40 y +82,60 (cara superior de losa de último nivel habitable) y una construcción de 3 niveles;\n"
+                "EL INTENDENTE DE MONTEVIDEO\nRESUELVE:\n1º. Autorizar la solicitud de implantación urbana de la propuesta.-\n"
+                "2º. Comuníquese.-")
+INDICAN = ("PROMULGACIÓN -SE PROMULGA EL DECRETO Nº 49.479 Y SE AUTORIZA DESDE EL PUNTO DE VISTA URBANO PATRIMONIAL, COMO "
+           "MODIFICACIÓN CUALIFICADA DEL PLAN DE ORDENAMIENTO TERRITORIAL, LOS APARTAMIENTOS NORMATIVOS QUE SE INDICAN.-")
+INDICAN_TEXTO = ("VISTO: el Decreto Nº 49.479 sancionado por la Junta Departamental, por el cual de conformidad con la "
+                 "Resolución Nº 9470/26 se faculta a autorizar los apartamientos normativos que se indican en el padrón Nº 999664;\n"
+                 "EL INTENDENTE DE MONTEVIDEO\nRESUELVE:\n1.- Promúlgase el Decreto Nº 49.479.-\n"
+                 "2.- Autorizar como modificación cualificada del Plan de Ordenamiento Territorial los siguientes apartamientos normativos:\n"
+                 "a) la ocupación del retiro frontal en 3,05%, equivalentes a 12,55 m², alcanzando 32,60 metros de profundidad,\n"
+                 "b) exceder la altura de la torre ubicada en la calle Ficticia hasta alcanzar los 27,85 metros, con planta baja "
+                 "más 9 niveles.-\n3.- Comuníquese a la Junta Departamental.-")
+MUDA = "PROMULGA-SE PROMULGAN LOS DECRETOS 49.316 SANCIONADO EL 7 DE MAYO DE 2026 Y EL DECRETO 49.356.-"
+MUDA_TEXTO = ("VISTO: los Decretos Nos. 49.316 y 49.356, por el cual de conformidad con la Resolución N.º 9551/26 se faculta a "
+              "autorizar como modificación cualificada del Plan de Ordenamiento Territorial los apartamientos normativos que se indican;\n"
+              "EL INTENDENTE DE MONTEVIDEO\nRESUELVE:\n1.- Promúlgase el Decreto N.º 49.356.-\n"
+              "2.- Autorizar como modificación cualificada del Plan de Ordenamiento Territorial los siguientes apartamientos normativos:\n"
+              "a) superar la altura normativa de 9 metros en 1,40 metros, alcanzando 10,40 metros en el nivel superior de la losa;\n"
+              "b) ocupar parcialmente el retiro frontal de 7 metros con 11 m².-\n3.- Comuníquese.-")
+RETIROS_TEXTO = ("VISTO: la solicitud de implantación en el padrón Nº 999005;\n"
+                 "RESULTANDO: 1º) que el Servicio informa que: a) la altura está dentro de los parámetros admitidos, sin superar la "
+                 "altura reglamentaria de 9 metros; b) en la zona se podrían admitir propuestas que superen los 31 metros de altura, "
+                 "lo que no es el caso; c) el coronamiento se ubica sobre altura máxima ajustado al Art. D.223.163;\n"
+                 "EL INTENDENTE DE MONTEVIDEO\nRESUELVE:\n1º. Autorizar la solicitud de implantación, admitiendo la ocupación "
+                 "del retiro frontal en un 4 %.-\n2º. Comuníquese.-")
+NORMA = ("REMITIR A CONSIDERACIÓN DE LA JUNTA DEPARTAMENTAL UN PROYECTO DE DECRETO PARA MODIFICAR EL PROYECTO URBANO DE DETALLE "
+         "FICTICIO.-")
+NORMA_TEXTO = ("VISTO: la solicitud para modificar el Proyecto Urbano de Detalle Ficticio;\nEL INTENDENTE DE MONTEVIDEO\nRESUELVE:\n"
+               "1º. Remitir a la Junta Departamental el siguiente:\nPROYECTO DE DECRETO\nARTÍCULO 1º. Las edificaciones pagarán el "
+               "precio compensatorio por mayor aprovechamiento que corresponda.-\n2º. Pase al Departamento de Secretaría General.-")
+
+
+def test_height_is_read_from_the_body():
+    torres = classify(TORRES, texto=TORRES_TEXTO).urbanismo
+    assert (torres.supera_altura, torres.regimen_altura, torres.altura_propuesta_m) == (True, "decreto_37912", 82.6)
+
+    indican = classify(INDICAN, texto=INDICAN_TEXTO)
+    u = indican.urbanismo
+    assert (indican.etapa, u.supera_altura, u.regimen_altura) == ("promulgacion", True, "apartamiento")
+    assert u.altura_propuesta_m == 27.85                    # not the 32,60 m of the depth in literal a)
+
+    muda = classify(MUDA, texto=MUDA_TEXTO)                 # the summary only names the decrees
+    assert (muda.tipo_acto, muda.subtipo, muda.etapa, muda.confianza) == (
+        "excepcion_urbanistica", "modificacion_cualificada", "promulgacion", "media")
+    assert (muda.urbanismo.supera_altura, muda.urbanismo.altura_reglamentaria_m, muda.urbanismo.altura_propuesta_m) == (True, 9, 10.4)
+
+    cota = classify("AUTORIZAR DESDE EL PUNTO DE VISTA URBANO PATRIMONIAL, COMO MODIFICACIÓN CUALIFICADA DEL PLAN DE ORDENAMIENTO "
+                    "TERRITORIAL, EXCEDER EN 3,10 METROS LA ALTURA REGLAMENTARIA, ALCANZANDO LA COTA 12,10 METROS, EN EL PADRÓN Nº 999006.-")
+    assert (cota.urbanismo.altura_reglamentaria_m, cota.urbanismo.altura_propuesta_m) == (9.0, 12.1)
+
+
+def test_height_is_not_read_from_the_reports():
+    retiros = classify("IMPLANTACIÓN. SE AUTORIZA LA SOLICITUD DE IMPLANTACIÓN EN EL PADRÓN Nº 999005.-", texto=RETIROS_TEXTO)
+    assert retiros.tipo_acto == "excepcion_urbanistica"
+    assert (retiros.urbanismo.supera_altura, retiros.urbanismo.regimen_altura) == (False, None)
+    norma = classify(NORMA, texto=NORMA_TEXTO)              # a plan instrument is not a building's exception
+    assert (norma.tipo_acto, norma.urbanismo) == ("proyecto_decreto", None)
+
+
+def _insert(connection, rows):
+    for unid, numero, fecha, expediente, resumen in rows:
+        connection.execute("insert into raw_documents (unid, source_url) values (?, ?)", (unid, f"https://example.invalid/{unid}"))
+        connection.execute(
+            "insert into resoluciones (unid, numero, fecha, expediente, resumen, texto, payload_hash, source_url) "
+            "values (?, ?, ?, ?, ?, ?, ?, ?)",
+            (unid, numero, fecha, expediente, resumen, "RESUELVE:\n1.- " + resumen, unid, f"https://example.invalid/{unid}"),
+        )
+    connection.commit()
+
+
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "DB_PATH", tmp_path / "t.db")
@@ -91,14 +199,7 @@ def conn(tmp_path, monkeypatch):
         ("f6", "88/26/2000", "2026-03-22", "2026-9999-98-000005",
          "EXONERACIÓN - SE EXONERA A LA ASOCIACIÓN CIVIL FICTICIA DEL PAGO DEL 100% DEL IMPUESTO DE CONTRIBUCIÓN INMOBILIARIA.-"),
     ]
-    for unid, numero, fecha, expediente, resumen in rows:
-        connection.execute("insert into raw_documents (unid, source_url) values (?, ?)", (unid, f"https://example.invalid/{unid}"))
-        connection.execute(
-            "insert into resoluciones (unid, numero, fecha, expediente, resumen, texto, payload_hash, source_url) "
-            "values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (unid, numero, fecha, expediente, resumen, "RESUELVE:\n1.- " + resumen, unid, f"https://example.invalid/{unid}"),
-        )
-    connection.commit()
+    _insert(connection, rows)
     yield connection
     connection.close()
 
@@ -141,3 +242,41 @@ def test_job_is_idempotent_and_follows_changes(conn):
     assert job.run_facts(conn)["resolutions"] == 4
     assert job.run_facts(conn, rebuild=True)["resolutions"] == 6
     assert conn.execute("select count(*) from actos").fetchone()[0] == 6
+
+
+def test_views_keep_appeals_and_tributes_apart(conn):
+    """v_recursos = appeals proper, v_exoneraciones = tributes; petitions and prices have their own views."""
+    _insert(conn, [
+        ("g1", "4401/26", "2026-04-01", "2026-9999-98-000011",
+         "PETICIÓN - NO SE HACE LUGAR A LA PETICIÓN ADMINISTRATIVA FORMULADA POR FICTICIA SA.-"),
+        ("g2", "4402/26", "2026-04-02", "2026-9999-98-000012",
+         "RECURSOS - SE LEVANTA AL AMPARO DEL ARTÍCULO 73 DEL TOCAF EL EFECTO SUSPENSIVO DE LOS RECURSOS INTERPUESTOS POR FICTICIA SA.-"),
+        ("g3", "4403/26", "2026-04-03", "2026-9999-98-000013",
+         "RECURSO - SE HACE LUGAR PARCIALMENTE AL RECURSO DE APELACIÓN INTERPUESTO POR INVENTADA SRL CONTRA LA RESOLUCIÓN N.º 113/26/1200.-"),
+        ("g4", "4404/26", "2026-04-04", "2026-9999-98-000014",
+         "EXONERACIÓN - SE EXONERA EL 100% DEL COSTO DEL USO DE LA SALA AZUL DEL CENTRO DE CONFERENCIAS PARA LA JORNADA FICTICIA.-"),
+    ])
+    job.run_facts(conn)
+    assert conn.execute("select count(*) from actos where tipo_acto = 'recurso'").fetchone()[0] == 4
+    recursos = conn.execute("select tipo_recurso, resultado, decision from v_recursos order by numero").fetchall()
+    assert [tuple(r) for r in recursos] == [("reposicion", "no_hace_lugar", "rechazado"), ("apelacion", "parcial", "acogido_parcial")]
+    peticiones = conn.execute("select numero, decision from v_peticiones").fetchall()
+    assert [tuple(r) for r in peticiones] == [("4401/26", "rechazado")]
+    assert [r[0] for r in conn.execute("select tributo from v_exoneraciones")] == ["contribucion_inmobiliaria"]
+    assert [r[0] for r in conn.execute("select concepto from v_exoneraciones_no_tributarias")] == ["uso_sala"]
+    regimen = conn.execute("select regimen_altura from v_excepciones_altura order by fecha_inicio").fetchall()
+    assert [r[0] for r in regimen] == ["apartamiento", "apartamiento"]
+
+
+def test_schema_upgrade_adds_the_new_column(conn):
+    """A database written by facts-v1 has no acto_urbanismo.regimen_altura: the job adds it and rebuilds the views."""
+    for (name,) in conn.execute("select name from sqlite_master where type = 'view'").fetchall():
+        conn.execute(f"drop view {name}")
+    conn.execute("drop table acto_urbanismo")
+    conn.execute("create table acto_urbanismo (resolucion_id integer primary key, tipo_modificacion text, "
+                 "altura_reglamentaria_m real, altura_propuesta_m real, niveles integer, supera_altura integer not null default 0, "
+                 "padrones text, precio_compensatorio real, exoneracion_pct real, notes text)")
+    conn.execute("delete from facts_meta")
+    conn.commit()
+    job.run_facts(conn)
+    assert conn.execute("select count(*) from v_excepciones_altura where regimen_altura = 'apartamiento'").fetchone()[0] == 2

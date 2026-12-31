@@ -1,10 +1,12 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v1').
+"""Rule-based classification of what a resolution does (extractor 'facts-v2').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
-(it starts with the kind of act), the tema only as a fallback, and the body for the few fields the
-summary does not carry (heights, the amount and beneficiary in numeral 1 of the RESUELVE, the
-resolution a promulgation comes from).
+(it starts with the kind of act), the tema only as a fallback, and the body for what the summary
+does not carry: heights, the amount and beneficiary in numeral 1 of the RESUELVE, the resolution a
+promulgation comes from, and the matter of a decree stage whose summary only says "se promulga el
+Decreto N" or "anuencia para ..." (the VISTO and the operative part are read then, never the
+RESULTANDO, where the offices' reports discuss what is NOT being authorised).
 
 Vocabulary and traps come from docs/catalog/catalog.md. Two rules matter most for counting:
 negative outcomes are tested before positive ones ('NO SE HACE LUGAR' contains 'SE HACE LUGAR'),
@@ -21,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v1"
+EXTRACTOR = "facts-v2"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -71,6 +73,7 @@ class Urbanismo:
     precio_compensatorio: float | None = None
     exoneracion_pct: float | None = None
     notes: str | None = None
+    regimen_altura: str | None = None     # 'apartamiento' | 'decreto_37912', only when supera_altura
 
 
 @dataclass
@@ -103,6 +106,10 @@ def organo_emisor(numero: str | None) -> str:
 
 
 _LABEL_RE = re.compile(r"^(?P<label>[A-Z][A-Z /]{1,44}?)\s*[-:.;]+\s*(?=\S)")
+# 'TRASLADO/ ASIGNACION DE FUNCIONES/ EXTENSION HORARIA - SE ...': several labels joined with '/'.
+_LABEL_COMPOUND_RE = re.compile(
+    r"^(?P<label>[A-Z][A-Z ]{2,30}?(?:\s*/\s*[A-Z][A-Z ]{2,30}?){1,3})\s*[-:.;]+\s*(?=\S)"
+)
 _NUM = r"(?:N(?:RO|UM|\.?[°ºO])?S?\.?\s*)?"
 _RES_CITE_RE = re.compile(
     r"\bRES(?:OLUCION(?:ES)?|\.)\s*" + _NUM + r"(?P<n>\d{1,5}/\d{2,4}(?:/\d{3,4})?)(?![/\d])"
@@ -120,7 +127,7 @@ _LABEL_NOT_END_RE = re.compile(r"\b(?:SR|SRA|DR|DRA|ART|AV|NO|RES|ING|ARQ)$")
 
 def split_label(summary: str) -> tuple[str, str]:
     """('EXONERACION', 'SE DECLARA ...') for 'EXONERACION: SE DECLARA ...'; label '' when there is none."""
-    m = _LABEL_RE.match(summary)
+    m = _LABEL_RE.match(summary) or _LABEL_COMPOUND_RE.match(summary)
     if not m:
         return "", summary
     label = m.group("label").strip()
@@ -145,10 +152,32 @@ def dispositivo(texto: str | None) -> str:
     return part[: end.start()] if end else part[:1500]
 
 
+_OPERATIVA_END_RE = re.compile(r"(?i)\bcomun[ií]quese\b|\bpase\s+(?:a|al|por)\b")
+_VISTO_END_RE = re.compile(r"\b(?:RESULTANDO|CONSIDERANDO|RESUELVE)\b")
+
+
+def operativa(texto: str | None) -> str:
+    """The whole operative part: every numeral of the RESUELVE up to the closing 'Comuníquese'."""
+    text = texto or ""
+    at = text.rfind("RESUELVE")
+    if at == -1:
+        return ""
+    part = text[at + 8: at + 8 + 12000]
+    end = _OPERATIVA_END_RE.search(part)
+    return part[: end.start()] if end else part
+
+
+def visto(texto: str | None) -> str:
+    """The VISTO paragraph: the document's own statement of the matter, before any report."""
+    text = (texto or "")[:6000]
+    end = _VISTO_END_RE.search(text)
+    return text[: end.start()] if end else text[:1500]
+
+
 # --------------------------------------------------------------------------- stage
 
 _PROMULGA_RE = re.compile(
-    r"\bSE PROMULGA\b|\bPROMU?GLA\b|\bPROMULGAR (?:EL|LOS) DECRETO|FICTAMENTE PROMULGAD|^PROMULGACION\b"
+    r"\bSE PROMULGAN?\b|^PROMULGA\b|\bPROMU?GLA\b|\bPROMULGAR (?:EL|LOS) DECRETO|FICTAMENTE PROMULGAD|^PROMULGACION\b"
 )
 _PROYECTO_RE = re.compile(
     r"PROYECTO DE DECRETO|\bANUENCIA\b.{0,40}\bJUNTA\b|\bSOLICIT\w+ ANUENCIA|REMIT\w+ A (?:CONSIDERACION DE )?LA JUNTA"
@@ -202,7 +231,7 @@ _LABEL_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("PRESCRIPCION", "prescripcion", None, r"^PRESCRIPCION"),
     ("OBRAS", "urbanismo_otros", "obras", r"^OBRAS?$|^IAO$|^DEMOLICION|^SERVIDUMBRE|^ESTUDIO DE IMPACTO"),
     ("LLAMADO", "llamado_concurso", None, r"^LLAMADOS?$|^BASES$|^LISTAS? DE PRELACION|^TRIBUNAL(?:ES)? DE CONCURSO"),
-    ("REGLAMENTACION", "reglamentacion", None, r"^REGLAMENT|^TARIFAS?$"),
+    ("REGLAMENTACION", "reglamentacion", None, r"^REGLAMENT|^TARIFAS?$|^NORMATIVA$|^PROTOCOLOS?$"),
     ("REVOCACION STX", "permiso_transporte", "taxi", r"\bSTX\b|^PERMISOS? DE TAXI"),
 ]]
 
@@ -210,7 +239,10 @@ _LABEL_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
 _SUMMARY_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("planilla", "multas_transito_lote", None, r"CUYA MATRICULA SE DETALLA|MATRICULAS? SE DETALLAN? EN LA SIGUIENTE PLANILLA"),
     ("datos personales", "datos_personales", None, r"(?:SUPRIMIR|DISOCIAR) (?:LOS DATOS|LA RESOLUCION|EL NOMBRE)|DATOS PERSONALES CONTENIDOS"),
-    ("acceso informacion", "acceso_informacion", None, r"ACCESO A LA INFORMACION"),
+    # the request itself, not the office ('Unidad de Acceso a la Información') or a protocol about requests
+    ("acceso informacion", "acceso_informacion", None,
+     r"(?:ACCESO A+ LA |SOLICITUD DE )INFORMACION (?:PUBLICA )?TRAMITADA|SOLICITUD(?:ES)? DE ACCESO A+ LA INFORMACION"
+     r"|\bSE DECLARA RESERVADA LA INFORMACION"),
     ("recurso", "recurso", None,
      r"\bRECURSOS? (?:DE (?:REPOSICION|APELACION|REVOCACION|ANULACION)|JERARQUICOS?|INTERPUESTOS?|PRESENTADOS?|ADMINISTRATIVOS?)"
      r"|\bPETICION(?:ES)? ADMINISTRATIVAS?|\bPETICION (?:DEDUCIDA|PROMOVIDA|FORMULADA|PRESENTADA)|EFECTO SUSPENSIVO DEL RECURSO"),
@@ -223,11 +255,16 @@ _SUMMARY_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("viabilidad", "viabilidad_uso", None, r"VIABILIDAD(?:ES)? DE USOS?"),
     ("urbanistica", "excepcion_urbanistica", None,
      r"PUNTO DE VISTA URBAN|MODIFICACION (?:CUALIFICADA|SIMPLE) DEL PLAN|APARTAMIENTOS? NORMATIVOS?"
-     r"|ALTURA (?:MAXIMA )?REGLAMENTARIA|MAYOR APROVECHAMIENTO|PRECIO COMPENSATORIO|\bIMPLANTA(?:CION|R)\b"
+     r"|ALTURA (?:MAXIMA )?REGLAMENTARIA|MAYOR APROVECHAMIENTO|PRECIO COMPENS\w+"
+     # 'Gerencia de Permisos de Implantación y Construcción' is an office, 'permisos de implantación' a procedure
+     r"|(?<!PERMISOS DE )(?<!PERMISO DE )\bIMPLANTA(?:CION|R)\b"
      r"|CARACTER DE TOLERANCIA|COMO TOLERANCIA|\bRETIROS? (?:FRONTAL|LATERAL|POSTERIOR)|FACTOR DE OCUPACION"
-     r"|\bFOS\b|EXCEPCION(?:ES)? A LA NORMATIVA|\bGALIBO"),
+     r"|\bFOS\b|\bFIS\b|FACTOR DE IMPERMEABILIZACION|EXCEPCION(?:ES)? A LA NORMATIVA|\bGALIBO|SOBRE (?:LA )?ALTURA MAXIMA"),
     ("expropiacion", "expropiacion", None, r"\bEXPROPIA"),
-    ("nomenclatura", "nomenclatura", None, r"DESIGNA\w* CON EL NOMBRE|\bNOMENCLATURA|\bCON EL NOMBRE DE\b"),
+    # naming of streets and public spaces; 'la nueva nomenclatura del puesto' is a job title
+    ("nomenclatura", "nomenclatura", None,
+     r"DESIGNA\w* CON (?:EL NOMBRE|LOS NOMBRES)|\bNOMENCLATURA (?:URBANA|DE (?:LAS? )?(?:CALLES?|VIAS?|ESPACIOS?))"
+     r"|COMISION (?:ESPECIAL )?DE NOMENCLATURA|\bCON EL NOMBRE DE\b"),
     ("taxi", "permiso_transporte", "taxi", r"PERMISO\w* (?:DE |PARA )?(?:LA PRESTACION|TAXI)|\bSTX\b"),
     ("exoneracion", "exoneracion", None, r"\bEXONERA(?!\w* DE RESPONSABILIDAD)"),
     ("prescripcion", "prescripcion", None, r"\bPRESCRIPCION"),
@@ -309,13 +346,23 @@ _TEMA_RULES = [(t, s, re.compile(p)) for t, s, p in [
 ]]
 
 _SUBTIPO_RULES = {
-    "recurso": [("reposicion", r"RECURSOS? DE REPOSICION"), ("apelacion", r"RECURSOS? DE APELACION"),
-                ("peticion", r"\bPETICION"), ("revocacion", r"RECURSOS? DE REVOCACION")],
+    # efecto_suspensivo: the stay an appeal against a tender carries is lifted (TOCAF); nothing is decided on it
+    "recurso": [("efecto_suspensivo", r"EFECTO SUSPENSIVO"),
+                ("reposicion", r"RECURSOS? (?:INTERPUESTOS? )?DE REPOSICION"),
+                ("apelacion", r"RECURSOS? (?:INTERPUESTOS? )?DE APELACION"),
+                ("peticion", r"\bPETICION"), ("revocacion", r"RECURSOS? (?:INTERPUESTOS? )?DE REVOCACION"),
+                ("jerarquico", r"RECURSOS? JERARQUICOS?"), ("anulacion", r"RECURSOS? DE ANULACION")],
+    # Taxes and tasas first; then the charges that are prices, not tributes (see EXONERACION_NO_TRIBUTARIA).
     "exoneracion": [("precio_compensatorio", r"PRECIO COMPENSATORIO"),
                     ("contribucion_inmobiliaria", r"CONTRIBUCION INMOBILIARIA"),
                     ("patente", r"PATENTE"), ("espectaculos_publicos", r"ESPECTACULOS PUBLICOS"),
-                    ("multa", r"\bMULTA"), ("uso_sala", r"USO DE (?:LA|LAS) SALAS?|ARRENDAMIENTO"),
-                    ("tasas", r"\bTASAS?\b|TARIFA|SANEAMIENTO"), ("documentos_vehiculares", r"IDENTIFICACION VEHICULAR|PLACAS")],
+                    ("impuesto_baldios", r"IMPUESTO A LOS BALDIOS|EDIFICACION INAPROPIADA"),
+                    ("multa", r"\bMULTA"),
+                    ("uso_sala", r"USO DE (?:LA |LAS |EL |LOS )?(?:SALAS?|SALON|TEATRO|VELODROMO|ANFITEATRO)\b|ARRENDAMIENTO"),
+                    ("documentos_vehiculares", r"IDENTIFICACION VEHICULAR|PLACAS"),
+                    ("tasas", r"\bTASAS?\b|TARIFA|SANEAMIENTO"),
+                    ("canon", r"\bCANON\b"),
+                    ("servicios", r"\bCOSTOS? (?:EQUIVALENTE|CORRESPONDIENTE|DEL? )[^.]{0,60}\bSERVICIO|SERVICIO DE (?:LOS )?INSPECTORES")],
     "adjudicacion": [("ampliacion", r"\bAMPLIA\w* EN UN|^AMPI?L?IACION"),
                      ("compra_directa", r"COMPRA DIRECTA|ART\. ?33"), ("licitacion_abreviada", r"LICITACION ABREVIADA"),
                      ("licitacion_publica", r"LICITACION PUBLICA"), ("pedido_sap", r"PEDIDO SAP"),
@@ -358,6 +405,18 @@ _SUBTIPO_RULES = {
                         ("desafectacion", r"DESAFECTA")],
 }
 _SUBTIPO_RULES = {t: [(s, re.compile(p)) for s, p in rules] for t, rules in _SUBTIPO_RULES.items()}
+# Exemptions from charges that are not tributes: prices for a room, a document, a concession fee, a
+# service, the building-rights price, a fine. v_exoneraciones leaves them to v_exoneraciones_no_tributarias.
+EXONERACION_NO_TRIBUTARIA = ("uso_sala", "documentos_vehiculares", "canon", "servicios", "precio_compensatorio", "multa")
+# What v_recursos does not count as an appeal: petitions (v_peticiones) and the lifting of a stay.
+RECURSO_NO_ES_RECURSO = ("peticion", "efecto_suspensivo")
+
+# A decree stage whose summary does not name the matter ('se promulga el Decreto N', 'anuencia para la
+# construcción de ...'): the VISTO and the operative part say whether it is a building-parameter case.
+_URBANISTICA_CUERPO_RE = re.compile(
+    r"MODIFICACION (?:CUALIFICADA|SIMPLE) DEL PLAN|APARTAMIENTOS? NORMATIVOS?"
+    r"|(?:EXCEDE\w*|SUPERA\w*) (?:LA |EL )?(?:ALTURA|FOS|FIS)\b|SOBRE (?:LA )?ALTURA MAXIMA"
+)       # not 'precio compensatorio' / 'mayor aprovechamiento' alone: general norms and plan instruments set them too
 
 
 def _tipo(summary: str, label: str, tema: str, has_table: bool) -> tuple[str, str | None, str, str]:
@@ -388,8 +447,9 @@ def _subtipo(tipo: str, summary: str, tema: str, default: str | None) -> str | N
 
 # Negative forms first: their spans mask the positive forms they contain.
 _NEGATIVE = [(n, re.compile(p)) for n, p in [
-    ("no_hace_lugar", r"\bNO (?:SE )?HACE\w* LUGAR|\bNO HA LUGAR|\bSE DESESTIMAN?\b|\bDESESTIMAR\b|\bSE RECHAZAN?\b|\bRECHAZAR\b"),
-    ("no_accede", r"\bNO (?:SE )?ACCEDE\w*"),
+    ("no_hace_lugar", r"\bNO (?:SE )?HAC\w+ LUGAR|\bNO HA LUGAR|\bSE DESESTIMAN?\b|\bDESESTIMAR\b|\bSE RECHAZAN?\b|\bRECHAZAR\b"
+     r"|\bNO SE HACE AL? RECURSO"),
+    ("no_accede", r"\bNO (?:SE )?ACCEDE\w*|^NO ACCESO A\b|\bSE DECLARA RESERVADA LA INFORMACION|\bDECLARAR RESERVADA LA INFORMACION"),
     ("deniega", r"\bNO (?:SE )?AUTORIZA\w*|\bSE DENIEGAN?\b|\bDENEGAR\b|\bNO (?:SE )?APRUEBA\w*|\bNO (?:SE )?CONCEDE\w*|\bNO (?:SE )?OTORGA\w*"),
 ]]
 _SPECIFIC = [(n, re.compile(p)) for n, p in [
@@ -410,11 +470,16 @@ _POSITIVE_RE = re.compile(
     r"|\bACEPTA|\bOTORGA|\bREITERA|\bTRASLADA|\bAMPLIA|\bPROMULGA|\bPROMU?GLA|\bREINCORPORA|\bMANTIENE|\bINCLUYE|\bEXCEPTUA"
     r"|\bENCARGA|\bENCOMIEND|\bENCOMENDAR|\bHOMOLOGA|\bCREA\b|\bDISPONE|\bDISPONER|\bCONFIRMA|\bESTABLECE|\bPRESUPUESTA"
     r"|\bREGULARIZA|\bCONSIGNA|\bIMPONE|\bINTEGRA|\bCOMETE\b|\bDA DE BAJA|\bDAR DE BAJA|\bHACE CONSTAR|\bSUSCRIB|\bDESAFECTA"
-    r"|\bADMITE|\bFACULTA|\bINCORPORA|\bRECONOCE|\bSE FIJA\b|\bEXCLUYE|\bSUSPENDER\b|\bTRASLADAR|\bUNIFICA|\bREMIT|\bDEDUCIR|\bPONER DE MANIFIESTO|\bAJUSTA|\bLEVANTAMIENTO"
+    r"|\bADMITE|\bSE LEVANTA\b(?! (?:LA )?CLAUSURA)|\bFACULTA|\bINCORPORA|\bRECONOCE|\bSE FIJA\b|\bEXCLUYE|\bSUSPENDER\b|\bTRASLADAR|\bUNIFICA|\bREMIT|\bDEDUCIR|\bPONER DE MANIFIESTO|\bAJUSTA|\bLEVANTAMIENTO"
 )
 _FOLLOW_NEW_ACT_RE = re.compile(
     r"\bY (?:SE )?(?P<verb>APRUEBAN?|APROBAR|AUTORIZAN?|AUTORIZAR|CONTRATAN?|DESIGNAN?|ADJUDICAN?|MODIFICAN?|MODIFICAR)\b"
 )
+
+
+_QUOTED_ACT_RE = re.compile(r"\b(?:POR|MEDIANTE) (?:LA|EL|LAS|LOS) (?:CUAL|CUALES|QUE)\b")
+_RECURSO_OUTCOMES = {"no_hace_lugar", "no_accede", "parcial", "hace_lugar"}
+_AMPLIA_ACCESO_RE = re.compile(r"^(?:SE )?AMPLIAR?\b.{0,20}\bSOLICITUD DE ACCESO")
 
 
 def _resultado(body: str, tipo: str, etapa: str) -> tuple[str, str]:
@@ -433,6 +498,16 @@ def _resultado(body: str, tipo: str, etapa: str) -> tuple[str, str]:
                 hits.append((m.start(), priority, name))
     if tipo == "reiteracion_gasto":     # the summary quotes what the reiterated resolution did
         hits = [h for h in hits if h[0] < 25]
+    if tipo == "recurso":
+        # 'Se deja sin efecto la Resolución X y se desestima el recurso': the decision on the appeal is the
+        # outcome, wherever it stands. What follows 'por la cual' quotes the appealed act and does not count.
+        quoted = _QUOTED_ACT_RE.search(body)
+        limit = quoted.start() if quoted else len(body)
+        own = [h for h in hits if h[2] in _RECURSO_OUTCOMES and h[0] < limit]
+        if own:
+            hits = own
+    if tipo == "acceso_informacion" and not hits and _AMPLIA_ACCESO_RE.search(body):
+        return "accede", "res:acceso_ampliado"      # more information is handed over on the same request
     if hits:
         start, _, name = min(hits)
         if name == "deja_sin_efecto":
@@ -467,12 +542,11 @@ _PEDIDO_SAP_RE = re.compile(r"(?i)pedido\s+SAP\s*(?:N\S{0,3}\s*)?([A-Z]?\d{6,12}
 def _montos(text: str) -> list[tuple[int, str, float]]:
     """(position, currency, amount) for every amount in `text`, in order."""
     out = []
-    for pattern in ee._MONTO_RES:
-        for m in pattern.finditer(text):
-            value = norm_monto(m.group("cur"), m.group("num"))
-            if value and not value.endswith(" 0.00"):
-                cur, _, num = value.partition(" ")
-                out.append((m.start(), cur, float(num)))
+    for m in ee.monto_matches(text):
+        value = norm_monto(m.group("cur"), m.group("num"))
+        if value and not value.endswith(" 0.00"):
+            cur, _, num = value.partition(" ")
+            out.append((m.start(), cur, float(num)))
     return sorted(out)
 
 
@@ -521,20 +595,48 @@ def _licitacion(text: str) -> str | None:
 # --------------------------------------------------------------------------- urbanism
 
 _M = r"(?P<m>\d{1,3}(?:[.,]\d{1,2})?)\s*(?:m\b|mts?\b|metros)"
+_ALT_KIND = r"(?:reglamentaria|vigente|admisible|admitida|permitida|normativa|de\s+(?:la\s+)?zona)"
 _ALT_REG_RES = [re.compile(p, re.I) for p in [
-    r"altura\s+(?:m[aá]xima\s+)?(?:reglamentaria|vigente|admisible|permitida)(?:\s+(?:para|de|en)\s+la\s+zona)?\s*(?:es\s+)?de\s+" + _M,
+    # 'la altura máxima vigente es 16,5 metros', 'altura normativa vigente es de 16.50 metros',
+    # 'la altura máxima para el padrón es de 16.50 metros', 'superar la altura normativa de 9 metros'
+    r"altura\s+(?:m[aá]xima\s+)?" + _ALT_KIND + r"(?:\s+" + _ALT_KIND + r")?"
+    r"(?:\s+(?:para|de|en)\s+(?:la\s+zona|el\s+padr[oó]n|el\s+predio))?\s*(?:es\s+)?(?:de\s+)?" + _M,
+    r"altura\s+m[aá]xima\s+para\s+(?:la\s+zona|el\s+padr[oó]n|el\s+predio)\s+es\s+de\s+" + _M,
     r"altura\s+m[aá]xima\s+(?:es\s+)?de\s+" + _M + r"\s+(?:reglamentari|vigente)",
     r"(?:los\s+)?" + _M + r"\s+reglamentarios",
+    # 'la superación de la altura máxima de 27 metros'
+    r"(?:super\w+|exced\w+)\s+(?:de\s+)?la\s+altura\s+m[aá]xima\s+de\s+" + _M,
 ]]
+_ALCANZA = r"(?:alcanz(?:ando|ar|an|a)|llegando\s+a|llegar\s+a)"
 _ALT_PROP_RES = [re.compile(p, re.I) for p in [
-    r"alcanzando\s+(?:(?:los|las|una\s+altura(?:\s+total|\s+m[aá]xima)?\s+de)\s+)?(?:\+\s*)?" + _M,
+    # 'alcanzando los 30 metros', 'hasta alcanzar los 27,85 metros', 'alcanzando la cota 12,10 metros'
+    _ALCANZA + r"\s+(?:(?:los|las|la\s+cota|el\s+nivel|una\s+altura(?:\s+total|\s+m[aá]xima)?\s+de)\s+)?(?:\+\s*)?" + _M,
     r"altura\s+(?:propuesta|proyectada|total|resultante)\s+(?:es\s+|ser[aá]\s+)?de\s+(?:\+\s*)?" + _M,
-    r"altura\s+m[aá]xima\s+de\s+\+\s*" + _M,
+    r"altura\s+(?:total\s+|m[aá]xima\s+)?de\s+\+\s*" + _M,          # '+ 47,70 m': a level above grade
+    # 'torres de alturas entre +43,40 y +82,60 (cara superior de losa ...)': no unit, the '+' marks a level
+    r"alturas?\s+entre\s+\+\s*\d{1,3}(?:[.,]\d{1,2})?\s+y\s+\+\s*(?P<m>\d{1,3}(?:[.,]\d{1,2})?)(?!\d)",
 ]]
+# 'exceder en 3,10 metros la altura reglamentaria': the excess, from which the limit follows
+_ALT_EXCESO_RE = re.compile(r"(?i)(?:exced\w+|super\w+)\s+en\s+" + _M + r"\s+(?:de\s+)?la\s+altura")
+# A figure that follows one of these in the same clause measures something else, not the height.
+_NOT_HEIGHT_RE = re.compile(r"(?i)profundidad|\bretiros?\b|voladizo|saliente|distancia|\bancho\b|superficie")
+_CLAUSE_BREAK_RE = re.compile(r";|\s[a-z]\d?\)\s|\n")
+_ALTURA_OBJ = (r"(?:(?:en\s+[\d.,]+\s+(?:m|metros)\s+)?(?:de\s+)?(?:(?:la|el|dicha|los|las)\s+)?)"
+               r"(?:par[aá]metros?\s+de\s+)?(?:l[ií]mite\s+de\s+)?alturas?\b")
 _SUPERA_RE = re.compile(
-    r"(?i)(?<!sin\s)(?<!no\s)\b(?:exced\w+|super\w+)\s+(?:(?:en\s+[\d.,]+\s+(?:m|metros)\s+)?(?:de\s+)?(?:la|el|dicha|los)\s+)?"
-    r"(?:par[aá]metros?\s+de\s+)?(?:l[ií]mite\s+de\s+)?altura\b"
-    r"|\baltura\s+excepcional\b|\bmayor\s+altura\b|\bsobre\s+la\s+altura\s+m[aá]xima\b|\bpor\s+encima\s+de\s+la\s+altura\b"
+    r"(?i)(?<!sin\s)(?<!no\s)(?<!no\sse\s)\b(?:exced\w+|super\w+|sobrepas\w+)\s+" + _ALTURA_OBJ
+    + r"|\bexceso\s+de\s+altura\b|\baumento\s+de\s+altura\b|\baltura\s+excepcional\b|\bmayor(?:es)?\s+alturas?\b"
+    r"|\bsobre\s+(?:la\s+)?altura\s+m[aá]xima\b|\bpor\s+encima\s+de\s+la\s+altura\b"
+    # building above the envelope: 'sobre el nivel de gálibo', 'agregar un nivel ... por sobre el nivel ... del acordamiento en altura'
+    r"|\bsobre\s+(?:el\s+)?nivel\s+de\s+g[aá]libo\b"
+    r"|\b(?:agregar|incorporar|adicionar)\s+(?:un|dos|tres|\d)\s+nivel(?:es)?\b[^.;]{0,160}?\bpor\s+sobre\b[^.;]{0,80}?\baltura\b"
+)
+# Decreto 37.912 ('Alturas en Avenidas'): buildings above the zone's height in the promotion areas, by
+# paying for the extra building rights. No departure from the rules is declared, so the text has no
+# 'apartamiento' wording; the height above the zone's limit is still what the act authorises.
+_D37912_RE = re.compile(r"(?i)decreto\s*(?:N\S{0,3}\s*)?37\.?912\b")
+_D37912_ALTURA_RE = re.compile(
+    r"(?i)mayor\s+aprovechamiento|superaci[oó]n\s+de\s+(?:las?\s+)?alturas?|altura\s+excepcional|alturas\s+en\s+avenidas"
 )
 _NIVELES_RE = re.compile(r"(?i)(?:alcanzando|altura)[^.;]{0,90}?\b(?:y|con)\s+(?:\w+\s+)?(?P<n>\d{1,2})\s+niveles")
 _UI_RE = re.compile(
@@ -548,10 +650,13 @@ _NOTE_CUES = [(name, re.compile(p)) for name, p in [
     ("estacionamiento", r"(?i)d[eé]ficit[^.;]{0,40}estacionamiento|sitios\s+de\s+estacionamiento"),
     ("retiro", r"(?i)\bretiros?\s+(?:frontal|lateral|posterior)"),
     ("FOS", r"\bFOS\b|(?i:factor\s+de\s+ocupaci[oó]n)"),
+    ("FIS", r"\bFIS\b|(?i:factor\s+de\s+impermeabilizaci[oó]n)"),
     ("acordamiento", r"(?i)acordamiento"), ("galibo", r"(?i)g[aá]libo"),
     ("mayor_aprovechamiento", r"(?i)mayor\s+aprovechamiento"),
     ("tolerancia", r"(?i)car[aá]cter\s+de\s+tolerancia|como\s+tolerancia"),
     ("precario_revocable", r"(?i)precario\s+y\s+revocable"),
+    ("regimen_especifico", r"(?i)r[eé]gimen\s+espec[ií]fico"),
+    ("decreto_37912", _D37912_RE.pattern),
 ]]
 
 
@@ -560,16 +665,24 @@ def _metres(patterns, text: str) -> list[float]:
     for pattern in patterns:
         for m in pattern.finditer(text):
             value = float(m.group("m").replace(",", "."))
-            if 2 <= value <= 400:
-                out.append(value)
+            if not 2 <= value <= 400:
+                continue
+            before = text[max(0, m.start() - 90):m.start()]
+            breaks = list(_CLAUSE_BREAK_RE.finditer(before))
+            if _NOT_HEIGHT_RE.search(before[breaks[-1].end():] if breaks else before):
+                continue
+            out.append(value)
     return out
 
 
 def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     both = f"{resumen}\n{texto}"
+    # What the act itself states: summary, VISTO and the operative part. The RESULTANDO is left out of
+    # the yes/no questions because the reports in it also describe what complies ('sin superar ...').
+    foco = f"{resumen}\n{visto(texto)}\n{operativa(texto)}"
     u = Urbanismo(tipo_modificacion=subtipo or "otros")
     if u.tipo_modificacion in ("otros", "implantacion"):      # the body may name the channel the summary omits
-        body_norm = norm_text(dispositivo(texto))
+        body_norm = norm_text(operativa(texto))
         for name, pattern in _SUBTIPO_RULES["excepcion_urbanistica"][:2]:
             if pattern.search(body_norm):
                 u.tipo_modificacion = name
@@ -578,9 +691,16 @@ def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     prop = _metres(_ALT_PROP_RES, both)
     u.altura_reglamentaria_m = min(reg) if reg else None
     u.altura_propuesta_m = max(prop) if prop else None
-    u.supera_altura = bool(_SUPERA_RE.search(both)) or bool(
+    exceso = _metres([_ALT_EXCESO_RE], both)      # a measured excess is a statement of fact wherever it stands
+    if u.altura_reglamentaria_m is None and u.altura_propuesta_m is not None:
+        if exceso and 0 < u.altura_propuesta_m - max(exceso) < u.altura_propuesta_m:
+            u.altura_reglamentaria_m = round(u.altura_propuesta_m - max(exceso), 2)
+    if _SUPERA_RE.search(foco) or exceso or (
         u.altura_reglamentaria_m and u.altura_propuesta_m and u.altura_propuesta_m > u.altura_reglamentaria_m
-    )
+    ):
+        u.supera_altura, u.regimen_altura = True, "apartamiento"
+    if _D37912_RE.search(both) and (_D37912_ALTURA_RE.search(both) or u.supera_altura):
+        u.supera_altura, u.regimen_altura = True, "decreto_37912"
     niveles = [int(m.group("n")) for m in _NIVELES_RE.finditer(both)]
     u.niveles = max(niveles) if niveles else None
     padrones: list[str] = []
@@ -641,6 +761,9 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
     tipo, subtipo, rule, source = _tipo(summary, label, tema_n, has_fines_table)
     if tipo == "otros" and etapa in ("proyecto_decreto", "promulgacion"):
         tipo, rule, source = etapa, f"tipo:etapa:{etapa}", "resumen"
+    if (tipo in ("proyecto_decreto", "promulgacion") or (tipo == "urbanismo_otros" and etapa in ("proyecto_decreto", "promulgacion"))) \
+            and _URBANISTICA_CUERPO_RE.search(norm_text(f"{visto(texto)}\n{operativa(texto)}")):
+        tipo, subtipo, rule, source = "excepcion_urbanistica", None, "tipo:cuerpo:urbanistica", "cuerpo"
     reglas.append(rule)
     if tipo == "multas_transito_lote":
         etapa = "delegada" if organo != "INTENDENTE" else "directa"
@@ -714,7 +837,7 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
     acto.caso_clave = caso_clave(expediente, acto.decreto_numero, numero)
     if tipo == "otros":
         acto.confianza = "baja"
-    elif source == "tema" or resultado == "otros":
+    elif source in ("tema", "cuerpo") or resultado == "otros":
         acto.confianza = "media"
     else:
         acto.confianza = "alta"

@@ -139,11 +139,13 @@ Views:
 | `v_actos` | resolution | `actos` plus numero, fecha, anio, departamento, tema, expediente, resumen, source_url |
 | `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
 | `v_decretos` | decree case | what went to the Junta and what came back, `dias_en_junta` |
-| `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, heights in metres, `padrones`, `precio_compensatorio_ui`, `exoneracion_pct` |
-| `v_excepciones_altura` | case | the subset whose text says the regulatory height is exceeded |
-| `v_exoneraciones` | case | `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `numeros` |
+| `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `padrones`, `precio_compensatorio_ui`, `exoneracion_pct` |
+| `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit; `regimen_altura` = `apartamiento` (a departure from the rules) or `decreto_37912` (extra height the Alturas en Avenidas decree allows for a price) |
+| `v_exoneraciones` | case | exemptions from tributes (taxes and tasas): `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `numeros` |
+| `v_exoneraciones_no_tributarias` | case | exemptions from prices that are not tributes: `concepto` (uso_sala, documentos_vehiculares, canon, servicios), same other columns |
 | `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda` |
-| `v_recursos` | resolution | `tipo_recurso` (reposicion, apelacion, peticion), `resultado`, `resolucion_impugnada`, `organo_impugnado` |
+| `v_recursos` | resolution | appeals proper: `tipo_recurso` (reposicion, apelacion, revocacion, null = not stated), `resultado`, `decision` (rechazado, acogido, acogido_parcial, otro), `resolucion_impugnada`, `organo_impugnado` |
+| `v_peticiones` | resolution | administrative petitions (not appeals), same columns as `v_recursos` |
 | `v_multas` | resolution | administrative fines: `motivo`, `infractor`, `monto_ur` |
 | `v_acceso_informacion` | request (expediente) | `resultado`, `tuvo_prorroga` |
 | `v_multas_por_matricula` | traffic fine | plate lookup: `where matricula = 'SBC1234'` (uppercase, no spaces or dashes) |
@@ -160,19 +162,28 @@ How to report a count taken from this tier:
   `etapa_alcanzada in ('promulgacion', 'directa', 'delegada') and resultado = 'autoriza'`;
   `etapa_alcanzada = 'proyecto_decreto'` is a request still at the Junta, or one whose
   promulgation is outside the loaded dates. Report the two separately.
-- Known edges, say which side you took: `v_recursos` includes administrative petitions
-  (`tipo_recurso = 'peticion'`), which are not appeals; `v_exoneraciones.tributo` includes
-  `uso_sala` and `documentos_vehiculares`, which are charges and not taxes;
+- What the views count, say it in the answer: `v_recursos` has appeals only ("appeals rejected"
+  is `decision = 'rechazado'`); administrative petitions are in `v_peticiones`, and the lifting
+  of the stay of an appeal against a tender is in neither (`actos.subtipo =
+  'efecto_suspensivo'`). `v_exoneraciones` has exemptions from taxes and tasas, including the
+  revoked ones (`resultado = 'deja_sin_efecto'`) and the few whose tribute is not named
+  (`tributo is null`); room hire, vehicle documents, concession fees and service costs are in
+  `v_exoneraciones_no_tributarias`. If the user asks for "exoneraciones" without more, give the
+  tribute count and mention the other view's count in one line.
   `v_acceso_informacion` counts requests while `v_actos` counts resolutions (a deadline
   extension and the answer are two resolutions of one request); a few reiterations of spending
   are filed under another tema or classified as another act, so
   `tipo_acto = 'reiteracion_gasto'` and `tema_norm = 'REITERACION DE GASTO'` can differ by one
   or two: give the `tipo_acto` count and mention the difference if you see it.
-- `v_excepciones_altura` only has the cases whose text was recognized as exceeding the height.
-  It misses some worded differently, such as implantations under Decreto N.º 37.912
-  ("superación de alturas máximas", e.g. Res. 4428/26): also look at
-  `v_excepciones_urbanisticas where supera_altura = 0` and at the keyword cross-check, and add
-  what you find, saying so.
+- `v_excepciones_altura` has the cases whose act lets a building exceed the zone's height:
+  stated in the summary, the VISTO or the operative part, or measured in the text, or
+  authorised under Decreto N.º 37.912 (Alturas en Avenidas, e.g. Res. 4428/26). Split the count
+  by `regimen_altura`: `apartamiento` rows are exceptions to the rules (modificación cualificada
+  or simple), `decreto_37912` rows are buildings above the zone's base height that the decree
+  itself allows against payment, which the IMM does not call an exception. A row with
+  `resultado = 'prorroga'` extends an exception granted earlier: do not count it as a new one.
+  A height discussed only in the reports of an impact study is not in the view: the keyword
+  cross-check finds those, add what you find, saying so.
 - The tier is rule-based. For a number that matters, cross-check with a keyword count and
   explain any difference instead of hiding it.
 
@@ -187,6 +198,10 @@ Traffic fines (`multas_transito` and the `v_multas_*` views):
   and never present a ranking by period as when the offences happened.
 - `monto_ur` is empty for `patente_deuda` rows (the fine is a share of the unpaid tax). Totals
   in UR exclude them: say so.
+- `regimen` separates two kinds of fine that share the lists: `transito` (offences against the
+  traffic ordinance) and `sucive_patente` (circulating with unpaid patente, a fine of 25% of the
+  annual patente under the SUCIVE rules; it is the largest group). For "traffic offences" or
+  "what are drivers fined for", filter `regimen = 'transito'` or report the two apart.
 - Fines applied are not fines paid.
 - A plate lookup returns the fines of that plate only. Never join a plate to a person's name
   or C.I., and do not look for the owner elsewhere in the corpus.
@@ -346,12 +361,13 @@ User: "¿Cuántas excepciones se dieron en los últimos años para construir tor
 **Example 2. Appeals and outcomes (exact, outcome from the summary).**
 User: "How many appeals did the Intendencia reject last month?"
 
-`select tipo_recurso, resultado, count(*) from v_recursos where fecha between ... group by 1, 2`.
-Give the totals of the view by `resultado` first, then split appeals proper (reposición,
-apelación) from administrative petitions. Answer in English: "In December 2026 (the data
-covers 2026-12-01 to 2026-12-30) 29 resolutions rejected an appeal or petition ('no se hace
-lugar'), 3 upheld one in part and 6 upheld one in full. This is an exact count of the
-wording of the summaries. Examples: Res. 4893/26 (rejected), Res. 4780/26 (partly upheld)."
+`select tipo_recurso, decision, count(*) from v_recursos where fecha between ... group by 1, 2`.
+The view has appeals only; run the same query on `v_peticiones` and report petitions on their
+own line. Answer in English: "In December 2026 (the data covers 2026-12-01 to 2026-12-30) N
+resolutions rejected an appeal ('no se hace lugar'), P upheld one in part and Q upheld one in
+full; another M rejected an administrative petition, which is not an appeal. This is an exact
+count of the wording of the summaries. Examples: Res. 4893/26 (appeal rejected), Res. 4780/26
+(petition, partly upheld)."
 
 **Example 3. Observed spending (exact count, careful framing).**
 User: "¿Cuántos gastos observados por el Tribunal de Cuentas reiteró la Intendencia este mes?"
