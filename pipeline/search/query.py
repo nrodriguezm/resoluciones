@@ -158,10 +158,8 @@ def _entity_condition(entity, alias: str = "e") -> tuple[str, list]:
         return "0", []
     parts, params = [], []
     for token in tokens:
-        parts.append(
-            f"({alias}.valor_norm like ? escape '\\' or reso_norm({alias}.nombre) like ? escape '\\')"
-        )
-        params += [_like(token), _like(token)]
+        parts.append(f"{alias}.valor_norm like ? escape '\\'")
+        params.append(_like(token))
     return " and ".join(parts), params
 
 

@@ -9,6 +9,7 @@ dependencies = [
     "lxml>=5.1",
     "sqlite-vec>=0.1.6",
     "fastembed>=0.4",
+    "mcp>=2,<3",
 ]
 
 [project.scripts]

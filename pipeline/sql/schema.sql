@@ -35,7 +35,7 @@ create table if not exists resoluciones (
   parsed_at     text not null default (datetime('now'))
 );
 create index if not exists resoluciones_fecha on resoluciones(fecha);
-create index if not exists resoluciones_depto_tema on resoluciones(departamento, tema);
+create index if not exists resoluciones_depto_tema_fecha on resoluciones(departamento, tema, fecha);
 create index if not exists resoluciones_numero on resoluciones(numero);
 create index if not exists resoluciones_expediente on resoluciones(expediente);
 
@@ -91,6 +91,7 @@ create table if not exists resolucion_entities (
   primary key (resolucion_id, entity_id, rol)
 );
 create index if not exists resolucion_entities_entity on resolucion_entities(entity_id);
+create index if not exists resolucion_entities_rol on resolucion_entities(rol, entity_id, resolucion_id);
 
 -- Telemetry: every job run writes a row.
 create table if not exists pipeline_runs (
