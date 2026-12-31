@@ -26,6 +26,7 @@ from markupsafe import Markup, escape
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from pipeline.tools import core
+from pipeline.tools.privacy import MASK, _CI_CELL, mask_ci, mask_known  # noqa: F401 (re-exported)
 from pipeline.web import charts
 
 HERE = Path(__file__).parent
@@ -47,40 +48,7 @@ ETAPAS = {"proyecto_decreto": "proyecto (en la Junta)", "promulgacion": "promulg
 
 # ---------------------------------------------------------------- privacy: C.I. masking
 
-MASK = "•••"
-_CI_LABELED = re.compile(
-    # \[ \] : search snippets wrap matched words in brackets ("[cédula] de [identidad] N° ...")
-    r"(?<![\w.])\[?(?:C\.[ ]?I\.?|CI|[Cc][eé]dula\]?(?:\s+\[?de\]?\s+\[?[Ii]dentidad)?)\]?(?![\w])"
-    r"[\s:]*(?:(?:N(?:ro|[º°o])?\.?\s?[º°]?|n[uú]mero)\s*)?:?\s*\[?\d[\d.\s]{3,10}\d\]?(?:\s?-\s?\d)?(?!\d)"
-)
-_CI_DOTTED_DV = re.compile(r"(?<![\d.])\d\.\d{3}\.\d{3}\s?-\s?\d(?!\d)")
-# Staff tables ("| 5248/25 1234567 | NOMBRE |", "| V 1234567 |"): a 7-8 digit number that closes a cell.
-# or opens one ("| 1234567 3 | NOMBRE"). An integer amount alone in a table cell is masked too; that is
-# the accepted cost.
-_CI_TABLE = re.compile(r"(?<![\d./,])(?:\d\.\d{3}\.\d{3}|\d{7,8})(?:-\d)?(?=\s*\|)")
-_CI_TABLE_START = re.compile(r"(?<=\|\s)((?:V\s)?(?:\d{1,5}/\d\d\s)?)(?:\d\.\d{3}\.\d{3}|\d{7,8})(?:-\d)?(?!\d|[.,]\d)")
-_CI_CELL = re.compile(r"\d{6,8}")
-
-
-def mask_ci(text: str) -> str:
-    """Replace identity-card numbers with a mask. Over-masking is preferred to leaking."""
-    if not text or not any(ch.isdigit() for ch in text):
-        return text
-    text = _CI_LABELED.sub(f"C.I. {MASK}", text)
-    text = _CI_DOTTED_DV.sub(MASK, text)
-    text = _CI_TABLE.sub(MASK, text)
-    return _CI_TABLE_START.sub(lambda m: m.group(1) + MASK, text)
-
-
-def mask_known(text: str, ci_values: list[str]) -> str:
-    """Also mask the numbers the entity index knows to be a C.I. in this resolution."""
-    for value in ci_values:
-        digits = re.sub(r"\D", "", value or "")
-        if len(digits) < 6:
-            continue
-        pattern = r"(?<!\d)" + r"[.\s]?".join(digits) + r"(?:\s?-\s?\d|\d)?(?!\d)"
-        text = re.sub(pattern, MASK, text)
-    return mask_ci(text)
+# The patterns live in pipeline.tools.privacy so the tool layer (MCP over HTTP) masks the same way.
 
 
 def _finalize(value):

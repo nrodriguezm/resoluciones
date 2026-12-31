@@ -571,3 +571,67 @@ def test_cli_sql_table_json_and_errors(dbfile, capsys):
     assert code == 0 and json.loads(out)["total"] == 2
     code, out, _ = run_cli(capsys, ["tool"])
     assert code == 0 and "sql_query(sql, [params], [max_rows])" in out
+
+
+# ---------------------------------------------------------------- HTTP hardening (auth, masking, cap)
+
+def test_bearer_auth_rejects_missing_and_wrong_tokens():
+    import anyio
+    from pipeline.tools import mcp_server
+
+    seen = []
+
+    async def inner(scope, receive, send):
+        seen.append(scope)
+
+    app = mcp_server.BearerAuth(inner, "t" * 32)
+
+    async def call(headers):
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await app({"type": "http", "headers": headers}, None, send)
+        return sent
+
+    assert anyio.run(call, [])[0]["status"] == 401
+    assert anyio.run(call, [(b"authorization", b"Bearer nope")])[0]["status"] == 401
+    assert anyio.run(call, [(b"authorization", ("Bearer " + "t" * 32).encode())]) == [] and len(seen) == 1
+
+
+def test_non_loopback_bind_needs_a_token(monkeypatch):
+    from pipeline.tools import mcp_server
+
+    monkeypatch.delenv("RESO_MCP_TOKEN", raising=False)
+    assert mcp_server.run(warm=False, http="0.0.0.0:1") == 2
+    monkeypatch.setenv("RESO_MCP_TOKEN", "short")
+    assert mcp_server.run(warm=False, http="10.0.0.5:1") == 2
+
+
+def test_mask_result_hides_ci_everywhere():
+    from pipeline.tools import privacy
+
+    known = frozenset({"45678901", "4567890"})
+    out = privacy.mask_result(
+        {"rows": [{"texto": "titular de la C.I. 1.234.567-8 y 45678901", "monto": 1234567, "padron": "118170"},
+                  {"tipo": "ci", "nombre": "C.I. 7.654.321-0", "valor_norm": "76543210"}],
+         "note": ["cédula de identidad N° 2.345.678-9"]}, known)
+    text = str(out)
+    for leaked in ("1.234.567", "45678901", "7.654.321", "76543210", "2.345.678"):
+        assert leaked not in text
+    assert out["rows"][0]["monto"] == 1234567 and out["rows"][0]["padron"] == "118170"
+    assert out["rows"][1]["tipo"] == "ci"
+
+
+def test_render_result_masks_and_caps(dbfile, monkeypatch):
+    import json
+    from pipeline.tools import mcp_server
+
+    monkeypatch.setitem(mcp_server.OPTIONS, "mask_ci", True)
+    monkeypatch.setitem(mcp_server.OPTIONS, "max_chars", 0)
+    text, is_error = mcp_server.render_result("sql_query", {"sql": "select 'C.I. 1.234.567-8' as x"})
+    assert not is_error and "1.234.567" not in text
+    monkeypatch.setitem(mcp_server.OPTIONS, "max_chars", 50)
+    text, is_error = mcp_server.render_result("describe_schema", {})
+    assert is_error and json.loads(text)["error"]["type"] == "result_too_large"

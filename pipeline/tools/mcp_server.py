@@ -5,7 +5,9 @@ schemas are the registry's own, byte for byte. Tool results are JSON text; a too
 the registry's structured `{"error": {...}}` with isError set, so the client model can fix
 its call. stdout belongs to the protocol: nothing else may print there.
 """
+import hmac
 import json
+import os
 import sys
 import threading
 
@@ -17,6 +19,7 @@ from mcp.server.stdio import stdio_server
 from pipeline.tools import core
 
 SERVER_NAME = "resoluciones"
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
 INSTRUCTIONS = (
     "Resolutions of the Intendencia de Montevideo in a local database. Call describe_schema "
     "first. Use count_resoluciones / sql_query for exact numbers, search_resoluciones to find "
@@ -35,15 +38,38 @@ async def _list_tools(ctx, params) -> types.ListToolsResult:
     )
 
 
+# Set by run(): over HTTP the caller is another machine, so C.I. numbers are masked in every
+# result and a result has a total size cap. stdio keeps the raw registry unless RESO_MASK_CI=1.
+OPTIONS = {"mask_ci": os.getenv("RESO_MASK_CI", "") == "1",
+           "max_chars": int(os.getenv("RESO_MCP_MAX_RESULT_CHARS", "0") or 0)}
+HTTP_MAX_RESULT_CHARS = 200_000
+
+
+def render_result(name: str, arguments: dict) -> tuple[str, bool]:
+    """Run a tool and return (JSON text, is_error), with masking and the size cap applied."""
+    result = core.call_tool(name, arguments)
+    if OPTIONS["mask_ci"]:
+        from pipeline.tools import privacy
+
+        result = privacy.mask_result(result, privacy.known_ci_digits())
+    text = json.dumps(result, ensure_ascii=False, default=str)
+    limit = OPTIONS["max_chars"]
+    if limit and len(text) > limit:
+        result = {"error": {
+            "type": "result_too_large", "truncated": True,
+            "message": f"the result is {len(text)} characters, over the limit of {limit}",
+            "hint": "ask for fewer rows or columns (max_rows, limit, max_chars), aggregate with "
+                    "count/group by, or page with limit/offset",
+        }}
+        text = json.dumps(result, ensure_ascii=False)
+    return text, "error" in result
+
+
 async def _call_tool(ctx, params) -> types.CallToolResult:
     # core.call_tool validates the arguments and never raises; it runs in a worker thread
     # so a slow query does not block the protocol loop.
-    result = await anyio.to_thread.run_sync(core.call_tool, params.name, params.arguments or {})
-    text = json.dumps(result, ensure_ascii=False, default=str)
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=text)],
-        is_error="error" in result,
-    )
+    text, is_error = await anyio.to_thread.run_sync(render_result, params.name, params.arguments or {})
+    return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=is_error)
 
 
 def build_server() -> Server:
@@ -67,9 +93,28 @@ def parse_bind(value: str) -> tuple[str, int]:
     return host, int(port)
 
 
-def http_app(server: Server, host: str, allowed_hosts: list[str] | None = None):
-    """Starlette app serving the registry over streamable HTTP on /mcp. There is NO
-    authentication: bind it to loopback or to a private (Tailscale/VPN) address only.
+class BearerAuth:
+    """ASGI wrapper: every HTTP request must carry `Authorization: Bearer <token>`."""
+
+    def __init__(self, app, token: str):
+        self.app, self.expected = app, f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            given = dict(scope.get("headers") or []).get(b"authorization", b"")
+            if not hmac.compare_digest(given, self.expected):
+                body = b'{"error": {"type": "unauthorized", "message": "missing or wrong bearer token"}}'
+                await send({"type": "http.response.start", "status": 401, "headers": [
+                    (b"content-type", b"application/json"), (b"www-authenticate", b"Bearer"),
+                    (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+def http_app(server: Server, host: str, allowed_hosts: list[str] | None = None, token: str | None = None):
+    """Starlette app serving the registry over streamable HTTP on /mcp. With `token`, every
+    request needs `Authorization: Bearer <token>`; without one, bind loopback only.
     Requests whose Host header is not the bind address, loopback or an explicitly allowed
     name are rejected (DNS-rebinding protection)."""
     from mcp.server.transport_security import TransportSecuritySettings
@@ -83,10 +128,11 @@ def http_app(server: Server, host: str, allowed_hosts: list[str] | None = None):
     )
     # Stateless + JSON responses: every request stands alone, so a restart of this server
     # or of the client never leaves a dead session behind.
-    return server.streamable_http_app(
+    app = server.streamable_http_app(
         streamable_http_path="/mcp", host=host, stateless_http=True, json_response=True,
         transport_security=security,
     )
+    return BearerAuth(app, token) if token else app
 
 
 def run(warm: bool = True, http: str | None = None, allowed_hosts: list[str] | None = None) -> int:
@@ -96,12 +142,17 @@ def run(warm: bool = True, http: str | None = None, allowed_hosts: list[str] | N
         import uvicorn
 
         host, port = parse_bind(http)
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            print(f"reso mcp: WARNING: binding {host}; this endpoint has no authentication, "
-                  "expose it only on a private (Tailscale/VPN) interface", file=sys.stderr)
-        print(f"reso mcp: serving {len(core.TOOLS)} tools on http://{host}:{port}/mcp (streamable HTTP)",
-              file=sys.stderr)
-        uvicorn.run(http_app(build_server(), host, allowed_hosts), host=host, port=port, log_level="warning")
+        token = os.getenv("RESO_MCP_TOKEN", "").strip()
+        if host not in LOOPBACK and len(token) < 24:
+            print(f"reso mcp: refusing to bind {host} without authentication: set RESO_MCP_TOKEN "
+                  "(24 characters or more) or bind loopback", file=sys.stderr)
+            return 2
+        OPTIONS["mask_ci"] = os.getenv("RESO_MASK_CI", "1") != "0"
+        OPTIONS["max_chars"] = OPTIONS["max_chars"] or HTTP_MAX_RESULT_CHARS
+        print(f"reso mcp: serving {len(core.TOOLS)} tools on http://{host}:{port}/mcp (streamable HTTP, "
+              f"{'bearer token' if token else 'no auth, loopback'}, C.I. masking "
+              f"{'on' if OPTIONS['mask_ci'] else 'OFF'}, result cap {OPTIONS['max_chars']} chars)", file=sys.stderr)
+        uvicorn.run(http_app(build_server(), host, allowed_hosts, token or None), host=host, port=port, log_level="warning")
         return 0
     print(f"reso mcp: serving {len(core.TOOLS)} tools on stdio", file=sys.stderr)
     anyio.run(_serve, build_server())

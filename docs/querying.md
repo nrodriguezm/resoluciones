@@ -352,3 +352,16 @@ approved. `monto_ur` is null for `patente_deuda` rows (25% of the annual patente
 speeding (`hasta_20`, `21_a_30`, `31_a_doble`, `doble_o_mas`). Plates are never joined to people.
 `select * from multas_transito_docs where completo = 0` lists any document whose table was not
 parsed in full.
+
+## HTTP server: authentication, masking, size cap
+
+`reso mcp --http` is what a remote bot talks to. Over HTTP (not stdio):
+
+| Setting | Effect |
+|---|---|
+| `RESO_MCP_TOKEN` | every request needs `Authorization: Bearer <token>`; wrong or missing gives 401 JSON. Binding a non-loopback address without a token of 24+ characters is refused |
+| `RESO_MCP_ALLOWED_HOSTS` / `--allow-host` | extra `Host` values accepted (a tunnel hostname); others get 421 |
+| `RESO_MASK_CI` | C.I. numbers are masked in every tool result (patterns plus every number the entity index knows as a C.I.). On by default over HTTP (`0` turns it off), off over stdio (`1` turns it on) |
+| `RESO_MCP_MAX_RESULT_CHARS` | total size cap of one result, 200,000 by default over HTTP; a larger result becomes an error `result_too_large` with `truncated: true` and a hint |
+
+Code: `pipeline/tools/mcp_server.py`, `pipeline/tools/privacy.py`.
