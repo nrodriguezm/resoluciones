@@ -8,8 +8,9 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 
 - Roadmap: `docs/plan.md` and the Roadmap tracking issue #37 (epics #23-#28 with sub-issues).
 - All current code is on branch `local-semantic-pipeline` (draft PR #21); `main` still has the old scaffold.
-- Deployment to spider1 is studied in `docs/deploy-spider1.md` and **not executed**; changing that
-  stack needs the owner's approval.
+- The retrieval loop runs on spider1 (container `resoluciones-loop`, data in `~/resoluciones-data`
+  there; see `docs/deploy-spider1.md`). Do not start `scripts/backfill.sh` anywhere else while it runs.
+  The gateway / MCP / Telegram part of that document is **not executed** and needs the owner's approval.
 
 ## Architecture
 

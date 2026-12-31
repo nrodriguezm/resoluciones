@@ -1,7 +1,27 @@
 # Deploying to spider1: study
 
-Status: **study only. Nothing described here has been executed.** spider1 was inspected read-only
-over SSH on 2026-12-31; no file, container or setting was changed. Tracking issue: #1.
+Status (2026-12-31): **the retrieval worker is installed and running on spider1**; everything else
+in this document (MCP server, gateway, Telegram) is still a study and has not been executed.
+
+## Installed: retrieval worker
+
+| | |
+|---|---|
+| Code | `~/resoluciones` (clone of this repo, branch `local-semantic-pipeline`) |
+| Data | `~/resoluciones-data` (raw HTML, `resoluciones.db`, models, `logs/backfill.log`) |
+| Container | `resoluciones-loop`, image `resoluciones:local`, compose project `resoluciones` (`deploy/spider1/docker-compose.yml`), `restart: unless-stopped`, 8 CPUs |
+| What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then re-walks the last 120 days once a day and the last 7 days every 6 hours |
+
+It is a separate compose project and does not touch the `openclaw-resoluciones` gateway stack.
+The copy of the data on the workstation is a frozen snapshot from the moment of the move; **do not
+start the loop on the workstation again** while this worker runs (one crawler only).
+
+```bash
+ssh spider1 'tail -n 20 ~/resoluciones-data/logs/backfill.log'            # progress
+ssh spider1 'cd ~/resoluciones && git pull && docker compose -f deploy/spider1/docker-compose.yml up -d --build'   # update
+ssh spider1 'docker stop resoluciones-loop'                               # stop (safe at any time)
+ssh spider1 'docker exec resoluciones-loop uv run reso stats'             # counts
+```
 
 ## What is on spider1 today
 
