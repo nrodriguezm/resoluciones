@@ -241,7 +241,7 @@ so today's DB counts are for December 2026 only. The site counts are the only mu
 - **Recipe (authoritative):**
   ```sql
   select substr(fecha,1,7) mes, count(*) n from resoluciones
-  where reso_norm(tema) like 'REITERACI%' or reso_norm(resumen) like '%REITERA%GASTO%' or reso_norm(resumen) like '%REITERA%PAGO%'
+  where tema_norm like 'REITERACI%' or reso_norm(resumen) like '%REITERA%GASTO%' or reso_norm(resumen) like '%REITERA%PAGO%'
   group by 1 order by 1
   ```
   Reason of the observation: FTS `"articulo 33" AND tocaf`, `"articulo 13" AND tocaf`, `"articulo 211"`. Beneficiary: entities with `rol='proveedor'`.
@@ -253,7 +253,7 @@ so today's DB counts are for December 2026 only. The site counts are the only mu
 - **Pregunta:** ¿Qué pagos se autorizaron o convalidaron a favor de X? (Authorized and validated payments.)
 - **Vocabulary** [DB]: `Se convalida el pago de la suma de $ ... IVA incluido, convalidación Nº ...`; `Convalidar lo actuado y autorizar el pago de $ ... a favor de ..., RUT ...`; `SE AUTORIZA LA TRANSFERENCIA AL FIDEICOMISO ...`; `AUTORIZAR EL MONTO ESTIMADO DE PAGO ... SUBSIDIO`; `apoyo económico`; `partida especial ... sujeta a rendición de cuentas`.
 - **Where:** tema `PAGOS` (42), `PAGO` (13), `AUTORIZACION DE PAGO` (8), `AUTORIZACIONES PAGO/GASTOS` (13), `AUTORIZACIONES DE PAGOS` (3), `AUTORIZACIONES` under RECURSOS FINANCIEROS.
-- **Recipe:** `sql_query` on `reso_norm(tema) like '%PAGO%'` for counts; totals need the `monto` entities (valor_norm like `UYU 236024.09`, `USD 13863.64`) and are approximate: say so.
+- **Recipe:** `sql_query` on `tema_norm like '%PAGO%'` for counts; totals need the `monto` entities (valor_norm like `UYU 236024.09`, `USD 13863.64`) and are approximate: say so.
 - **Traps:** "convalidar" means the spending happened before it was authorized, worth flagging but frequent; one resolution can hold several amounts (instalments, IVA); delegated /5000 payment summaries name no beneficiary.
 - **Verified example:** [DB] 5065/26 (public transport subsidy, $ 2,088,294,077), 5063/26, 5173/26 (fideicomiso transfer), 1745/26/5000 (convalidación), 594/26/8000.
 
@@ -300,7 +300,7 @@ so today's DB counts are for December 2026 only. The site counts are the only mu
 - **Pregunta:** ¿Quién cobra compensaciones especiales u horas extras por encima del tope? (Special compensations and overtime.)
 - **Vocabulary** [DB]: `SE AUTORIZA EL PAGO DE UNA COMPENSACIÓN ESPECIAL MENSUAL ... EQUIVALENTE A LA DIFERENCIA ENTRE EL GRADO SIR 4 ... Y EL GRADO SIR 11`; `COMPENSACIÓN ESPECIAL POR ÚNICA VEZ`; `Se autoriza a ... a realizar horas extras al amparo del Art. R.175.6 del Vol. III`; `Se exceptúa horas extras a ...` (exception to the cap, R.175.3 / R.175.5); `EXTENSIÓN HORARIA - SE REINCORPORA AL RÉGIMEN DE EXTENSIÓN HORARIA A 8 HORAS`; `Se asigna viático con rendición`; `ayuda económica`.
 - **Where:** tema COMPENSACIONES ADICIONALES (28), HORAS EXTRAS (10, /5100), HORAS EXTRAS (175.6) (18, /5110), EXTENSIONES HORARIAS (13), VIATICOS (7), AYUDA ECONOMICA (8+), DESCANSOS COMPENSATORIOS (6).
-- **Recipe:** counts by `reso_norm(tema)`; amounts only where the body states them (`monto` entities); per person via `find_entities`.
+- **Recipe:** counts by `tema_norm`; amounts only where the body states them (`monto` entities); per person via `find_entities`.
 - **Traps:** "compensación" is also `precio compensatorio` (urbanism) and `descanso compensatorio`; delegated summaries name the person but not the amount; this is the category where the privacy rule matters most: aggregate freely, do not build a per-person pay profile.
 - **Verified example:** [DB] 4838/26 (monthly special compensation, SIR 4 to SIR 11), 5116/26 (one-off), 935/26/5110 (R.175.6), 752/26/5100 (exception), 4937/26 (extensión horaria).
 
@@ -356,7 +356,7 @@ so today's DB counts are for December 2026 only. The site counts are the only mu
               when reso_norm(resumen) like '%SE HACE LUGAR%' or reso_norm(resumen) like '%HACER LUGAR%' then 'acogido'
               else 'otro' end resultado, count(*) n
   from resoluciones
-  where reso_norm(resumen) like '%RECURSO%' or reso_norm(resumen) like '%PETICION%' or reso_norm(tema) like '%RECURSO%'
+  where reso_norm(resumen) like '%RECURSO%' or reso_norm(resumen) like '%PETICION%' or tema_norm like '%RECURSO%'
   group by 1
   ```
 - **Traps:** test "no se hace lugar" **before** "se hace lugar" (substring); `RECURSOS` is also a word in department names (RECURSOS FINANCIEROS, RECURSOS HUMANOS), so never match the department; "no se accede" also appears for access-to-information; court cases (TCA) are outside the corpus.
@@ -384,7 +384,7 @@ so today's DB counts are for December 2026 only. The site counts are the only mu
               when reso_norm(resumen) like 'SE ACCEDE%' then 'concedido'
               when reso_norm(resumen) like '%PRORROGA%' then 'prorroga'
               else 'otro' end resultado, count(*) n
-  from resoluciones where reso_norm(tema) = 'ACCESO A LA INFORMACION' group by 1
+  from resoluciones where tema_norm = 'ACCESO A LA INFORMACION' group by 1
   ```
   Topic of the requests: `search_resoluciones(query='...', tema='ACCESO A LA INFORMACION')` (semantic works well here because the body paraphrases the request).
 - **Traps:** the requester is anonymous by design; a prórroga and the later answer are two rows for one request (same expediente: use the `expediente` entity to pair them); the answer itself is not in the resolution.

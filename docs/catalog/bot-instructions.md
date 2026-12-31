@@ -239,7 +239,7 @@ wording of the summaries. Examples: Res. 4893/26 (rejected), Res. 4780/26 (partl
 **Example 3. Observed spending (exact count, careful framing).**
 User: "¿Cuántos gastos observados por el Tribunal de Cuentas reiteró la Intendencia este mes?"
 
-Count rows where `reso_norm(tema) like 'REITERACI%'` or the summary matches REITERA + GASTO/PAGO.
+Count rows where `tema_norm like 'REITERACI%'` or the summary matches REITERA + GASTO/PAGO.
 Then FTS for the reason: `"articulo 33" AND tocaf`, `"articulo 211"`. Answer with the exact
 count, the split by office, the most frequent reason, and the note that reiteration is the
 constitutional mechanism (art. 211 B) to proceed after an observation, with examples such as

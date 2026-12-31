@@ -46,11 +46,13 @@ process_range() {  # from to
   fi
   log "$(uv run reso parse 2>&1 | tail -1)"
   log "$(uv run reso entities 2>&1 | tail -1)"
+  log "$(uv run reso aliases 2>&1 | tail -1)"
   if uv run reso facts --help >/dev/null 2>&1; then
     log "$(uv run reso facts 2>&1 | tail -1)"
   fi
   if [ -e "$DATA_DIR/.embed-enabled" ]; then
     log "$(uv run reso embed 2>&1 | tail -1)"
+      log "$(uv run reso classify 2>&1 | tail -1)"   # needs embeddings
   fi
 }
 

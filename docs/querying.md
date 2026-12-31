@@ -59,7 +59,7 @@ SQLite message when there is one, so a model can correct its query and retry.
 - `chunks` + `chunks_vec`: the embedded text pieces (`chunks_vec.rowid = chunks.id`).
 - `reso_norm(text)` is available in `sql_query`: uppercase, accents stripped. The source writes
   the same departamento with and without accents, so compare with
-  `reso_norm(departamento) = 'ASESORIA JURIDICA'` (the non-SQL tools already do this).
+  `departamento_norm = 'ASESORIA JURIDICA'` (the non-SQL tools already do this).
 
 FTS5 `MATCH` syntax (tokenizer `unicode61 remove_diacritics`: case and accents are ignored):
 
@@ -80,7 +80,7 @@ All of these run against the current database (`uv run reso ...`).
 ### 1. Logic: resolutions per departamento
 
 ```bash
-uv run reso sql "select reso_norm(departamento) as departamento, count(*) as n
+uv run reso sql "select departamento_norm as departamento, count(*) as n
                  from resoluciones group by 1 order by n desc limit 10"
 ```
 
@@ -106,7 +106,7 @@ uv run reso sql "select substr(fecha,1,4) as anio, count(*) as n, min(fecha) as 
 
 ```bash
 uv run reso sql "select tema, count(*) as n from resoluciones
-                 where reso_norm(departamento) = ? and fecha between ? and ?
+                 where departamento_norm = ? and fecha between ? and ?
                  group by 1 order by n desc limit 15" \
   -p "SECRETARIA GENERAL" -p 2026-12-01 -p 2026-12-31
 ```
@@ -162,7 +162,7 @@ uv run reso sql "select r.numero, r.fecha, r.tema, snippet(resoluciones_fts, 3, 
 ### 7. Entities: companies appearing as supplier, by departamento
 
 ```bash
-uv run reso sql "select reso_norm(r.departamento) as departamento, e.nombre as empresa,
+uv run reso sql "select r.departamento_norm as departamento, e.nombre as empresa,
                         count(distinct r.id) as resoluciones
                  from resolucion_entities re
                  join entities e on e.id = re.entity_id

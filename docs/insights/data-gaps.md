@@ -38,7 +38,7 @@ Ordered by how much each one limits the products in `mvp-proposals.md`. Evidence
   by 0308/26" look the same; 0308/26 alone is cited by 524 of 1,041 [16].
 
   ```sql
-  select reso_norm(tema) t, count(*) n from resoluciones
+  select tema_norm t, count(*) n from resoluciones
   where fecha between '2026-12-01' and '2026-12-31' group by 1 order by 1;
   ```
 

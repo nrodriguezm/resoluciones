@@ -52,9 +52,9 @@ is recoverable from the number alone, without parsing the signature.
 25, resignations 17. Disciplinary matters are rare: 4 sumarios, 4 administrative investigations.
 
 ```sql
-select reso_norm(departamento) d, reso_norm(tema) t, count(*) n from resoluciones
+select departamento_norm d, tema_norm t, count(*) n from resoluciones
 where fecha between '2026-12-01' and '2026-12-31'
-  and reso_norm(departamento) in ('GESTION HUMANA Y RECURSOS MATERIALES',
+  and departamento_norm in ('GESTION HUMANA Y RECURSOS MATERIALES',
       'ADMINISTRACION DE RECURSOS HUMANOS','ADMINISTRACION DE PERSONAL')
 group by 1, 2 order by 1, 3 desc;
 ```
@@ -84,7 +84,7 @@ All 81 cite Constitution art. 211 lit. B as the basis for reiterating.
 
 ```sql
 select motivo, count(*) n, group_concat(distinct d) departamentos from (
-  select reso_norm(departamento) d,
+  select departamento_norm d,
     case when seg like '%20.451%' then 'Ley 20.451 art. 4'
          when seg like '%86 de la Constituci%' then 'Constitucion art. 86'
          when seg like '%33%TOCAF%' or seg like '%33%Texto Ordenado%' or seg like '%artículo 33%' then 'TOCAF art. 33'
@@ -95,7 +95,7 @@ select motivo, count(*) n, group_concat(distinct d) departamentos from (
                substr(texto, case when instr(texto,'observ') > 0 then instr(texto,'observ')
                                   else instr(texto,'oberv') end, 330) seg
         from resoluciones
-        where fecha between '2026-12-01' and '2026-12-31' and reso_norm(tema) like '%REITERACION%'))
+        where fecha between '2026-12-01' and '2026-12-31' and tema_norm like '%REITERACION%'))
 group by 1 order by n desc;
 ```
 
@@ -123,19 +123,19 @@ select count(*) n, sum(mx) total, min(mx), max(mx) from (
                 join entities e on e.id = re.entity_id
                 where re.resolucion_id = r.id and e.tipo = 'monto' and e.valor_norm like 'UYU %') mx
   from resoluciones r
-  where r.fecha between '2026-12-01' and '2026-12-31' and reso_norm(r.tema) like '%REITERACION%'
+  where r.fecha between '2026-12-01' and '2026-12-31' and r.tema_norm like '%REITERACION%'
     and r.texto like '%finalizaron su vínculo%');
 
 select count(distinct e.id) ruts from resolucion_entities re join entities e on e.id = re.entity_id
 join resoluciones r on r.id = re.resolucion_id
-where r.fecha between '2026-12-01' and '2026-12-31' and reso_norm(r.tema) like '%REITERACION%'
+where r.fecha between '2026-12-01' and '2026-12-31' and r.tema_norm like '%REITERACION%'
   and r.texto like '%finalizaron su vínculo%' and e.tipo = 'rut' and re.rol <> 'propio';
 
-select reso_norm(tema) t, count(*) n, sum(texto like '%Servicio de Locomoci%') locomocion,
+select tema_norm t, count(*) n, sum(texto like '%Servicio de Locomoci%') locomocion,
        sum(texto like '%onvalid%') convalida
 from resoluciones where fecha between '2026-12-01' and '2026-12-31'
-  and reso_norm(departamento) = 'GESTION HUMANA Y RECURSOS MATERIALES'
-  and reso_norm(tema) in ('PAGOS','REITERACION DE GASTO') group by 1;
+  and departamento_norm = 'GESTION HUMANA Y RECURSOS MATERIALES'
+  and tema_norm in ('PAGOS','REITERACION DE GASTO') group by 1;
 ```
 
 Caveat: exact wording match; amounts are entity-derived (one amount per text here, so max = the
@@ -163,7 +163,7 @@ select dias, count(*) n from (
   join resolucion_entities re on re.resolucion_id = r.id and re.rol = 'cita'
   join entities e on e.id = re.entity_id and e.tipo = 'resolucion'
   join resoluciones x on x.numero = e.valor_norm and x.id <> r.id
-  where r.fecha between '2026-12-01' and '2026-12-31' and reso_norm(r.tema) like '%REITERACION%'
+  where r.fecha between '2026-12-01' and '2026-12-31' and r.tema_norm like '%REITERACION%'
     and reso_norm(x.tema) not like '%REITERACION%' group by r.id) group by 1;
 
 select count(*) n, sum(mx) total, sum(mx is not null) con_monto from (
@@ -171,7 +171,7 @@ select count(*) n, sum(mx) total, sum(mx is not null) con_monto from (
                 join entities e on e.id = re.entity_id
                 where re.resolucion_id = r.id and e.tipo = 'monto' and e.valor_norm like 'UYU %') mx
   from resoluciones r
-  where r.fecha between '2026-12-01' and '2026-12-31' and reso_norm(r.tema) like '%REITERACION%');
+  where r.fecha between '2026-12-01' and '2026-12-31' and r.tema_norm like '%REITERACION%');
 ```
 
 Caveat: entity-derived. "Largest amount per resolution" understates multi-invoice reiterations (a
@@ -191,7 +191,7 @@ Policía de Montevideo (1921/26/1000) and the JCDecaux invoice above.
 select r.numero, r.fecha, substr(r.resumen, 1, 160) from resoluciones_fts f
 join resoluciones r on r.id = f.rowid
 where resoluciones_fts match '"fuera de fecha"' and r.fecha between '2026-12-01' and '2026-12-31'
-  and reso_norm(r.tema) like '%REITERACION%';
+  and r.tema_norm like '%REITERACION%';
 ```
 
 Caveat: exact wording (9 rows); the tenth art. 13 case words it differently.
@@ -220,9 +220,9 @@ acts (4868/26, 4872/26, 5073/26), twice together with Polticor SA. Extensions un
 100% (4970/26, 5172/26) and 99.01% (5167/26, 8,000 waste containers from Atma SA, USD 244,000).
 
 ```sql
-select numero, tema, reso_norm(departamento) d, resumen from resoluciones
+select numero, tema, departamento_norm d, resumen from resoluciones
 where fecha between '2026-12-01' and '2026-12-31'
-  and reso_norm(tema) in ('ADJUDICACIONES','AMPLIACIONES') order by numero;
+  and tema_norm in ('ADJUDICACIONES','AMPLIACIONES') order by numero;
 ```
 
 Caveat: amounts were read from the 17 summaries by hand (three summaries give no amount: 4868, 5048,
@@ -250,9 +250,9 @@ select count(*) n, sum(mx) total, min(mx), max(mx) from (
   join resolucion_entities re on re.resolucion_id = r.id
   join entities e on e.id = re.entity_id and e.tipo = 'monto' and e.valor_norm like 'UYU %'
   where r.fecha between '2026-12-01' and '2026-12-31' and r.resumen like '%INACOOP%'
-    and reso_norm(r.tema) = 'CONVENIOS/CONTRATOS' group by r.id);
+    and r.tema_norm = 'CONVENIOS/CONTRATOS' group by r.id);
 
-select numero, reso_norm(departamento) d, tema, substr(resumen, 1, 200) from resoluciones
+select numero, departamento_norm d, tema, substr(resumen, 1, 200) from resoluciones
 where fecha between '2026-12-01' and '2026-12-31' and reso_norm(resumen) like '%FIDEICOMISO%';
 ```
 
@@ -301,7 +301,7 @@ from resoluciones r
 join resolucion_entities re on re.resolucion_id = r.id and re.rol = 'cita'
 join entities e on e.id = re.entity_id and e.tipo = 'resolucion'
 join resoluciones x on x.numero = e.valor_norm and x.id <> r.id
-where r.fecha between '2026-12-01' and '2026-12-31' and reso_norm(r.tema) like '%REITERACION%'
+where r.fecha between '2026-12-01' and '2026-12-31' and r.tema_norm like '%REITERACION%'
   and reso_norm(x.tema) not like '%REITERACION%' order by r.fecha limit 60;
 ```
 
@@ -388,7 +388,7 @@ from (select r.texto, (select max(cast(substr(e.valor_norm,4) as real)) from res
                        join entities e on e.id = re.entity_id
                        where re.resolucion_id = r.id and e.tipo = 'monto' and e.valor_norm like 'UR %') ur
       from resoluciones r
-      where r.fecha between '2026-12-01' and '2026-12-31' and reso_norm(r.tema) = 'MULTAS');
+      where r.fecha between '2026-12-01' and '2026-12-31' and r.tema_norm = 'MULTAS');
 ```
 
 Caveat: the UR total is an upper reading (largest UR per text; some texts quote an earlier fine).
@@ -413,7 +413,7 @@ select case when s like '%NO HACER LUGAR%' or s like '%NO SE HACE LUGAR%' or s l
             else 'otro' end resultado, count(*) n
 from (select reso_norm(resumen) s from resoluciones
       where fecha between '2026-12-01' and '2026-12-31'
-        and (reso_norm(tema) like '%RECURSO%' or reso_norm(tema) = 'NO HACER LUGAR'))
+        and (tema_norm like '%RECURSO%' or tema_norm = 'NO HACER LUGAR'))
 group by 1;
 ```
 
@@ -433,7 +433,7 @@ select case when s like '%PRORROG%' then 'prorroga del plazo' when s like '%PARC
             when s like '%HACER LUGAR%' or s like '%HACE LUGAR%' or s like '%ACCEDE%' then 'concedido'
             else 'otro' end resultado, count(*) n
 from (select reso_norm(resumen) s from resoluciones
-      where fecha between '2026-12-01' and '2026-12-31' and reso_norm(tema) = 'ACCESO A LA INFORMACION')
+      where fecha between '2026-12-01' and '2026-12-31' and tema_norm = 'ACCESO A LA INFORMACION')
 group by 1;
 ```
 

@@ -9,6 +9,7 @@ JOB_MODULES = [
     "pipeline.jobs.aliases",    # reso aliases
     "pipeline.jobs.facts",      # reso facts
     "pipeline.jobs.embed",      # reso embed
+    "pipeline.jobs.classify",   # reso classify
     "pipeline.jobs.search",     # reso search / entity / related / topics
     "pipeline.jobs.run_all",    # reso run
     "pipeline.jobs.sql",        # reso sql / tool

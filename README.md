@@ -35,11 +35,23 @@ Data lives in `data/` (gitignored): `data/raw/YYYY/MM/<unid>.html`, `data/resolu
 |---|---|---|---|
 | Collect | `reso crawl` | site | `raw_documents`, raw HTML files |
 | Parse | `reso parse` | raw HTML | `resoluciones` (+ FTS) |
-| Entities | `reso entities` | `resoluciones.texto` | `entities`, `resolucion_entities` |
+| Entities | `reso entities` | `resoluciones.texto` | `entities` (+ trigram name index), `resolucion_entities`, `entity_extractions` |
+| Aliases | `reso aliases` | `entities`, `resolucion_entities`, `resoluciones.firmante` | `entity_aliases` |
 | Embed | `reso embed` | `resoluciones` | `chunks`, `chunks_vec` |
 | Search | `reso search / topics / entity / related / stats` | all | nothing |
 
 Every stage is idempotent, resumable, and logs a row to `pipeline_runs`.
+
+Data quality, applied on the way in:
+
+- Categories: `departamento` / `tema` keep the source spelling; `departamento_norm` / `tema_norm`
+  hold the canonical value (no accents, reviewed near-duplicates merged). The alias map is data:
+  `pipeline/config/category_aliases.py`. Topics, filters and counts use the canonical columns.
+- Entity variants: `reso aliases` links forms of one person or organization (same C.I., same
+  RUT, same signer and office, same name without the legal suffix; no fuzzy matching). Entity
+  search resolves through `entity_aliases`, so either form returns every resolution.
+- Schema changes are additive and applied by `pipeline/db.py` on connect; stored derived
+  columns are refreshed in small batches by the parse and entities jobs.
 Schema: `pipeline/sql/schema.sql`. Settings and env overrides: `pipeline/config/settings.py`.
 
 ## Privacy

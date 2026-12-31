@@ -100,6 +100,8 @@ def _cmd_entity(args) -> int:
         return 0
     e = detail["entity"]
     print(f"{e['tipo']}: {e['nombre']}  (id {e['id']}, {e['resoluciones']} resoluciones)")
+    if e.get("variantes"):
+        print("También como: " + "; ".join(f"{v['nombre']} (id {v['id']}, {v['metodo']})" for v in e["variantes"]))
     print("Resoluciones:")
     for r in detail["resoluciones"]:
         print(f"  {_line(r)}  rol: {r['rol'] or '-'}")
@@ -109,7 +111,7 @@ def _cmd_entity(args) -> int:
             print(f"      > {r['contexto']}")
     print("Entidades relacionadas:")
     for rel in detail["relacionadas"]:
-        print(f"  {rel['compartidas']:>4}  {rel['tipo']:<13} {rel['nombre']}  (id {rel['id']})")
+        print(f"  {rel['compartidas']:>4}/{rel['resoluciones']:<5} x{rel['lift']:<7g} {rel['tipo']:<13} {rel['nombre']}  (id {rel['id']})")
     if not detail["relacionadas"]:
         print("  (ninguna)")
     return 0
