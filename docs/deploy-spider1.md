@@ -7,7 +7,7 @@ in this document (MCP server, gateway, Telegram) is still a study and has not be
 
 | | |
 |---|---|
-| Code | `~/resoluciones` (clone of this repo, branch `local-semantic-pipeline`) |
+| Code | `~/resoluciones` (clone of this repo, branch `main`) |
 | Data | `~/resoluciones-data` (raw HTML, `resoluciones.db`, models, `logs/backfill.log`) |
 | Container | `resoluciones-loop`, image `resoluciones:local`, compose project `resoluciones` (`deploy/spider1/docker-compose.yml`), `restart: unless-stopped`, 8 CPUs |
 | What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then re-walks the last 120 days once a day and the last 7 days every 6 hours |

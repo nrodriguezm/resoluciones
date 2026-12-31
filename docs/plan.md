@@ -4,8 +4,7 @@ High-level roadmap. The live version is the tracking issue on GitHub (#37, "Road
 track and the work items as sub-issues; this file explains the order and the reasons.
 
 Snapshot (2026-12-31): May to December 2026 ingested and processed (about 9,000 resolutions, 262,000
-traffic-fine rows); the retrieval loop is walking back to 2022. All code is on the branch
-`local-semantic-pipeline` (draft PR #21); nothing is merged to `main`.
+traffic-fine rows); the retrieval loop is walking back to 2022. The pipeline was merged to `main` in PR #21.
 
 ## Tracks
 
@@ -20,7 +19,7 @@ traffic-fine rows); the retrieval loop is walking back to 2022. All code is on t
 
 ## Order of work
 
-1. **Merge PR #21** after a review. Everything below builds on it.
+1. ~~Merge PR #21~~ Done (2026-12-31).
 2. **Finish the backfill** (track A). Nothing else should compete with it for the site: one crawler,
    2.5 s between requests. While it runs, re-check parse failures, new topic spellings and rule
    misses as each older year arrives.
