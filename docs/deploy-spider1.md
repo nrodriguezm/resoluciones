@@ -12,7 +12,12 @@ in this document (MCP server, gateway, Telegram) is still a study and has not be
 | Container | `resoluciones-loop`, image `resoluciones:local`, compose project `resoluciones` (`deploy/spider1/docker-compose.yml`), `restart: unless-stopped`, 8 CPUs |
 | What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then re-walks the last 120 days once a day and the last 7 days every 6 hours |
 
-It is a separate compose project and does not touch the `openclaw-resoluciones` gateway stack.
+Also installed (2026-12-31): `resoluciones-mcp`, the query tools over MCP with a bearer token, C.I.
+masking and a result cap (`docs/querying.md`). It is published on spider1's loopback only
+(`127.0.0.1:8791`); the token is in `~/resoluciones/deploy/spider1/.env` on the host. The chat bot is
+hosted elsewhere (omnius on Cloud Run) and will reach it through a tunnel that does not exist yet.
+
+Both containers are in a separate compose project and do not touch the `openclaw-resoluciones` gateway stack.
 The copy of the data on the workstation is a frozen snapshot from the moment of the move; **do not
 start the loop on the workstation again** while this worker runs (one crawler only).
 
