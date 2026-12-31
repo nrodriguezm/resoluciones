@@ -44,6 +44,12 @@ process_range() {  # from to
     sleep 900
     return 1
   fi
+  local incomplete=0
+  if echo "$out" | grep -Eq 'pending=[1-9]'; then
+    # The crawl gave up with documents still to fetch (usually the start of a block).
+    # Process what arrived, then wait and retry this range instead of moving on.
+    incomplete=1
+  fi
   log "$(uv run reso parse 2>&1 | tail -1)"
   log "$(uv run reso entities 2>&1 | tail -1)"
   log "$(uv run reso aliases 2>&1 | tail -1)"
@@ -52,7 +58,12 @@ process_range() {  # from to
   fi
   if [ -e "$DATA_DIR/.embed-enabled" ]; then
     log "$(uv run reso embed 2>&1 | tail -1)"
-      log "$(uv run reso classify 2>&1 | tail -1)"   # needs embeddings
+    log "$(uv run reso classify 2>&1 | tail -1)"   # needs embeddings
+  fi
+  if [ "$incomplete" = 1 ]; then
+    log "range $1..$2 still has pending documents; sleeping 30 min before retrying it"
+    sleep 1800
+    return 1
   fi
 }
 
