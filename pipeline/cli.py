@@ -11,6 +11,8 @@ JOB_MODULES = [
     "pipeline.jobs.run_all",    # reso run
     "pipeline.jobs.sql",        # reso sql / tool
     "pipeline.jobs.mcp",        # reso mcp
+    "pipeline.jobs.ask",        # reso ask
+    "pipeline.jobs.telegram",   # reso telegram
 ]
 
 

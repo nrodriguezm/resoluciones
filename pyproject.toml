@@ -10,6 +10,7 @@ dependencies = [
     "sqlite-vec>=0.1.6",
     "fastembed>=0.4",
     "mcp>=2,<3",
+    "anthropic>=1",
 ]
 
 [project.scripts]
