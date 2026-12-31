@@ -78,6 +78,8 @@ while true; do
   # Some offices publish weeks late, so once a day re-walk the last 120 days.
   if [ "$last_long" != "$(date +%F)" ]; then
     process_range "$(date -d '120 days ago' +%F)" "$(date -d yesterday +%F)" && last_long="$(date +%F)"
+    # Daily digest to Telegram: only new watch hits are reported (watch_hits); a no-op without a token.
+    [ "$last_long" = "$(date +%F)" ] && log "digest: $(uv run reso digest --days 7 --send -o /dev/null 2>&1 | tail -1)"
   else
     process_range "$(date -d '7 days ago' +%F)" "$(date -d yesterday +%F)"
   fi

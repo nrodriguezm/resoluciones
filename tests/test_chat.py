@@ -577,6 +577,60 @@ def test_telegram_commands_do_not_use_the_engine():
     assert engine.questions == ["/comando_raro que es una pregunta"]
 
 
+def test_telegram_digest_and_watch_commands_do_not_use_the_engine():
+    asked = {"digest": [], "watch": []}
+
+    def digest(days):
+        asked["digest"].append(days)
+        return f"**Novedades** de {days} días: [201/41](http://example.invalid/1)"
+
+    def watch(arguments):
+        asked["watch"].append(arguments)
+        if arguments[:1] == ["boom"]:
+            raise RuntimeError("database is locked")
+        return "Listo: #1 [rut] RUT 219999990019"
+
+    api = FakeTelegram([update(1, "/digest"), update(2, "/digest 30"), update(3, "/digest@reso_test_bot 9999"),
+                        update(4, "/digest mañana"), update(5, "/watch add rut 219999990019"),
+                        update(6, "/watch"), update(7, "/watch boom"), update(8, "/digest 3", user=666)])
+    engine = FakeEngine()
+    bot = make_bot(api, engine, digest=digest, watch=watch)
+    bot.poll_once(timeout=0)
+    texts = [m["text"] for m in api.sent()]
+    assert engine.questions == [] and len(texts) == 7                     # the stranger got nothing
+    assert asked["digest"] == [tg.DIGEST_DEFAULT_DAYS, 30, tg.DIGEST_MAX_DAYS]
+    assert texts[0] == '<b>Novedades</b> de 7 días: <a href="http://example.invalid/1">201/41</a>'
+    assert texts[3].startswith("Uso: /digest [días]")
+    assert asked["watch"] == [["add", "rut", "219999990019"], [], ["boom"]]
+    assert texts[4] == "Listo: #1 [rut] RUT 219999990019" and texts[6] == tg.MSG_WATCH_FAILED
+
+    def broken(days):
+        raise RuntimeError("no such table")
+
+    api = FakeTelegram([update(1, "/digest")])
+    bot = make_bot(api, engine, digest=broken)
+    bot.poll_once(timeout=0)
+    assert [m["text"] for m in api.sent()] == [tg.MSG_DIGEST_FAILED]
+
+
+def test_send_text_reaches_every_chat_in_chunks_and_never_polls():
+    api = FakeTelegram()
+    text = "\n\n".join(f"**Bloque {i}** " + "palabra " * 120 for i in range(8))     # about 8000 characters
+    assert tg.send_text(TOKEN, {OWNER, -500}, text, client=api.client) == 2
+    assert set(api.methods()) == {"sendMessage"}                           # no getUpdates: a polling bot is not disturbed
+    assert {m["chat_id"] for m in api.sent()} == {OWNER, -500} and len(api.sent(OWNER)) >= 3
+    assert all(len(m["text"]) <= tg.TELEGRAM_LIMIT and m["parse_mode"] == "HTML" for m in api.sent())
+    with pytest.raises(tg.TelegramError, match="RESO_TELEGRAM_ALLOWED is empty"):
+        tg.send_text(TOKEN, set(), "x", client=api.client)
+
+    def refuse(request):
+        return httpx.Response(403, json={"ok": False, "error_code": 403, "description": "bot was blocked by the user"})
+
+    with pytest.raises(tg.TelegramError) as caught:
+        tg.send_text(TOKEN, {OWNER}, "x", client=httpx.Client(transport=httpx.MockTransport(refuse)))
+    assert "403" in str(caught.value) and TOKEN not in str(caught.value)
+
+
 def test_telegram_reset_starts_a_new_conversation():
     api = FakeTelegram([update(1, "uno")])
     engine = FakeEngine()

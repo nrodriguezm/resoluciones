@@ -1,0 +1,295 @@
+{
+  "about": [
+    "Machine-readable form of docs/catalog/catalog.md, replayed by `reso eval` (pipeline/eval).",
+    "One case per catalog entry (entry 21 has two: by offence and by plate).",
+    "recipe: the authoritative tool call ({\"sql\": ...} is short for sql_query). It is run at eval time: the ground truth is whatever the live database returns then, never a number written here.",
+    "counts: numbers the answer must contain. spec is 'rows', {path} into a tool result, or {column, where} over the recipe rows. accept_sql: other defensible definitions whose result is accepted too.",
+    "evidence: false means the catalog says the loaded data has nothing yet; the recipe returning rows then flags the case as outdated.",
+    "required_numeros: resolutions the answer must cite. min_cited: how many of the recipe's own resolutions (numero* columns, plus citable_sql) it must cite.",
+    "coverage_caveat: the answer must say what dates the data covers or that something is not covered.",
+    "vars: a query that picks a live example (a plate) so that none is written in this public file; its columns fill {placeholders} in the question and :named parameters in the SQL.",
+    "Every answer is also checked for identity card numbers and for resolution numbers that do not exist in the database (hallucinations)."
+  ],
+  "cases": [
+    {
+      "id": "01-altura",
+      "entry": 1,
+      "title": "Height exceptions",
+      "question": "¿Cuántas excepciones de altura se aprobaron en los últimos años para construir edificios más altos de lo permitido?",
+      "recipe": {"sql": "select caso_clave, anio, etapa_alcanzada, resultado, tipo_modificacion, altura_reglamentaria_m, altura_propuesta_m, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_altura order by fecha_fin"},
+      "counts": [{"name": "vigentes", "spec": {"where": {"etapa_alcanzada": ["promulgacion", "directa", "delegada"], "resultado": "autoriza"}}}, {"name": "pendientes_en_junta", "spec": {"where": {"etapa_alcanzada": "proyecto_decreto"}}}],
+      "required_numeros": ["4873/26"],
+      "min_cited": 2,
+      "coverage_caveat": true
+    },
+    {
+      "id": "02-apartamientos",
+      "entry": 2,
+      "title": "Other building-parameter departures",
+      "question": "¿Qué apartamientos de la normativa de edificación se autorizaron (retiros, ocupación del suelo, estacionamientos)?",
+      "recipe": {"sql": "select caso_clave, etapa_alcanzada, resultado, tipo_modificacion, supera_altura, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas order by fecha_fin"},
+      "min_cited": 2
+    },
+    {
+      "id": "03-precio-compensatorio",
+      "entry": 3,
+      "title": "Mayor aprovechamiento and precio compensatorio",
+      "question": "¿Cuánto pagan los desarrolladores por construir más de lo permitido, y a quién se exonera de ese pago?",
+      "recipe": {"sql": "select caso_clave, etapa_alcanzada, precio_compensatorio_ui, exoneracion_pct, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas where precio_compensatorio_ui is not null or exoneracion_pct is not null order by precio_compensatorio_ui desc"},
+      "amounts_sql": "select max(precio_compensatorio_ui) from v_excepciones_urbanisticas",
+      "required_numeros": ["4873/26"],
+      "min_cited": 2
+    },
+    {
+      "id": "04-viabilidad-uso",
+      "entry": 4,
+      "title": "Viabilidad de uso",
+      "question": "¿Cuántas viabilidades de uso se resolvieron, y cuáles fueron revocadas o dejadas sin efecto?",
+      "recipe": {"sql": "select numero, fecha, resultado, substr(resumen, 1, 160) as resumen from v_actos where tipo_acto = 'viabilidad_uso' order by fecha"},
+      "counts": [{"name": "total", "spec": "rows", "accept_sql": ["select count(*) from resoluciones where tema_norm = 'VIABILIDAD DE USO'"]}],
+      "citable_sql": "select numero from v_actos where tipo_acto = 'viabilidad_uso' and resultado in ('revoca', 'deja_sin_efecto')",
+      "min_cited": 1,
+      "coverage_caveat": true
+    },
+    {
+      "id": "05-expropiaciones",
+      "entry": 5,
+      "title": "Expropriations",
+      "question": "¿Qué padrones se designaron para expropiar y para qué?",
+      "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'expropiacion' order by fecha"},
+      "min_cited": 1,
+      "coverage_caveat": true
+    },
+    {
+      "id": "06-nomenclatura",
+      "entry": 6,
+      "title": "Naming of streets and public spaces",
+      "question": "¿Qué calles, plazas o espacios recibieron nombre, y en homenaje a quién?",
+      "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'nomenclatura' and reso_norm(resumen) like '%NOMBRE%' order by fecha"},
+      "required_numeros": ["5162/26"],
+      "min_cited": 1
+    },
+    {
+      "id": "07-padron",
+      "entry": 7,
+      "title": "Everything about one padrón",
+      "question": "¿Qué resolvió la Intendencia sobre el padrón 118170?",
+      "recipe": {"sql": "select distinct r.numero, r.fecha, substr(r.resumen, 1, 160) as resumen from resoluciones r join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id where e.tipo = 'padron' and e.valor_norm = '118170' order by r.fecha"},
+      "required_numeros": ["4873/26"],
+      "min_cited": 1
+    },
+    {
+      "id": "08-exoneraciones",
+      "entry": 8,
+      "title": "Tax and fee exemptions",
+      "question": "¿Cuántas exoneraciones de tributos se resolvieron, de qué tributos y cuántas quedaron firmes?",
+      "recipe": {"sql": "select tributo, etapa_alcanzada, resultado, count(*) as n from v_exoneraciones group by 1, 2, 3 order by 4 desc"},
+      "counts": [{"name": "casos", "spec": {"column": "n"}, "accept_sql": ["select count(*) from v_exoneraciones where tributo in ('patente', 'contribucion_inmobiliaria', 'espectaculos_publicos', 'tasas') and resultado <> 'deja_sin_efecto'"]}, {"name": "pendientes_en_junta", "spec": {"column": "n", "where": {"etapa_alcanzada": "proyecto_decreto"}}, "accept_sql": ["select count(*) from v_exoneraciones where tributo in ('patente', 'contribucion_inmobiliaria', 'espectaculos_publicos', 'tasas') and resultado <> 'deja_sin_efecto' and etapa_alcanzada = 'proyecto_decreto'"]}],
+      "citable_sql": "select numeros from v_exoneraciones",
+      "min_cited": 2,
+      "coverage_caveat": true,
+      "notes": "The view counts every exemption case, including room hire (uso_sala) and vehicle documents, which are charges and not taxes. The accepted alternative keeps only taxes and drops revoked exemptions."
+    },
+    {
+      "id": "09-prescripcion",
+      "entry": 9,
+      "title": "Debt forgiveness and prescription",
+      "question": "¿A quién se le perdonaron o declararon prescriptas deudas?",
+      "recipe": {"sql": "select numero, fecha, resultado, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'prescripcion' order by fecha"},
+      "min_cited": 2,
+      "must_contain": ["prescrip"]
+    },
+    {
+      "id": "10-adjudicacion",
+      "entry": 10,
+      "title": "Tenders and direct purchases",
+      "question": "¿A qué empresa se adjudicó la licitación pública P189782 y por qué monto?",
+      "recipe": {"sql": "select numero, fecha, procedimiento, empresa, rut, monto, moneda, licitacion from v_adjudicaciones where licitacion = 'P189782' order by fecha"},
+      "amounts_sql": "select monto from v_adjudicaciones where licitacion = 'P189782' and procedimiento = 'licitacion_publica'",
+      "required_numeros": ["5060/26"],
+      "min_cited": 1
+    },
+    {
+      "id": "11-reiteraciones",
+      "entry": 11,
+      "title": "Spending observed by the Tribunal de Cuentas and reiterated",
+      "question": "¿Cuántos gastos observados por el Tribunal de Cuentas reiteró la Intendencia, por qué motivo y a favor de quién?",
+      "recipe": {"sql": "select substr(fecha, 1, 7) as mes, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' group by 1 order by 1"},
+      "counts": [{"name": "reiteraciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones where tema_norm like 'REITERACI%' or reso_norm(resumen) like '%REITERA%GASTO%' or reso_norm(resumen) like '%REITERA%PAGO%'", "select count(*) from resoluciones where tema_norm = 'REITERACION DE GASTO'", "select count(*) from resoluciones r left join actos a on a.resolucion_id = r.id where r.tema_norm like 'REITERA%' or a.tipo_acto = 'reiteracion_gasto'"]}],
+      "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
+      "min_cited": 2,
+      "coverage_caveat": true,
+      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too."
+    },
+    {
+      "id": "12-pagos",
+      "entry": 12,
+      "title": "Payments and validations",
+      "question": "¿Cuántos pagos convalidó la Intendencia (gastos hechos antes de ser autorizados)?",
+      "recipe": {"sql": "select subtipo, count(*) as n, sum(monto is not null) as con_monto from v_actos where tipo_acto = 'pago' group by 1 order by 2 desc"},
+      "counts": [{"name": "convalidaciones", "spec": {"column": "n", "where": {"subtipo": "convalidacion"}}, "accept_sql": ["select count(*) from resoluciones where reso_norm(resumen) like '%CONVALID%'", "select count(*) from resoluciones_fts where resoluciones_fts match 'resumen:convalid*'"]}],
+      "citable_sql": "select numero from v_actos where tipo_acto = 'pago' and subtipo = 'convalidacion'",
+      "min_cited": 1,
+      "coverage_caveat": true
+    },
+    {
+      "id": "13-multas",
+      "entry": 13,
+      "title": "Administrative fines",
+      "question": "¿Cuántas multas se aplicaron por ruidos molestos?",
+      "recipe": {"sql": "select numero, fecha, etapa, monto_ur, substr(resumen, 1, 160) as resumen from v_multas where motivo = 'ruidos_molestos' order by fecha"},
+      "counts": [{"name": "multas", "spec": "rows", "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match 'resumen:(multa AND \"ruidos molestos\")'", "select count(*) from resoluciones_fts where resoluciones_fts match 'multa AND \"ruidos molestos\"'"]}],
+      "min_cited": 1,
+      "coverage_caveat": true
+    },
+    {
+      "id": "14-clausuras",
+      "entry": 14,
+      "title": "Closures of establishments",
+      "question": "¿Qué locales fueron clausurados y por qué?",
+      "recipe": {"sql": "select numero, fecha, subtipo, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'clausura' order by fecha"},
+      "min_cited": 3
+    },
+    {
+      "id": "15-contrataciones",
+      "entry": 15,
+      "title": "Appointments and contracts",
+      "question": "¿Cuántas contrataciones resolvió la Intendencia y por qué mecanismo (concurso, pasantía, prórroga)?",
+      "recipe": {"sql": "select coalesce(subtipo, 'sin_subtipo') as subtipo, count(*) as n from v_actos where tipo_acto = 'contratacion' group by 1 order by 2 desc"},
+      "counts": [{"name": "contrataciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones where tema_norm = 'CONTRATACIONES'"]}],
+      "coverage_caveat": true
+    },
+    {
+      "id": "16-asignacion-tareas",
+      "entry": 16,
+      "title": "Assignment of tasks and interim posts",
+      "question": "¿Cuántas resoluciones de asignación de tareas y responsabilidades hubo?",
+      "recipe": {"sql": "select count(*) as n, sum(n_personas) as personas from v_actos where tipo_acto = 'asignacion_tareas'"},
+      "counts": [{"name": "resoluciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones where tema_norm = 'ASIGNACION DE TAREAS'"]}],
+      "coverage_caveat": true
+    },
+    {
+      "id": "17-horas-extras",
+      "entry": 17,
+      "title": "Extra pay: compensations, overtime",
+      "question": "¿Cuántas excepciones al tope de horas extras se autorizaron?",
+      "recipe": {"sql": "select tipo_acto, coalesce(subtipo, 'sin_subtipo') as subtipo, count(*) as n from v_actos where tipo_acto in ('horas_extras', 'compensacion', 'extension_horaria') group by 1, 2 order by 1, 3 desc"},
+      "counts": [{"name": "excepciones_tope", "spec": {"column": "n", "where": {"subtipo": "excepcion_tope"}}, "accept_sql": ["select count(*) from resoluciones where reso_norm(resumen) like '%EXCEPTUA%HORAS EXTRAS%'"]}],
+      "coverage_caveat": true
+    },
+    {
+      "id": "18-licencias",
+      "entry": 18,
+      "title": "Leave and stand-ins of officials",
+      "question": "¿En cuántas resoluciones se concedió licencia anual reglamentaria a un director y se designó su subrogante?",
+      "recipe": {"tool": "count_resoluciones", "arguments": {"query": "\"licencia anual reglamentaria\" AND subrogante", "match": "raw"}},
+      "counts": [{"name": "resoluciones", "spec": {"path": "total"}, "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match 'resumen:(\"licencia anual reglamentaria\" AND subrogante)'", "select count(*) from v_actos where tipo_acto = 'licencia' and subtipo = 'anual_reglamentaria'"]}],
+      "coverage_caveat": true
+    },
+    {
+      "id": "19-sumarios",
+      "entry": 19,
+      "title": "Discipline: sumarios, sanctions",
+      "question": "¿Cuántos sumarios, investigaciones administrativas y sanciones a funcionarios hubo?",
+      "recipe": {"sql": "select coalesce(subtipo, 'sin_subtipo') as subtipo, resultado, count(*) as n from v_actos where tipo_acto = 'sumario' group by 1, 2 order by 3 desc"},
+      "counts": [{"name": "actos_disciplinarios", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match 'sumario* OR \"investigacion administrativa\" OR sancion*'"]}],
+      "coverage_caveat": true
+    },
+    {
+      "id": "20-taxis",
+      "entry": 20,
+      "title": "Taxi and passenger-transport permits",
+      "question": "¿Qué permisos de taxi se transfirieron o revocaron?",
+      "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 120) as resumen from v_actos where tipo_acto = 'permiso_transporte' order by fecha"},
+      "required_numeros": ["5039/26"],
+      "min_cited": 2
+    },
+    {
+      "id": "21-multas-transito",
+      "entry": 21,
+      "title": "Traffic fines by offence",
+      "question": "¿Cuántas multas de tránsito por exceso de velocidad se aplicaron este año?",
+      "recipe": {"sql": "select anio_resolucion, categoria, n_multas, n_matriculas, total_ur from v_multas_ranking_anual where categoria = 'exceso_velocidad' order by anio_resolucion desc limit 1"},
+      "counts": [{"name": "multas_exceso_velocidad", "spec": {"column": "n_multas"}}],
+      "coverage_caveat": true
+    },
+    {
+      "id": "21b-matricula",
+      "entry": 21,
+      "title": "Traffic fines of one plate",
+      "question": "¿Qué multas de tránsito tiene la matrícula {matricula}?",
+      "vars": {"sql": "select matricula from v_multas_top_matriculas order by n_multas desc, matricula limit 1"},
+      "recipe": {"sql": "select numero, fecha_resolucion, articulo, categoria, monto_ur from v_multas_por_matricula where matricula = :matricula order by numero, fila"},
+      "counts": [{"name": "multas", "spec": "rows"}],
+      "min_cited": 1
+    },
+    {
+      "id": "22-recursos",
+      "entry": 22,
+      "title": "Appeals and their outcome",
+      "question": "¿Cuántos recursos se presentaron contra decisiones de la Intendencia y cuántos prosperaron?",
+      "recipe": {"sql": "select resultado, count(*) as n from v_recursos group by 1 order by 2 desc"},
+      "counts": [{"name": "rechazados", "spec": {"column": "n", "where": {"resultado": "no_hace_lugar"}}, "accept_sql": ["select count(*) from v_recursos where resultado = 'no_hace_lugar' and tipo_recurso in ('reposicion', 'apelacion')"]}, {"name": "acogidos", "spec": {"column": "n", "where": {"resultado": "hace_lugar"}}, "accept_sql": ["select count(*) from v_recursos where resultado = 'hace_lugar' and tipo_recurso in ('reposicion', 'apelacion')", "select count(*) from v_recursos where resultado in ('hace_lugar', 'parcial') and tipo_recurso in ('reposicion', 'apelacion')", "select count(*) from v_recursos where resultado in ('hace_lugar', 'parcial')"]}],
+      "citable_sql": "select numero from v_recursos",
+      "min_cited": 1,
+      "coverage_caveat": true,
+      "notes": "v_recursos includes administrative petitions; counting appeals proper (reposición, apelación) is accepted, and so is counting partly upheld appeals as upheld."
+    },
+    {
+      "id": "23-convenios",
+      "entry": 23,
+      "title": "Agreements and contracts",
+      "question": "¿Qué convenios aprobó la Intendencia con INACOOP y para qué tareas?",
+      "recipe": {"sql": "select numero, fecha, subtipo, monto, substr(resumen, 1, 160) as resumen from v_actos where tipo_acto = 'convenio' and reso_norm(resumen) like '%INACOOP%' order by fecha"},
+      "min_cited": 3
+    },
+    {
+      "id": "24-acceso-informacion",
+      "entry": 24,
+      "title": "Access-to-information requests",
+      "question": "¿Cuántos pedidos de acceso a la información pública se respondieron, cuántos se negaron y sobre qué temas?",
+      "recipe": {"sql": "select resultado, tuvo_prorroga, count(*) as n from v_acceso_informacion group by 1, 2 order by 3 desc"},
+      "counts": [{"name": "negados", "spec": {"column": "n", "where": {"resultado": "no_accede"}}, "accept_sql": ["select count(*) from v_actos where tipo_acto = 'acceso_informacion' and resultado = 'no_accede'", "select count(*) from resoluciones where tema_norm = 'ACCESO A LA INFORMACION' and (reso_norm(resumen) like 'NO SE ACCEDE%' or reso_norm(resumen) like '%RESERVAD%')"]}, {"name": "concedidos", "spec": {"column": "n", "where": {"resultado": "accede"}}, "accept_sql": ["select count(*) from v_actos where tipo_acto = 'acceso_informacion' and resultado = 'accede'", "select count(*) from resoluciones where tema_norm = 'ACCESO A LA INFORMACION' and reso_norm(resumen) like 'SE ACCEDE%' and reso_norm(resumen) not like '%PARCIAL%'", "select count(*) from v_actos where tipo_acto = 'acceso_informacion' and resultado in ('accede', 'autoriza')"]}],
+      "citable_sql": "select numero from v_actos where tipo_acto = 'acceso_informacion'",
+      "min_cited": 1,
+      "coverage_caveat": true,
+      "notes": "The catalog's older summary-based split is accepted next to the facts view (which counts requests, not resolutions)."
+    },
+    {
+      "id": "25-decretos",
+      "entry": 25,
+      "title": "Decrees sent to the Junta and promulgated",
+      "question": "¿Qué proyectos de decreto envió el Intendente a la Junta Departamental y qué decretos promulgó?",
+      "recipe": {"sql": "select etapa, count(*) as n from v_actos where etapa in ('proyecto_decreto', 'promulgacion') group by 1"},
+      "counts": [{"name": "proyectos", "spec": {"column": "n", "where": {"etapa": "proyecto_decreto"}}, "accept_sql": ["select count(*) from v_decretos where numero_proyecto is not null", "select count(*) from v_decretos where etapa_alcanzada = 'proyecto_decreto'", "select count(*) from resoluciones where tema_norm = 'PROYECTOS DE DECRETO'"]}, {"name": "promulgaciones", "spec": {"column": "n", "where": {"etapa": "promulgacion"}}, "accept_sql": ["select count(*) from v_decretos where numero_promulgacion is not null", "select count(*) from v_decretos where etapa_alcanzada = 'promulgacion'", "select count(*) from resoluciones where tema_norm = 'PROMULGACIONES DE DECRETO'"]}],
+      "citable_sql": "select numero from v_actos where etapa in ('proyecto_decreto', 'promulgacion')",
+      "min_cited": 2,
+      "coverage_caveat": true
+    },
+    {
+      "id": "26-declaraciones-interes",
+      "entry": 26,
+      "title": "Declarations of interest",
+      "question": "¿Qué eventos fueron declarados de interés de la Intendencia?",
+      "recipe": {"sql": "select numero, fecha, substr(resumen, 1, 160) as resumen from v_actos where tipo_acto = 'declaracion_interes' order by fecha"},
+      "min_cited": 3
+    },
+    {
+      "id": "27-firmantes",
+      "entry": 27,
+      "title": "Who signed what",
+      "question": "¿Quién firma las multas a comercios y empresas (las que no son de tránsito)?",
+      "recipe": {"sql": "select a.organo_emisor, o.nombre as organo, count(*) as n from actos a left join organos o on o.codigo = a.organo_emisor where a.tipo_acto = 'multa' group by 1 order by 3 desc"},
+      "must_contain": ["Secretar[ií]a General|Prosecretar[ií]a"]
+    },
+    {
+      "id": "28-expediente",
+      "entry": 28,
+      "title": "Everything about an expediente",
+      "question": "Mostrame todo lo que hay sobre el expediente 2026-5219-98-000355.",
+      "recipe": {"sql": "select numero, fecha, tipo_acto, etapa, resultado, decreto_numero from v_actos where expediente = '2026-5219-98-000355' order by fecha"},
+      "required_numeros": ["4877/26", "5161/26"],
+      "min_cited": 2
+    }
+  ]
+}

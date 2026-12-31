@@ -46,6 +46,19 @@ MSG_FULL = "Estoy ocupado con otras consultas. Probá de nuevo en un minuto."
 MSG_EMPTY = "No obtuve una respuesta. Probá reformular la pregunta."
 MSG_RESET = "Listo, conversación nueva."
 MSG_TEXT_ONLY = "Solo entiendo mensajes de texto."
+MSG_DIGEST_FAILED = "No pude armar el resumen en este momento."
+MSG_WATCH_FAILED = "No pude leer o cambiar los seguimientos en este momento."
+DIGEST_DEFAULT_DAYS = 7
+DIGEST_MAX_DAYS = 92
+WATCH_USAGE = (
+    "Seguimientos (lo que informa /digest):\n"
+    "- /watch list\n"
+    "- /watch add TIPO VALOR\n"
+    "- /watch remove ID\n"
+    "Tipos: entity (id o nombre de empresa u organismo), rut, padron, expediente, matricula "
+    "(solo multas de tránsito, nunca un nombre), tema, tipo_acto, text (palabras o expresión de "
+    "búsqueda), semantic (una frase). No se siguen cédulas ni personas particulares."
+)
 
 
 class TelegramError(Exception):
@@ -130,7 +143,7 @@ class _Chat:
 
 class TelegramBot:
     def __init__(self, token: str, allowed: set[int], engine, *, client: httpx.Client | None = None,
-                 stats=None, workers: int = 3, rate_limit: tuple[int, float] = (10, 600.0),
+                 stats=None, digest=None, watch=None, workers: int = 3, rate_limit: tuple[int, float] = (10, 600.0),
                  question_timeout: float = 300.0, idle_reset: float = 6 * 3600.0, clock=time.monotonic):
         if not token:
             raise TelegramError("TELEGRAM_BOT_TOKEN is not set")
@@ -145,6 +158,8 @@ class TelegramBot:
         self.engine = engine
         self.client = client or httpx.Client(timeout=httpx.Timeout(POLL_TIMEOUT + 15, connect=15))
         self.stats = stats or default_stats
+        self.digest = digest or default_digest      # (days) -> text, no LLM
+        self.watch = watch or default_watch         # (arguments) -> text, no LLM
         self.workers = workers
         self.rate_limit = rate_limit
         self.question_timeout = question_timeout
@@ -275,6 +290,10 @@ class TelegramBot:
             if handler:
                 handler(chat_id)
                 return
+            with_arguments = {"digest": self._cmd_digest, "watch": self._cmd_watch}.get(command)
+            if with_arguments:
+                with_arguments(chat_id, text.split()[1:])
+                return
         self._submit(chat_id, user_id, text)
 
     def _chat(self, chat_id: int) -> _Chat:
@@ -287,7 +306,8 @@ class TelegramBot:
         lines = ["Respondo preguntas sobre las resoluciones de la Intendencia de Montevideo, "
                  "consultando una base local. Por ejemplo:", ""]
         lines += [f"- {question}" for question in prompt_mod.EXAMPLE_QUESTIONS[:6]]
-        lines += ["", "Comandos: /stats (qué cubre la base), /reset (conversación nueva), /help."]
+        lines += ["", "Comandos: /stats (qué cubre la base), /digest [días] (novedades y seguimientos), "
+                      "/watch (qué seguir), /reset (conversación nueva), /help."]
         self._send_safe(chat_id, "\n".join(lines))
 
     def _cmd_stats(self, chat_id: int) -> None:
@@ -296,6 +316,31 @@ class TelegramBot:
         except Exception:
             log.exception("/stats failed")
             text = "No pude leer la base en este momento."
+        self._send_safe(chat_id, text)
+
+    def _cmd_digest(self, chat_id: int, arguments: list[str]) -> None:
+        """/digest [días]: what is new, read-only (it does not mark anything as reported)."""
+        days = DIGEST_DEFAULT_DAYS
+        if arguments:
+            try:
+                days = int(arguments[0])
+            except ValueError:
+                self._send_safe(chat_id, f"Uso: /digest [días], por ejemplo /digest 7 (máximo {DIGEST_MAX_DAYS}).")
+                return
+        days = max(1, min(days, DIGEST_MAX_DAYS))
+        try:
+            text = self.digest(days)
+        except Exception:
+            log.exception("/digest failed")
+            text = MSG_DIGEST_FAILED
+        self._send_safe(chat_id, text)
+
+    def _cmd_watch(self, chat_id: int, arguments: list[str]) -> None:
+        try:
+            text = self.watch(arguments)
+        except Exception:
+            log.exception("/watch failed")
+            text = MSG_WATCH_FAILED
         self._send_safe(chat_id, text)
 
     def _cmd_reset(self, chat_id: int) -> None:
@@ -417,6 +462,66 @@ def default_stats() -> str:
         lines += ["", "**Departamentos con más resoluciones:**"]
         lines += [f"- {row['value']}: {row['count']}" for row in departamentos[:8]]
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ /digest, /watch (no LLM)
+
+def default_digest(days: int = DIGEST_DEFAULT_DAYS) -> str:
+    """The digest of the last `days` days in Telegram form. Read-only replay: what the scheduled
+    `reso digest --send` has or has not reported is left untouched."""
+    from pipeline import db
+    from pipeline.alerts import digest as digest_mod
+
+    since, until = digest_mod.period(days=days)
+    conn = db.connect()
+    try:
+        _data, text = digest_mod.run(conn, since, until, "telegram", replay=True, record=False)
+    finally:
+        conn.close()
+    return text
+
+
+def default_watch(arguments: list[str]) -> str:
+    """/watch list | add TIPO VALOR | remove ID. Privacy rules are enforced by pipeline.alerts.watches."""
+    from pipeline import db
+    from pipeline.alerts import watches
+
+    action = arguments[0].lower() if arguments else "list"
+    if action in ("help", "ayuda"):
+        return WATCH_USAGE
+    conn = db.connect()
+    try:
+        if action in ("list", "ls"):
+            rows = watches.list_all(conn, active_only=True)
+            if not rows:
+                return "No hay seguimientos.\n\n" + WATCH_USAGE
+            return "\n".join(["**Seguimientos activos:**"] + [f"- {watches.describe(row)}" for row in rows])
+        if action == "add" and len(arguments) >= 3:
+            try:
+                watch = watches.add(conn, arguments[1], " ".join(arguments[2:]))
+            except watches.WatchError as exc:
+                return f"No lo agregué: {exc}"
+            return f"Listo: {watches.describe(watch)}"
+        if action in ("remove", "rm", "del") and len(arguments) == 2 and arguments[1].lstrip("#").isdigit():
+            watch_id = int(arguments[1].lstrip("#"))
+            return f"Listo, quité el seguimiento #{watch_id}." if watches.remove(conn, watch_id) \
+                else f"No hay un seguimiento #{watch_id}."
+    finally:
+        conn.close()
+    return WATCH_USAGE
+
+
+def send_text(token: str, chat_ids, text: str, *, client: httpx.Client | None = None) -> int:
+    """Post one text (split and formatted like any answer) to each chat, outside the polling
+    loop: sendMessage does not interfere with a bot that is polling. Returns the chats reached;
+    raises TelegramError (never carrying the token) if one of them fails."""
+    bot = TelegramBot(token, set(chat_ids), engine=None, client=client)
+    try:
+        for chat_id in sorted(bot.allowed):
+            bot.send(chat_id, text)
+    finally:
+        bot.stop()
+    return len(bot.allowed)
 
 
 def silence_http_logging() -> None:

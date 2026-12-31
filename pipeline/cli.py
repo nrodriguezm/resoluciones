@@ -17,6 +17,9 @@ JOB_MODULES = [
     "pipeline.jobs.ask",        # reso ask
     "pipeline.jobs.telegram",   # reso telegram
     "pipeline.jobs.web",        # reso web
+    "pipeline.jobs.watch",      # reso watch add / list / remove
+    "pipeline.jobs.digest",     # reso digest
+    "pipeline.jobs.eval",       # reso eval
 ]
 
 
