@@ -81,6 +81,13 @@ def parse_pending(conn, limit: int | None = None, reparse: bool = False) -> dict
                         "parsed_at = datetime('now') where id = ?",
                         (*(values[f] for f in _FIELDS), row["resolucion_id"]),
                     )
+                    # Derived rows are stale once the text changes: the entities and embed
+                    # jobs pick the resolution up again when these are gone.
+                    conn.execute("delete from chunks where resolucion_id = ?", (row["resolucion_id"],))
+                    conn.execute(
+                        "delete from resolucion_entities where resolucion_id = ?",
+                        (row["resolucion_id"],),
+                    )
                     metrics["updated"] += 1
             except Exception as exc:  # one bad document must not stop the run
                 conn.rollback()
