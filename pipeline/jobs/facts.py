@@ -2,7 +2,7 @@
 beneficiary, case key), the building-parameter details and the traffic-fine rows.
 
 Writes only its own tables (pipeline/sql/facts.sql): organos, actos, acto_urbanismo, acto_motivos,
-multas_transito, multas_transito_docs, acto_partes, facts_meta. A resolution is pending while it has no
+multas_transito, multas_transito_docs, multas_matriculas, acto_partes, facts_meta. A resolution is pending while it has no
 `actos` row written by the current extractor version from its current payload, so new
 resolutions, re-parsed ones and a version bump are all picked up by the next run.
 """
@@ -73,6 +73,7 @@ def _delete(conn, resolucion_id: int) -> None:
     conn.execute("delete from multas_transito where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from multas_transito_docs where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from acto_urbanismo where resolucion_id = ?", (resolucion_id,))
+    conn.execute("delete from acto_expropiacion where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from acto_motivos where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from actos where resolucion_id = ?", (resolucion_id,))
 
@@ -119,6 +120,10 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
             (rid, u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
              int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura),
         )
+    e = acto.expropiacion
+    if e is not None:
+        conn.execute("insert into acto_expropiacion (resolucion_id, tramite, padrones, destino) values (?,?,?,?)",
+                     (rid, e.tramite, e.padrones, e.destino))
     if multas is not None:
         conn.executemany(
             "insert into multas_transito (resolucion_id, fila, matricula, matricula_raw, forma, articulo, descripcion, "
@@ -175,6 +180,58 @@ def link(conn) -> dict:
     )
     conn.commit()
     return {"casos_unidos": casos, "reintentar_entidades": cur.rowcount, "duplicados": len(nuevos)}
+
+
+_MATRICULAS_FIRMA_SQL = """
+select m.resolucion_id, m.filas, m.extractor, r.fecha, r.payload_hash, a.duplicado_de
+from multas_transito_docs m join resoluciones r on r.id = m.resolucion_id
+left join actos a on a.resolucion_id = m.resolucion_id order by 1
+"""
+_MATRICULAS_SQL = """
+insert into multas_matriculas (matricula, n_multas, n_resoluciones, total_ur, n_sin_monto, primera_fecha, ultima_fecha,
+                               categorias, puesto)
+with lista as materialized (
+  select r.id, r.fecha from multas_transito_docs d join resoluciones r on r.id = d.resolucion_id
+  left join actos a on a.resolucion_id = d.resolucion_id where a.duplicado_de is null
+), por_categoria as materialized (
+  select matricula, categoria from multas_transito where resolucion_id in (select id from lista) group by 1, 2
+), categorias as materialized (
+  select matricula, group_concat(categoria) as categorias
+  from (select matricula, categoria from por_categoria order by 1, 2) group by 1
+), total as (
+  select m.matricula, count(*) as n, count(distinct m.resolucion_id) as n_res, round(sum(m.monto_ur), 2) as ur,
+         sum(m.monto_ur is null) as sin_monto, min(l.fecha) as primera, max(l.fecha) as ultima
+  from multas_transito m join lista l on l.id = m.resolucion_id
+  where m.matricula <> 'SINMATRICULA' group by 1
+)
+select t.matricula, t.n, t.n_res, t.ur, t.sin_monto, t.primera, t.ultima, c.categorias, rank() over (order by t.n desc)
+from total t join categorias c on c.matricula = t.matricula
+"""
+
+
+def refresh_matriculas(conn, force: bool = False) -> int | None:
+    """Count multas_matriculas again when the fine lists are not the ones it was counted from. -> rows, or None.
+
+    The signature has every list with its rows, version, date, page and copy mark, so a list added, re-read, deleted or
+    found to be a copy changes it. Table and signature are written in one transaction: a reader sees the old count or
+    the new one, and a run that dies half way leaves the old signature."""
+    firma = hashlib.sha256(_MATRICULAS_SQL.encode())
+    for row in conn.execute(_MATRICULAS_FIRMA_SQL):
+        firma.update(repr(tuple(row)).encode())
+    digest = firma.hexdigest()
+    row = conn.execute("select value from facts_meta where key = 'matriculas_sha'").fetchone()
+    if row is not None and row[0] == digest and not force:
+        return None
+    conn.commit()
+    try:
+        conn.execute("delete from multas_matriculas")
+        n = conn.execute(_MATRICULAS_SQL).rowcount
+        conn.execute("insert or replace into facts_meta (key, value) values ('matriculas_sha', ?)", (digest,))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return n
 
 
 _PARTES_SQL = """
@@ -286,10 +343,11 @@ def link_partes(conn) -> dict:
 
 def run_facts(conn, limit: int | None = None, rebuild: bool = False) -> dict:
     ensure_schema(conn)
+    refresh_matriculas(conn)        # before the long pass: a database that did not have the table yet fills it first
     with db.pipeline_run(conn, "facts") as metrics:
         started = time.monotonic()
         if rebuild:
-            for table in ("multas_transito", "multas_transito_docs", "acto_urbanismo", "acto_motivos", "actos"):
+            for table in ("multas_transito", "multas_transito_docs", "acto_urbanismo", "acto_expropiacion", "acto_motivos", "actos"):
                 conn.execute(f"delete from {table}")
             conn.commit()
         sql = (
@@ -326,6 +384,7 @@ def run_facts(conn, limit: int | None = None, rebuild: bool = False) -> dict:
         conn.commit()
         linked = link(conn)
         linked.update(link_partes(conn))
+        linked["matriculas"] = refresh_matriculas(conn, force=rebuild)
         metrics.update(
             extractor=VERSION, rebuild=rebuild, resolutions=len(ids), por_tipo=dict(per_tipo.most_common()),
             multas_docs=docs, multas_filas=fines, multas_docs_incompletos=incomplete,

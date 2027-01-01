@@ -298,9 +298,11 @@ older rule version.
 | `actos` | resolution | `organo_emisor`, `tipo_acto`, `subtipo`, `etapa`, `resultado`, `decreto_numero`, `resolucion_origen`, `monto`, `moneda`, `beneficiario_nombre`, `beneficiario_entity_id`, `n_personas`, `caso_clave`, `confianza`, `reglas` |
 | `entities` (flag) | organization | `posible_persona_fisica`: 1 = the "company" may be a natural person trading under their own name (sole proprietor), 0 = not; filled by `reso aliases` |
 | `acto_urbanismo` | building-parameter act | `tipo_modificacion`, `supera_altura`, `regimen_altura`, `altura_reglamentaria_m`, `altura_propuesta_m`, `niveles`, `padrones`, `precio_compensatorio` (UI), `exoneracion_pct` |
+| `acto_expropiacion` | expropriation act (facts-v6) | `tramite` (designacion, modificacion, indemnizacion, desafectacion, otros), `padrones`, `destino`; read it through `v_expropiaciones` |
 | `organos` | issuing office | `codigo` (`INTENDENTE` or the numero suffix), `nombre` |
 | `multas_transito` | traffic fine printed in a bulk list | `matricula`, `articulo`, `descripcion`, `categoria`, `banda_velocidad`, `monto_ur`, `descargos` |
 | `multas_transito_docs` | bulk fine list | `filas`, `lineas_tabla`, `fila_max`, `completo` |
+| `multas_matriculas` | plate | the counts of `v_multas_top_matriculas`, kept because grouping every fine row takes longer than the query limit; `reso facts` counts them again when a list is added, re-read, deleted or found to be a copy |
 
 - `etapa`: `proyecto_decreto` (sent to the Junta Departamental), `promulgacion` (the decree came
   back and is enacted), `directa` (the Intendente decides), `delegada` (an office decides).
@@ -329,6 +331,12 @@ older rule version.
   summary and text under another document id. The copy with the lowest id counts (`duplicado_de` null);
   every view leaves the others out, so amounts add up once. A numero given to two different resolutions
   is not a copy: both stay.
+- facts-v6. The party of a `prescripcion` is who asked for it, read in the VISTO ("la gestión del Sr. X", "X en
+  representación de Y": Y), because the summary only has the plate or the account; `reglas` has `parte:visto`. An act
+  without a party is not linked, which never means that no company or person was in it.
+  `exoneracion_pct` is also 100 when the act exempts in words ("le corresponde la exoneración del pago de precio
+  compensatorio", "le alcanza lo establecido en el Art. D.223.40.7 ... no le corresponde el pago"), as every act did
+  before 2026; null where no price was due because nothing extra is built, and where the act also fixes a price.
 - `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
   operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
   an exemption ("con el tope de UI 30.000 anuales") is a condition, not an amount: `monto` stays null.
@@ -337,7 +345,7 @@ older rule version.
 - `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
   `anio = '2026'` both match.
 
-Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`,
+Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`,
 `v_exoneraciones`, `v_exoneraciones_no_tributarias`, `v_adjudicaciones`, `v_recursos`, `v_peticiones`,
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
@@ -377,7 +385,14 @@ An actor is one real-world party: `empresa`, `organismo_publico`, `organizacion`
   rule where both exist: 1,393 of 1,397 agree; agreements are excluded (8 of 43 disagree);
 - `registro`: the name is the name of exactly one RUT in the national supplier register (RUPE), for
   actors whose texts print no RUT. Only when the optional register file was loaded; rules, precision
-  and limits in `docs/coherence.md`.
+  and limits in `docs/coherence.md`;
+- `manual`: the lines of `pipeline/config/actor_aliases.csv` (`canonico`, a RUT or a name; `variante`; `nota`, the
+  evidence), applied after every rule. Only companies and public bodies, one line per variant, each reviewed in a
+  pull request. A line never joins a natural person or two actors with different RUTs (counted as
+  `manual_rechazado` in the job's metrics), and removing it undoes the join on the next `reso aliases`.
+
+An actor known only by a RUT shows the register's name of that RUT (`entity_id` null, `nombre` = `rut_nombre`), so a
+ranking does not hide a company behind a number; `RUT <number>` stays when the register does not have it.
 
 `actores` ends with four columns about the RUT, and the `v_actor_*` views with three of them
 (`actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`):
@@ -407,7 +422,7 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 |---|---|---|
 | `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre` |
 | `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive |
-| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre` |
+| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`, `n_sanciones_aplicadas`, `total_sanciones_aplicadas` (only the acts that impose a sanction: `n_actos` also counts the drafts sent to the Junta). `actor_rut` is null for natural persons, so that no RUT of one of them lands on the `(personas físicas)` line |
 | `v_actor_resumen_anual` | the same and `anio` | the same |
 
 `v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,

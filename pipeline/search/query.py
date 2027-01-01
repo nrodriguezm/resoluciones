@@ -537,10 +537,14 @@ def actor_members(conn, actor_id: int) -> list[int]:
 
 def actor_summary(conn, actor_id: int) -> list[dict]:
     """v_actor_resumen of one actor: acts per grupo, rol and currency. No personnel acts."""
-    rows = conn.execute(
-        "select grupo, rol, moneda, n_actos, n_con_monto, total, primera_fecha, ultima_fecha "
-        "from v_actor_resumen where actor_id = ? order by grupo, rol, moneda is null, moneda", (actor_id,))
-    return [dict(row) for row in rows]
+    keys = ["grupo", "rol", "moneda", "n_actos", "n_con_monto", "total", "primera_fecha", "ultima_fecha"]
+    out = []
+    for row in map(dict, conn.execute(
+            "select * from v_actor_resumen where actor_id = ? order by grupo, rol, moneda is null, moneda", (actor_id,))):
+        applied = [k for k in ("n_sanciones_aplicadas", "total_sanciones_aplicadas") if k in row] \
+            if row["grupo"] == "sanciones" else []
+        out.append({k: row[k] for k in keys + applied})
+    return out
 
 
 def actor_by_year(conn, actor_id: int) -> list[dict]:

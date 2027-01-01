@@ -41,13 +41,15 @@ from pipeline.transforms import embedder as embedder_mod
 _VERBATIM = {
     "resoluciones": {"unid", "numero", "expediente", "fecha", "source_url", "parsed_at"},
     "multas_transito": {"matricula", "matricula_raw"},
+    "multas_matriculas": {"matricula"},
     "acto_urbanismo": {"padrones"},
+    "acto_expropiacion": {"padrones"},
 }
 # Hashes of the source pages (they would confirm a guess) and the printed line of each traffic fine, which repeats
 # the other columns. No tool reads them: empty in the copy.
 _DROPPED = {("resoluciones", "payload_hash"), ("actos", "payload_hash"), ("multas_transito", "raw_line")}
 # Masked in SQL, with a cache: many rows, few different values. The others go through a pool of processes.
-_REPETITIVE = {"multas_transito"}
+_REPETITIVE = {"multas_transito", "multas_matriculas"}
 # Tables of names, without a resolution to say which numbers of 6 digits are a C.I.: all the known ones are.
 _NAMES = {"actores"}
 # Entities whose value is a number of another kind.

@@ -10,8 +10,8 @@ from pipeline.config import settings
 
 PUBLIC_TABLES = (
     "resoluciones", "chunks", "entities", "resolucion_entities", "entity_aliases", "actores", "actor_entities",
-    "organos", "actos", "acto_motivos", "acto_partes", "acto_urbanismo", "multas_transito",
-    "multas_transito_docs",
+    "organos", "actos", "acto_motivos", "acto_partes", "acto_urbanismo", "acto_expropiacion", "multas_transito",
+    "multas_transito_docs", "multas_matriculas",
 )
 PUBLIC_VIRTUAL = ("resoluciones_fts", "entities_fts", "chunks_vec")
 # Bookkeeping, or about the people who use the system. Never copied.

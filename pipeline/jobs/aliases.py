@@ -45,21 +45,25 @@ pipeline/transforms/actores.py): one row per real-world party, with every entity
 it. Also recomputed in memory on every run and written as a diff. When the optional file of the
 national supplier register is there (pipeline/jobs/registro.py), an actor without a RUT whose name
 is the register's name of one single RUT gets it (actores.rut_fuente = 'registro') and joins the
-actor that already had that RUT; what does not fit goes to the table rut_revision.
+actor that already had that RUT; what does not fit goes to the table rut_revision. An actor known only by
+its RUT shows the register's name of that RUT when there is one. After every rule, the hand-reviewed list
+pipeline/config/actor_aliases.csv joins company names that no safe rule can (actor_entities.via = 'manual').
 """
 from __future__ import annotations
 
+import csv
 import re
 import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 
 from pipeline import db
 from pipeline.jobs import registro as registro_job
 from pipeline.transforms import actores as act
 from pipeline.transforms import persona_fisica as pf
 from pipeline.transforms import registro_rut as rr
-from pipeline.transforms.entity_extractor import IMM_RUT, norm_persona
+from pipeline.transforms.entity_extractor import IMM_RUT, norm_org, norm_persona
 from pipeline.transforms.html_parser import SIGNER_SEP
 from pipeline.transforms.normalize import norm
 
@@ -70,6 +74,8 @@ _NAME_PARTICLES = frozenset({"DE", "DEL", "LA", "LAS", "LOS", "DA", "DI", "DOS",
 # 'DIRECTOR GENERAL DE CULTURA' are one office, with or without the interim mark '(I)'.
 _OFFICE_NOISE = frozenset({"DE", "DEL", "LA", "LAS", "LOS", "EL", "DEPARTAMENTO", "I"})
 BATCH = 500
+MANUAL_PATH = Path(__file__).resolve().parents[1] / "config" / "actor_aliases.csv"
+MANUAL_COLUMNS = ("canonico", "variante", "nota")
 
 
 @dataclass(frozen=True)
@@ -451,6 +457,25 @@ def _rut_de(counter: Counter) -> str | None:
     return ranked[0][0] if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]) else None
 
 
+def read_manual(path: Path | None = None) -> list[tuple[str, str]]:
+    """(canonical RUT or normalized name, normalized variant) of each line of the hand-reviewed list. A line without its
+    three columns is an error: the file is code, reviewed in a pull request."""
+    path = Path(path or MANUAL_PATH)
+    if not path.exists():
+        return []
+    out = []
+    with open(path, encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != MANUAL_COLUMNS:
+            raise ValueError(f"{path.name}: the header must be {','.join(MANUAL_COLUMNS)}")
+        for row in reader:
+            canonico, variante, nota = ((row[c] or "").strip() for c in MANUAL_COLUMNS)
+            if not (canonico and variante and nota) or None in row:
+                raise ValueError(f"{path.name}, line {reader.line_num}: three columns, none of them empty")
+            out.append((canonico if rr.rut_valido(canonico) else norm_org(canonico), norm_org(variante)))
+    return out
+
+
 def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], set[tuple], dict]:
     """-> (actor_id -> row of `actores`, entity_id -> (actor_id, via), rows of `rut_revision`, stats).
     Reads entity_aliases and rut_registro."""
@@ -610,6 +635,40 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
         final_ruts = rekeyed
         groups = groups_now()
 
+    # Hand-reviewed variants, last. Never a natural person, never two actors with different RUTs.
+    manual: set[int] = set()
+    por_valor = {ents[m][1]: m for m in ents if ents[m][0] == "organizacion"}
+
+    def rut_de_grupo(root: int) -> str | None:
+        return _rut_de(final_ruts.get(root, Counter())) or asignado.get(root)
+
+    for canonico, variante in read_manual():
+        if rr.rut_valido(canonico):
+            roots = [root for root in groups if rut_de_grupo(root) == canonico]
+        else:
+            roots = [find(por_valor[canonico])] if canonico in por_valor else []
+        if len(roots) != 1 or variante not in por_valor:
+            stats["manual_sin_actor"] += 1          # this database does not have one of the two names
+            continue
+        a, b = roots[0], find(por_valor[variante])
+        if a == b:
+            stats["manual_ya_unido"] += 1
+            continue
+        ruts_ab = {rut for rut in (rut_de_grupo(a), rut_de_grupo(b)) if rut}
+        if len(ruts_ab) > 1 or es_persona(groups[a]) or es_persona(groups[b]):
+            stats["manual_rechazado"] += 1
+            continue
+        union(por_valor[variante], a, "manual")
+        manual.add(por_valor[variante])
+        root = find(a)
+        groups[root] = groups.pop(a) + groups.pop(b)
+        juntos = final_ruts.pop(a, Counter()) + final_ruts.pop(b, Counter())
+        registrado = [rut for rut in (asignado.pop(a, None), asignado.pop(b, None)) if rut]
+        if juntos:
+            final_ruts[root] = juntos
+        elif registrado:
+            asignado[root] = registrado[0]
+
     counts = {
         row[0]: row[1] for row in conn.execute(
             "select re.entity_id, count(distinct re.resolucion_id) from resolucion_entities re "
@@ -643,7 +702,8 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
             rut_fuente=None if rut is None else "registro" if root in asignado else "texto", rut_valido=None,
             rut_estado=None, rut_nombre=None)
         for member in members:
-            mapping[member] = (actor_id, "canonico" if member == shown else via.get(member, "alias"))
+            mapping[member] = (actor_id, "canonico" if member == shown else "manual" if member in manual
+                               else via.get(member, "alias"))
 
     # RUT entities: part of the actor that owns the RUT; a RUT nobody was linked to is an actor of its
     # own (a company known only by its number); a RUT claimed by two actors stays unattached.
@@ -657,9 +717,15 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
         if len(claimed) == 1:
             mapping[entity_id] = (claimed[0], "rut_entidad")
         elif not claimed:
-            label = f"RUT {rut}"
+            # No text gives a name. The register's is shown, so that a ranking names the company; rut_nombre has the same
+            # name, and the actor has no name entity (entity_id null). The register was loaded without natural persons.
+            oficial = registro.por_rut.get(rut, (None,))[0]
+            label = oficial or f"RUT {rut}"
+            stats["actores_solo_rut_con_nombre"] += oficial is not None
             actores[entity_id] = dict(
-                actor_id=entity_id, tipo="empresa", nombre=label, nombre_norm=label, rut=rut, n_ruts=1,
+                actor_id=entity_id, nombre=label,
+                tipo=act.actor_tipo({"organizacion"}, [norm_org(oficial)], True, False) if oficial else "empresa",
+                nombre_norm=norm(label), rut=rut, n_ruts=1,
                 n_variantes=1, posible_persona_fisica=0, nombre_ranking=label, entity_id=None,
                 n_resoluciones=counts.get(entity_id, 0), rut_fuente="texto", rut_valido=None, rut_estado=None,
                 rut_nombre=None)

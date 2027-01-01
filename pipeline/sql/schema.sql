@@ -133,7 +133,8 @@ create index if not exists entity_aliases_canonical on entity_aliases(canonical_
 create table if not exists actores (
   actor_id       integer primary key,
   tipo           text not null,      -- empresa | organismo_publico | organizacion | persona_fisica
-  nombre         text not null,      -- canonical display name (legal-suffix form, else the most frequent form)
+  nombre         text not null,      -- canonical display name (legal-suffix form, else the most frequent form). For an actor
+                                     -- known only by RUT: the name in the supplier register, else 'RUT <number>'
   nombre_norm    text not null,      -- uppercase, no accents
   rut            text,               -- 12 digits, when known; two actors can claim one RUT (a conflict in the source)
   n_ruts         integer not null default 0,   -- distinct RUTs seen for the actor (more than 1: rut is the most frequent)
@@ -153,7 +154,7 @@ create index if not exists actores_nombre_norm on actores(nombre_norm);
 -- entity -> actor. via: canonico (the name shown) | ci | rut | firmante | sufijo (entity_aliases) |
 -- mismo_nombre (persona and organizacion with one name in one resolution) | rut_unico (the single RUT
 -- of the acts that name it) | registro (its name is the register's name of the actor's RUT) | rut_entidad (the
--- RUT entity itself).
+-- RUT entity itself) | manual (a line of pipeline/config/actor_aliases.csv, reviewed by a person).
 create table if not exists actor_entities (
   entity_id integer primary key references entities(id) on delete cascade,
   actor_id  integer not null,
