@@ -83,6 +83,7 @@ def full(tmp_path, monkeypatch):
         (7, "persona", f"ZUTANO SUPUESTO {UNLABELED}", f"Zutano Supuesto {UNLABELED}"),
         (8, "persona", "ZUTANO SUPUESTO •••", "Zutano Supuesto •••"),      # what 7 becomes
         (9, "_meta", "X", "x"),
+        (10, "persona", f"PERENGANA {CI6}", f"Perengana {CI6}"),
     ])
     c.executemany("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) "
                   "values (?, ?, ?, ?, 'test')", [
@@ -260,6 +261,10 @@ def test_vectors_of_masked_passages_are_recomputed(full, served):
     "documento de identidad 1234567", "Fulana 1.234.567-8", f"Fulana 1 234 567-{privacy.check_digit('1234567')}",
     f"Fulana {CI}-{privacy.check_digit(CI)}", f"Fulana 234.567-{privacy.check_digit('234567')}",
     "1234567 3 INVENTADA FULANA 1/2/2041 2345678 4 FICTICIA MENGANA 3/4/2041", "| FULANA | 1234567 |", "| 1234567 3 | FULANA",
+    f"{CI} {privacy.check_digit(CI)} | INVENTADA FULANA", f"{CI} {privacy.check_digit(CI)} Inventada Fulana",
+    f"C.I. Cargo Nombre Vínculo {CI} {privacy.check_digit(CI)} INVENTADA FULANA", "C.I. 98.765-4",
+    f"C.I. Cargo Nombre {CI} {(int(privacy.check_digit(CI)) + 1) % 10} INVENTADA FULANA", "C.I. 98765",
+    "cédula de identidad civil Nº 4.111.222",
 ])
 def test_finding_1_pattern_gaps(text):
     assert not re.search(r"\d{3}", privacy.mask_ci(text).replace("2041", "")), privacy.mask_ci(text)
@@ -276,8 +281,11 @@ def test_masking_leaves_other_numbers(text):
 def test_known_numbers_are_masked_in_every_spelling():
     known = frozenset({CI, CI6})
     for text in (f"x {CI}", f"x {CI_DV}", f"x {DOTTED}", f"x {DOTTED}-{CI_DV[-1]}", f"x {CI[0]}.{CI[1:]} y", f"x {CI[:4]}.{CI[4:]} y", f"x 4 111 222, y", f"(B{CI})",
-                 f"9 {CI}", f"x {CI6}{privacy.check_digit(CI6)}", f"611.333-{privacy.check_digit(CI6)}"):
+                 f"9 {CI}", f"x 0{CI6}", f"x 0.611.333", f"({CI6} {privacy.check_digit(CI6)})",
+                 f"{CI6} {privacy.check_digit(CI6)}.-", f"x {CI6}{privacy.check_digit(CI6)}", f"611.333-{privacy.check_digit(CI6)}"):
         assert privacy.MASK in privacy.mask_text(text, known) and "111" not in privacy.mask_text(text, known), text
+    wrong = str((int(CI_DV[-1]) + 1) % 10)
+    assert privacy.mask_text(f"x {CI} {wrong}.- Pase", known) == f"x ••• {wrong}.- Pase"       # the next clause
     assert privacy.mask_text("padrón 611333", known) == "padrón 611333"       # 6 digits alone: too many parcels
     assert privacy.mask_text(f"$ {DOTTED}", known) == f"$ {DOTTED}"
 
@@ -418,6 +426,23 @@ def test_finding_3_a_worker_has_a_memory_limit(pool):
     assert json.loads(pool.run("sql_query", {"sql": "select 2"})[0])["rows"] == [[2]]
 
 
+def test_finding_3_semantic_calls_run_in_the_workers(pool, monkeypatch):
+    """The model stays in the server: a worker asks for the vector and does the search itself."""
+    for mode in ("hybrid", "semantic"):
+        found = json.loads(pool.run("search_resoluciones", {"query": "licitación de bancos", "mode": mode})[0])
+        assert found["count"] > 0, found
+    counted = json.loads(pool.run("count_resoluciones", {"query": "licitación", "mode": "semantic", "min_similarity": 0.0})[0])
+    assert counted["count_kind"] == "approximate"
+
+    class Broken:
+        def embed(self, texts):
+            raise RuntimeError("no model")
+
+    monkeypatch.setattr(embedder_mod, "get_embedder", lambda: Broken())
+    assert "error" in json.loads(pool.run("search_resoluciones", {"query": "bancos", "mode": "semantic"})[0])
+    assert json.loads(pool.run("sql_query", {"sql": "select 1"})[0])["rows"] == [[1]]
+
+
 def test_finding_3_concurrent_queries_are_bounded(pool, monkeypatch):
     monkeypatch.setattr(sandbox, "QUEUE_SECONDS", 0.3)
     pool.warm()
@@ -542,7 +567,7 @@ def test_finding_5_masks_cap_and_copy_do_not_depend_on_run(http, monkeypatch):
             assert post(client, "sql_query", {"sql": "select 1"}).status_code == 401
             answer = post(client, "sql_query", {"sql": "select 'C.I. 1.234.567-8', (select count(*) from entities)"}, **auth).json()
             row = json.loads(answer["result"]["content"][0]["text"])["rows"][0]
-            assert row == ["C.I. •••", 8]
+            assert row == ["C.I. •••", 9]
             answer = post(client, "describe_schema", {}, **auth).json()["result"]["content"][0]["text"]
             assert json.loads(answer)["database"] == "resoluciones.db" and str(settings.DATA_DIR) not in answer
             assert app.pool.config.max_chars == mcp_server.HTTP_MAX_RESULT_CHARS

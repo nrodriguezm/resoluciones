@@ -833,6 +833,8 @@ def _compute_schema(path: Path, is_public: bool) -> dict:
 
         views = {}
         for (name,) in conn.execute("select name from sqlite_master where type = 'view' order by name").fetchall():
+            if is_public and name.lower() not in conn.allowed:
+                continue
             views[name] = {"columns": ", ".join(c["name"] for c in conn.execute(f'pragma table_info("{name}")'))}
             if name in _VIEW_NOTES:
                 views[name]["about"] = _VIEW_NOTES[name]

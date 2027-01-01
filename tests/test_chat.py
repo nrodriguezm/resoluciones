@@ -828,8 +828,11 @@ def test_mcp_http_bind_parsing_and_host_check():
     assert mcp_server.parse_bind("100.64.0.5:9000") == ("100.64.0.5", 9000)
     assert mcp_server.parse_bind("[::1]:9000") == ("::1", 9000)
 
-    app = mcp_server.http_app("127.0.0.1", ["mi-maquina.tailnet.example"])
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    with pytest.raises(ValueError):          # a name for outsiders, and no token
+        mcp_server.http_app("127.0.0.1", ["mi-maquina.tailnet.example"])
+    app = mcp_server.http_app("127.0.0.1", ["mi-maquina.tailnet.example"], token="t" * 32)
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+               "Authorization": "Bearer " + "t" * 32}
     listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         ok = client.post("/mcp", json=listing, headers=headers)

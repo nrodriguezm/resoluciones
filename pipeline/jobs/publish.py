@@ -48,6 +48,8 @@ _VERBATIM = {
 _DROPPED = {("resoluciones", "payload_hash"), ("actos", "payload_hash"), ("multas_transito", "raw_line")}
 # Masked in SQL, with a cache: many rows, few different values. The others go through a pool of processes.
 _REPETITIVE = {"multas_transito"}
+# Tables of names, without a resolution to say which numbers of 6 digits are a C.I.: all the known ones are.
+_NAMES = {"actores"}
 # Entities whose value is a number of another kind.
 _VERBATIM_TIPOS = ("expediente", "resolucion", "norma", "padron", "matricula", "monto", "licitacion")
 EMBED_BATCH = 256
@@ -97,10 +99,11 @@ def _pool_init(known: frozenset) -> None:
     _pool_known = known
 
 
-def _mask_rows(rows: list[tuple], masked: list[bool], resolucion: int | None, short: dict) -> list[tuple]:
+def _mask_rows(rows: list[tuple], masked: list[bool], resolucion: int | None, short: dict,
+               names: bool) -> list[tuple]:
     out = []
     for row in rows:
-        mine = short.get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
+        mine = _pool_known if names else short.get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
         out.append(tuple(
             None if isinstance(value, bytes) else
             privacy.sanitize(value, _pool_known, mine) if mask and isinstance(value, str) else value
@@ -122,6 +125,8 @@ class _Builder:
             self.short[resolucion_id] = self.short.get(resolucion_id, frozenset()) | {value}
         cached = lru_cache(200_000)(lambda text: privacy.sanitize(text, self.known))
         conn.create_function("ci_mask", 1, cached)
+        # In a name there are no parcels: a known number of 6 digits is a C.I. there.
+        conn.create_function("ci_mask_name", 1, lambda text: privacy.sanitize(text, self.known, self.known))
         conn.create_function("ci_token", 1, lambda value: ci_token(key, value))
 
     def columns(self, table: str) -> list[str]:
@@ -152,7 +157,7 @@ class _Builder:
             if batch:
                 short = {row[resolucion]: self.short[row[resolucion]] for row in batch
                          if row[resolucion] in self.short} if resolucion is not None else {}
-                waiting.append(pool.apply_async(_mask_rows, (batch, masked, resolucion, short)))
+                waiting.append(pool.apply_async(_mask_rows, (batch, masked, resolucion, short, table in _NAMES)))
             while waiting and (not batch or len(waiting) >= 32):
                 result = waiting.popleft().get()
                 self.conn.executemany(insert, result)
@@ -164,11 +169,11 @@ class _Builder:
         columns = self.columns("entities")
         special = {
             "valor_norm": "case when tipo = 'ci' then ci_token(valor_norm) when {v} then valor_norm "
-                          "else ci_mask(valor_norm) end",
+                          "else ci_mask_name(valor_norm) end",
             "nombre": f"case when tipo = 'ci' then 'C.I. {privacy.MASK}' when {{v}} then nombre "
-                      "else ci_mask(nombre) end",
+                      "else ci_mask_name(nombre) end",
             "nombre_norm": f"case when tipo = 'ci' then 'C.I. {privacy.MASK}' when {{v}} then nombre_norm "
-                           "when nombre_norm is not null then ci_mask(nombre_norm) end",
+                           "when nombre_norm is not null then ci_mask_name(nombre_norm) end",
         }
         verbatim = f"tipo in ({', '.join(repr(t) for t in _VERBATIM_TIPOS)})"
         exprs = [special[c].format(v=verbatim) if c in special else _quoted(c) for c in columns]
@@ -178,7 +183,7 @@ class _Builder:
         kept = self.conn.execute(
             f"insert or ignore into main.entities ({names}) select {', '.join(exprs)} from src.entities "
             "where tipo not like '\\_%' escape '\\' order by id").rowcount
-        special["valor_norm"] = "ci_mask(valor_norm) || ' #' || id"
+        special["valor_norm"] = "ci_mask_name(valor_norm) || ' #' || id"
         exprs = [special[c].format(v=verbatim) if c in special else _quoted(c) for c in columns]
         again = self.conn.execute(
             f"insert into main.entities ({names}) select {', '.join(exprs)} from src.entities where tipo <> 'ci' and "

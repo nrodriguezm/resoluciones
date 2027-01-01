@@ -36,13 +36,17 @@ _CI_CELL = re.compile(r"\d{6,8}")
 _ID_LABELED = re.compile(
     r"(?<![\w.])\[?(?:c\s?[.:]\s?i(?:d(?:entidad)?)?|ci|c[eé]dulas?(?:\]?\s+\[?de\]?\s+\[?identidad)?|d\.?\s?n\.?\s?i|"
     r"documentos?\s+(?:nacional(?:es)?\s+)?de\s+identidad)(?!\w)[\].:\s]*"
-    r"(?:(?:uruguay[oa]s?|argentin[oa]s?|brasile[ñr][oa]s?)\s+)?"
+    r"(?:(?:uruguay[oa]s?|argentin[oa]s?|brasile[ñr][oa]s?|civil|policial|nacional|extranjer[oa]s?)\s+)?"
     r"(?:(?:n[uú]meros?|n(?:ros?|[uú]ms?|os?|[º°]s?)?)[.:\s]*[º°]?[.:\s]*)?\[?"
     r"\d(?:[.,:\s]?\d){5,7}\]?(?:\s?[-–—/]\s?\d)?(?!\d)", re.I)
 # Without a label, a number with its check digit: 1.234.567-8, 234.567-8, 1234567-8. Except for the first form the
 # check digit has to be right: '123.456-7' is also how a parcel or an order is printed.
 _CI_WITH_DV = re.compile(
     r"(?<!\d)(?<!\d[.,/-])(\d{1,2}[.\s]\d{3}[.\s]\d{3}|\d\.\d{6}|\d{4}\.\d{3}|\d{3}\.\d{3}|\d{6,7})\s?[-–—]\s?(\d)(?![\d/]|[-.,]\d)")
+# '1234567 3 | APELLIDO', '1234567 3 Apellido': the check digit apart, before a name or a cell border, if it is right.
+_CI_SPACE_DV = re.compile(r"(?<!\d)(?<!\d[.,/-])(\d{7}) (\d)(?=\s*\||\s+[A-ZÁÉÍÓÚÑÜ])")
+# The same before two words in capitals, a row of a staff list, even if the digit is wrong.
+_CI_SPACE_NAME = re.compile(r"(?<!\d)(?<!\d[.,/-])\d{7} \d(?=\s+[A-ZÁÉÍÓÚÑÜ]{3,}\s+[A-ZÁÉÍÓÚÑÜ]{3,})")
 # A list goes on after a masked number: 'C.I. ••• , 2.345.678 y 3.456.789'.
 _CI_LIST = re.compile(
     MASK + r"(\]?\s*(?:,|;|/|\by\b|\be\b)\s*(?:y\s+)?(?:n[º°]\s*)?)"
@@ -72,6 +76,8 @@ def mask_ci(text: str) -> str:
     text = _ID_LABELED.sub(f"C.I. {MASK}", text)
     text = _CI_DOTTED_DV.sub(MASK, text)
     text = _CI_WITH_DV.sub(_with_dv, text)
+    text = _CI_SPACE_DV.sub(_with_dv, text)
+    text = _CI_SPACE_NAME.sub(MASK, text)
     text = _CI_TABLE.sub(MASK, text)
     text = _CI_TABLE_START.sub(lambda m: m.group(1) + MASK, text)
     text = _CI_ROW.sub(lambda m: m.group(1) + MASK, text)
@@ -100,14 +106,14 @@ def mask_known(text: str, ci_values: list[str]) -> str:
 _NUMBER = re.compile(
     r"(?<!\d)(?<!\d[.,])(?<!\$)(?<!\$ )"
     r"(?:(?P<core>\d{1,2}([.\s,:])\d{3}[.\s,]\d{3}|\d\.\d{6}|\d{4}\.\d{3}|\d{3}[.\s]\d{3})|(?P<plain>\d{6,8}))"
-    r"(?:(?: ?[-–—] ?|[./ ]?)(?P<dv>\d)(?![\dº°)]|\.-))?(?!\d|,\d\d(?!\d))")
+    r"(?:(?P<sep> ?[-–—] ?|[./ ]?)(?P<dv>\d)(?![\dº°])(?P<clause>(?=\)|\.-))?)?(?!\d|,\d\d(?!\d))")
 
 
 def _is_known(match: re.Match, known: frozenset, short: frozenset) -> bool:
     core, dv = re.sub(r"\D", "", match.group("core") or match.group("plain")), match.group("dv")
     if len(core) == 6:
         return core in short or core in known and dv is not None and check_digit(core) == dv
-    if core in known or core[:7] in known:
+    if core in known or core[:7] in known or core[0] == "0" and core[1:7] in known:
         return True
     return len(core) == 7 and core[:6] in known and check_digit(core[:6]) == core[6]
 
@@ -115,11 +121,19 @@ def _is_known(match: re.Match, known: frozenset, short: frozenset) -> bool:
 def mask_numbers(text: str, known: frozenset, short: frozenset = frozenset()) -> str:
     """Mask the numbers whose 7 digits (check digit apart) are in `known`; those of 6 digits, which are also parcel
     numbers, only with their check digit or when they are in `short`."""
-    return _NUMBER.sub(lambda m: MASK if _is_known(m, known, short) else m.group(0), text)
+    def mask(match: re.Match) -> str:
+        if not _is_known(match, known, short):
+            return match.group(0)
+        core, dv = re.sub(r"\D", "", match.group("core") or match.group("plain")), match.group("dv")
+        # '1234567 3)' or '1234567 3.-' may be the number of the next clause
+        ordinal = match.group("clause") is not None and len(core) <= 7 and check_digit(core) != dv
+        return MASK + match.group("sep") + dv if ordinal else MASK
+
+    return _NUMBER.sub(mask, text)
 
 
-# What every pattern above needs: six digits with at most two separators between them.
-_CANDIDATE = re.compile(r"\d(?:[.,:\s]{0,2}\d){5}")
+# What every pattern above needs: five digits with few separators between them.
+_CANDIDATE = re.compile(r"\d(?:[.,:\s-]{0,3}\d){4}")
 
 
 def sanitize(text: str, known: frozenset, short: frozenset = frozenset()) -> str:

@@ -4,6 +4,8 @@ The time limit of a query is checked by SQLite between two steps of its program.
 (instr() or trim() over two long strings, a scan of an index) cannot be stopped that way, and while a Python function
 runs inside SQL it also stops every other thread. So the HTTP server runs these calls in a few separate processes:
 at most `size` at a time, each with a memory limit, killed when a call does not come back.
+
+The embedding model is big, so only the server has it: a worker that needs the vector of a text asks for it.
 """
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ import os
 import queue
 import resource
 import sys
+import threading
 import time
 
 from pipeline.tools import core
@@ -19,11 +22,42 @@ from pipeline.tools import core
 MEMORY_BYTES = 1 << 30        # what one worker may allocate on top of what it has when it starts
 GRACE_SECONDS = 5.0           # after the time limit of the query: masking and JSON, then the process is killed
 START_SECONDS = 60.0
+_embedding = threading.Semaphore(2)     # texts embedded at the same time, in the server
 QUEUE_SECONDS = 10.0          # how long a call waits for a free worker
+
+
+class _RemoteEmbedder:
+    """What a worker has in place of the model."""
+
+    def __init__(self, pipe):
+        from pipeline.config import settings
+
+        self.pipe, self.model_name = pipe, settings.EMBEDDING_MODEL
+
+    def embed(self, texts, batch_size=64):
+        self.pipe.send(("embed", list(texts)))
+        vectors = self.pipe.recv()
+        if vectors is None:
+            raise RuntimeError("the server could not embed the text")
+        return vectors
+
+
+def _embed(texts):
+    from pipeline.transforms import embedder
+
+    try:
+        with _embedding:
+            return embedder.get_embedder().embed(texts)
+    except Exception as exc:
+        print(f"reso mcp: embedding failed ({type(exc).__name__})", file=sys.stderr)
+        return None
 
 
 def _main(pipe, config) -> None:
     from pipeline.tools import mcp_server
+    from pipeline.transforms import embedder
+
+    embedder._default = _RemoteEmbedder(pipe)
 
     os.environ.pop("RESO_MCP_TOKEN", None)
     with open("/proc/self/statm") as f:
@@ -41,7 +75,7 @@ def _main(pipe, config) -> None:
         except MemoryError:
             answer = mcp_server.render_error(core.ToolError(
                 "result_too_large", "the call needs too much memory", core.TOO_LARGE_HINT))
-        pipe.send(answer)
+        pipe.send(("answer", answer))
 
 
 class _Worker:
@@ -59,8 +93,14 @@ class _Worker:
         """The answer, or None when the process was killed or died."""
         try:
             self.pipe.send((name, arguments))
-            if self.pipe.poll(seconds):
-                return self.pipe.recv()
+            deadline = time.monotonic() + seconds
+            while self.pipe.poll(max(0.0, deadline - time.monotonic())):
+                kind, value = self.pipe.recv()
+                if kind == "answer":
+                    return value
+                started = time.monotonic()
+                self.pipe.send(_embed(value))
+                deadline += time.monotonic() - started          # not the worker's time
         except (EOFError, OSError):
             pass
         self.kill()

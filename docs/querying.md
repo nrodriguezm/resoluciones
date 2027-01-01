@@ -492,14 +492,14 @@ in the entity index. And `source_url` leads to the public page, which shows ever
 | Setting | Effect |
 |---|---|
 | `RESO_MCP_TOKEN` | every request needs `Authorization: Bearer <token>`; wrong or missing gives 401 JSON and a line in the log (without the token). Binding a non-loopback address without a token of 24+ characters is refused. Without a token only direct local requests pass, not forwarded ones |
-| `RESO_MCP_ALLOWED_HOSTS` / `--allow-host` | extra `Host` values accepted (a tunnel hostname); others get 421 |
+| `RESO_MCP_ALLOWED_HOSTS` / `--allow-host` | extra `Host` values accepted (a tunnel hostname); others get 421. Needs a token, also on loopback |
 | `RESO_SERVE_DB_PATH` | the sanitized copy; `DATA_DIR/serve/resoluciones.db` by default |
 | `RESO_CI_KEY` | key of the C.I. tokens (32+ characters), read by `reso publish` only. By default a random one is created in `DATA_DIR/.ci-key` (mode 0600). Whoever has it can turn the tokens back into numbers; a new key changes every token |
 | `RESO_PUBLISH_PROCESSES` | processes that mask, 8 at most by default |
 | `RESO_MASK_CI` | stdio only: `1` masks the results. Over HTTP results are always masked, as a second layer |
 | `RESO_MCP_MAX_RESULT_CHARS` | total size cap of one result, 200,000 by default over HTTP; see the limits above |
 
-Queries run in 4 worker processes with a memory limit of 1 GB each. One that does not stop at its time limit is
+All tools but `describe_schema` run in 4 worker processes with a memory limit of 1 GB each (the embedding model stays in the server). One that does not stop at its time limit is
 killed; when all are taken for 10 seconds the answer is the error `busy`. Error messages over HTTP carry no paths;
 the details go to the server's log.
 

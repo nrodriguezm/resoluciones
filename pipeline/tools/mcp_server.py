@@ -53,7 +53,7 @@ MIN_TOKEN_CHARS = 24
 MAX_BODY_BYTES = 256 * 1024
 MAX_ARGUMENT_CHARS = 1_000      # any text argument but the SQL
 SQL_WORKERS = 4                 # queries at the same time
-SEMANTIC_CALLS = 2              # calls that embed a text, in the server's own process
+SCHEMA_CALLS = 2                # describe_schema, in the server's own process: one cached answer for all
 MAX_CONNECTIONS = 32
 
 
@@ -105,12 +105,6 @@ def render_result(name: str, arguments: dict, http: HttpConfig | None = None) ->
     return text, is_error
 
 
-def _needs_embedder(name: str, arguments: dict) -> bool:
-    if name == "search_resoluciones":
-        return arguments.get("mode") != "keyword"
-    return name == "count_resoluciones" and arguments.get("mode") == "semantic"
-
-
 def build_server(http: HttpConfig | None = None) -> Server:
     """The MCP server: for stdio, or with `http` for `http_app`."""
     pool = None
@@ -118,8 +112,7 @@ def build_server(http: HttpConfig | None = None) -> Server:
         from pipeline.tools import sandbox
 
         pool = sandbox.Pool(http, SQL_WORKERS)
-        # Threads that wait for a worker, and calls that run here because they share the embedding model.
-        waiting, here = anyio.CapacityLimiter(MAX_CONNECTIONS), anyio.CapacityLimiter(SEMANTIC_CALLS)
+        waiting, here = anyio.CapacityLimiter(MAX_CONNECTIONS), anyio.CapacityLimiter(SCHEMA_CALLS)
 
     async def call_tool(ctx, params) -> types.CallToolResult:
         # core.call_tool validates the arguments and never raises; it runs outside the event loop
@@ -127,7 +120,7 @@ def build_server(http: HttpConfig | None = None) -> Server:
         arguments = params.arguments or {}
         if pool is None:
             text, is_error = await anyio.to_thread.run_sync(render_result, params.name, arguments)
-        elif params.name == "describe_schema" or _needs_embedder(params.name, arguments):
+        elif params.name == "describe_schema":
             text, is_error = await anyio.to_thread.run_sync(render_result, params.name, arguments, http, limiter=here)
         else:
             text, is_error = await anyio.to_thread.run_sync(pool.run, params.name, arguments, limiter=waiting)
@@ -207,12 +200,15 @@ class Gate:
 def http_app(host: str, allowed_hosts: list[str] | None = None, token: str | None = None,
              max_chars: int | None = None):
     """ASGI app serving the registry over streamable HTTP on /mcp, from the sanitized copy. `host` is the address it
-    will listen on: anything but loopback needs a token, and a short token is refused everywhere (ValueError).
+    will listen on: anything but loopback, or a name in `allowed_hosts`, needs a token, and a short token is refused everywhere (ValueError).
     Requests whose Host header is not the bind address, loopback or an explicitly allowed
     name are rejected (DNS-rebinding protection)."""
     from mcp.server.transport_security import TransportSecuritySettings
 
     token = (token or "").strip() or None
+    if token is None and any(name not in LOOPBACK for name in allowed_hosts or ()):
+        raise ValueError("another host name means that something forwards requests from outside: set RESO_MCP_TOKEN "
+                         f"({MIN_TOKEN_CHARS} characters or more)")
     if token is None and host not in LOOPBACK:
         raise ValueError(f"refusing to serve {host} without authentication: set RESO_MCP_TOKEN "
                          f"({MIN_TOKEN_CHARS} characters or more) or bind loopback")
