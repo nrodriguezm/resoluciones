@@ -1,7 +1,8 @@
 """`reso mcp`: MCP server exposing the query tools (pipeline.tools) to any MCP client.
 
 Default transport is stdio (Claude Code, `reso ask`). `--http HOST:PORT` serves the same
-tools over streamable HTTP on /mcp for remote clients (OpenClaw gateway, omnius).
+tools over streamable HTTP on /mcp for remote clients (OpenClaw gateway, omnius), from the
+sanitized copy that `reso publish` writes.
 """
 import os
 
@@ -22,7 +23,8 @@ def register(subparsers) -> None:
                    help="do not preload the embedding model in the background at start")
     p.add_argument("--http", metavar="[HOST:]PORT", default=None,
                    help="serve streamable HTTP on /mcp instead of stdio; HOST defaults to 127.0.0.1. "
-                        "No authentication: loopback or a private (Tailscale) address only")
+                        "Reads only the copy written by `reso publish`. Any address but loopback needs "
+                        "$RESO_MCP_TOKEN (24+ characters)")
     p.add_argument("--allow-host", action="append", metavar="NAME",
                    help="extra Host header value to accept with --http (e.g. a Tailscale MagicDNS name); "
                         "repeatable, also $RESO_MCP_ALLOWED_HOSTS")

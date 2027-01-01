@@ -37,7 +37,9 @@ services:
       options: {max-size: "10m", max-file: "3"}
 
   # Query tools over MCP (streamable HTTP) for the chat bot. Published on spider1's loopback
-  # only; a tunnel carries it to the bot. Needs deploy/spider1/.env (never committed) with
+  # only; a tunnel carries it to the bot. It sees the sanitized copy and the embedding model, not the
+  # database: run `reso publish` once before the first start (docs/deploy-spider1.md). Docker would
+  # otherwise create serve/ as root. Needs deploy/spider1/.env (never committed) with
   #   RESO_MCP_TOKEN=<32+ random characters>      RESO_MCP_ALLOWED_HOSTS=<tunnel hostname>
   reso-mcp:
     image: resoluciones:local
@@ -47,13 +49,16 @@ services:
     environment:
       RESO_MCP_TOKEN: "${RESO_MCP_TOKEN:?set RESO_MCP_TOKEN in deploy/spider1/.env}"
       RESO_MCP_ALLOWED_HOSTS: "reso-mcp,${RESO_MCP_ALLOWED_HOSTS:-}"
+      RESO_EMBEDDING_THREADS: "4"
       # The bot cuts tool results at 60,000 characters: answer with the explicit error before that.
       RESO_MCP_MAX_RESULT_CHARS: "${RESO_MCP_MAX_RESULT_CHARS:-60000}"
     volumes:
-      - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}:/data
+      - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}/serve:/data/serve:ro
+      - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}/models:/data/models:ro
     ports:
       - "127.0.0.1:${RESO_MCP_PORT:-8791}:8765"
     cpus: 4
+    mem_limit: 6g    # four query workers of 1 GB at most, and the embedding model
     init: true
     restart: unless-stopped
     logging:
