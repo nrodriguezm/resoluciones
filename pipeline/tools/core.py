@@ -789,8 +789,10 @@ _TABLE_NOTES = {
     "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
     "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
     "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix, espacios = same name spaced differently). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
-    "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
+    "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); rut_fuente = texto (printed in a resolution) | registro (matched by name in the national supplier register: say so); rut_valido = 0: wrong check digit, as printed; rut_estado, rut_nombre = its status and official name in that register; n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
     "actor_entities": "entity_id -> actor_id for every persona / organizacion entity and for the RUT entity of an actor (via = how it was linked). No C.I. entities.",
+    "rut_registro": "national supplier register (companies only): official name and status per RUT; empty when not loaded.",
+    "rut_revision": "RUTs and names that disagree with the register, for a person to check. Not facts to report.",
     "acto_partes": "which entity each act (actos.resolucion_id) is about and in which capacity (rol); principal = 1 for the party of the act. Read it through v_actor_actos.",
     "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
     "resolucion_entities": "which resolution mentions which entity, with rol and a contexto snippet. An entity can appear with several roles in one resolution: count(distinct resolucion_id).",
@@ -1370,7 +1372,8 @@ TOOLS: list[Tool] = [
         "counted. Returns entity ids for entity_resolutions / related_entities. Rows of people, "
         "organizations and RUTs also carry the actor they belong to: actor_id, actor_nombre (the "
         "canonical name), actor_tipo (empresa, organismo_publico, organizacion, persona_fisica) and "
-        "rut when known; a RUT number as `text` finds the company. An organizacion row "
+        "rut when known, with rut_fuente ('texto' = printed in a resolution, 'registro' = taken from the "
+        "national supplier register by the name); a RUT number as `text` finds the company. An organizacion row "
         "has posible_persona_fisica: true when the 'company' may be a natural person trading under "
         "their own name (count those in rankings, do not list their names).",
         _obj(

@@ -260,15 +260,15 @@ Traffic fines (`multas_transito` and the `v_multas_*` views):
 
 ### 3c. Actors: one company, one row
 
-An actor is one real-world party: a company (`empresa`), a public body (`organismo_publico`),
-another organization (`organizacion`) or a natural person (`persona_fisica`). Every spelling of
-its name and its RUT lead to the same `actor_id`; `actores.nombre` is the canonical name.
+An actor is one party: a company (`empresa`), a public body (`organismo_publico`), another
+organization (`organizacion`) or a natural person (`persona_fisica`). Every spelling of its
+name and its RUT give one `actor_id`; `actores.nombre` is the canonical name.
 
-- One party, everything about it: `entity_resolutions(rut='216605180015')` or
-  `entity_resolutions(name='Giberol SA')`. The result has the resolutions that mention it and
+- All about one party: `entity_resolutions(rut='216605180015')` or
+  `entity_resolutions(name='Giberol SA')`. It returns the resolutions mentioning it and
   `actor`: name, tipo, rut, `resumen` (one row per `grupo`, `rol` and `moneda` with `n_actos`,
-  `total`, first and last date), `por_anio` and `actos` (each with numero, fecha, monto,
-  `source_url`). `find_entities` rows carry `actor_id`, `actor_nombre`, `actor_tipo`, `rut`.
+  `total`, first and last date), `por_anio` and `actos` (with numero, fecha, monto,
+  `source_url`). `find_entities` rows have `actor_id`, `actor_nombre`, `actor_tipo`, `rut`.
 - `grupo`: `compras` (awards, direct purchases, extensions), `pagos` (payments, including
   `subtipo = 'convalidacion'`), `gasto_observado` (reiterations), `sanciones` (administrative
   fines and closures), `exoneraciones`, `convenios`, `permisos`, `recursos` (appeals and
@@ -281,10 +281,11 @@ its name and its RUT lead to the same `actor_id`; `actores.nombre` is the canoni
 - Money: `total` is per `moneda` (UYU, USD, EUR, UR, UI): report each currency apart. One
   purchase is resolved several times (award, extension, payment, reiteration): never add
   `compras`, `pagos` and `gasto_observado` together as "what the company received".
-- Limits to state: the link is rule-based. An act counts for an actor only when its summary
-  names the party or gives its RUT; acts with `actor_id is null` in `v_actos` have no linked
-  party (say how many were left out of a ranking). A consortium is its own actor. A RUT is known
-  for about half of the organizations. Traffic fines by plate are never linked to an actor.
+- Limits to state: links are rule-based. An act counts for an actor only when its summary
+  names it or gives its RUT; `actor_id is null` in `v_actos` means no linked party (say how
+  many a ranking leaves out). A consortium is its own actor. About half the organizations have
+  a RUT; if `rut_fuente = 'registro'`, say it comes from the national supplier register, not
+  a resolution. Plate fines are never linked to actors.
 
 ### 4. Counting honestly
 

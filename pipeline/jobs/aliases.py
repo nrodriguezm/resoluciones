@@ -42,7 +42,10 @@ few seconds at most); only the rows whose value changed are written.
 
 Last, it builds the actor layer (tables `actores` and `actor_entities`, see build_actores and
 pipeline/transforms/actores.py): one row per real-world party, with every entity that stands for
-it. Also recomputed in memory on every run and written as a diff.
+it. Also recomputed in memory on every run and written as a diff. When the optional file of the
+national supplier register is there (pipeline/jobs/registro.py), an actor without a RUT whose name
+is the register's name of one single RUT gets it (actores.rut_fuente = 'registro') and joins the
+actor that already had that RUT; what does not fit goes to the table rut_revision.
 """
 from __future__ import annotations
 
@@ -52,8 +55,10 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from pipeline import db
+from pipeline.jobs import registro as registro_job
 from pipeline.transforms import actores as act
 from pipeline.transforms import persona_fisica as pf
+from pipeline.transforms import registro_rut as rr
 from pipeline.transforms.entity_extractor import IMM_RUT, norm_persona
 from pipeline.transforms.html_parser import SIGNER_SEP
 from pipeline.transforms.normalize import norm
@@ -414,7 +419,9 @@ join entities b on b.id = a.beneficiario_entity_id and b.tipo = 'organizacion'
 where a.tipo_acto in ({tipos}) group by 1, 2
 """
 _ACTOR_COLUMNS = ("actor_id", "tipo", "nombre", "nombre_norm", "rut", "n_ruts", "n_variantes",
-                  "posible_persona_fisica", "nombre_ranking", "entity_id", "n_resoluciones")
+                  "posible_persona_fisica", "nombre_ranking", "entity_id", "n_resoluciones",
+                  "rut_fuente", "rut_valido", "rut_estado", "rut_nombre")
+_REVISION_COLUMNS = ("actor_id", "motivo", "rut", "rut_registro", "nombre", "nombre_registro", "otro_actor_id")
 
 
 def _rut_owners(conn) -> dict[int, Counter]:
@@ -438,8 +445,15 @@ def _rut_unico(conn) -> dict[int, Counter]:
     return out
 
 
-def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], dict]:
-    """-> (actor_id -> row of `actores`, entity_id -> (actor_id, via), stats). Reads entity_aliases."""
+def _rut_de(counter: Counter) -> str | None:
+    """The RUT of an actor: the only one seen, or the most frequent when there is no tie."""
+    ranked = counter.most_common(2)
+    return ranked[0][0] if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]) else None
+
+
+def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], set[tuple], dict]:
+    """-> (actor_id -> row of `actores`, entity_id -> (actor_id, via), rows of `rut_revision`, stats).
+    Reads entity_aliases and rut_registro."""
     ents = {
         row[0]: (row[1], row[2], row[3], row[4]) for row in conn.execute(
             "select id, tipo, valor_norm, nombre, posible_persona_fisica from entities "
@@ -540,6 +554,54 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], di
     for root, counter in ruts.items():
         final_ruts[find(root)].update(counter)
     groups = groups_now()
+
+    def es_persona(members) -> bool:
+        # A natural person: a persona form, or a flagged organization form that no other form of the
+        # group contradicts (a legal suffix, or a name of several words that the rule took for a company).
+        if any(ents[m][0] == "persona" for m in members):
+            return True
+        company_form = any(pf.has_legal_suffix(n) for n in org_names(members)) or any(
+            ents[m][3] == 0 and " " in ents[m][1] for m in members)
+        return any(ents[m][3] for m in members) and not company_form
+
+    # Supplier register: a RUT for the groups whose texts print none, by name (transforms/registro_rut.py).
+    registro = registro_job.registro(conn)
+    asignado: dict[int, str] = {}                       # group root -> RUT taken from the register
+    dudas: list[tuple[int, str, str, int | None]] = []  # (root, motivo, RUT of the register, root of another actor)
+    if registro:
+        duenos: dict[str, list[int]] = defaultdict(list)
+        for root, counter in final_ruts.items():
+            if rut := _rut_de(counter):
+                duenos[rut].append(root)
+        por_nombre: dict[str, list[int]] = defaultdict(list)
+        for root, members in sorted(groups.items()):
+            names = org_names(members)
+            if final_ruts.get(root) or es_persona(members) or any(act.is_public_body(n) for n in names):
+                continue
+            seguros, dudosos = registro.candidatos(names)
+            if len(seguros) == 1:
+                por_nombre[next(iter(seguros))].append(root)
+                continue
+            dudas.extend((root, "varios_rut", rut, None) for rut in sorted(seguros))
+            dudas.extend((root, motivo, rut, None) for rut, motivo in sorted(dudosos.items()))
+        for rut, roots in sorted(por_nombre.items()):
+            dueno = duenos.get(rut, [])
+            if dueno and (len(dueno) > 1 or es_persona(groups[dueno[0]]) or not all(
+                    rr.nombres_compatibles([name], registro.por_rut[rut][0]) for name in org_names(groups[dueno[0]]))):
+                dudas.extend((root, "rut_de_otro_actor", rut, dueno[0]) for root in roots)
+                continue
+            for root in [*dueno, *roots][1:]:
+                union(root, [*dueno, *roots][0], "registro")
+            stats["registro_a_actor_con_rut"] += len(roots) if dueno else 0
+            stats["registro_rut_asignado"] += 0 if dueno else 1
+            if not dueno:
+                asignado[find(roots[0])] = rut
+        rekeyed: dict[int, Counter] = defaultdict(Counter)
+        for root, counter in final_ruts.items():
+            rekeyed[find(root)].update(counter)
+        final_ruts = rekeyed
+        groups = groups_now()
+
     counts = {
         row[0]: row[1] for row in conn.execute(
             "select re.entity_id, count(distinct re.resolucion_id) from resolucion_entities re "
@@ -552,17 +614,10 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], di
         members.sort()
         tipos = {ents[m][0] for m in members}
         names = org_names(members)
-        # A natural person: a persona form, or a flagged organization form that no other form of the
-        # group contradicts (a legal suffix, or a name of several words that the rule took for a company).
-        company_form = any(pf.has_legal_suffix(n) for n in names) or any(
-            ents[m][0] == "organizacion" and ents[m][3] == 0 and " " in ents[m][1] for m in members)
-        flag = int("persona" in tipos or (any(ents[m][3] for m in members) and not company_form))
+        flag = int(es_persona(members))
         counter = final_ruts.get(root, Counter())
-        ranked = counter.most_common()
-        rut = None
-        if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
-            rut = ranked[0][0]
-        tipo = act.actor_tipo(tipos, names, bool(counter), bool(flag))
+        rut = _rut_de(counter) or asignado.get(root)
+        tipo = act.actor_tipo(tipos, names, bool(counter) or rut is not None, bool(flag))
         shown = min(members, key=lambda m: act.display_rank(
             ents[m][0], ents[m][1], counts.get(m, 0), m, prefer_persona="persona" in tipos))
         if len(members) == 1:
@@ -576,7 +631,9 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], di
         actores[actor_id] = dict(
             actor_id=actor_id, tipo=tipo, nombre=nombre, nombre_norm=norm(nombre), rut=rut, n_ruts=len(counter),
             n_variantes=len(members), posible_persona_fisica=flag,
-            nombre_ranking=act.RANKING_PERSONAS if flag else nombre, entity_id=shown, n_resoluciones=total)
+            nombre_ranking=act.RANKING_PERSONAS if flag else nombre, entity_id=shown, n_resoluciones=total,
+            rut_fuente=None if rut is None else "registro" if root in asignado else "texto", rut_valido=None,
+            rut_estado=None, rut_nombre=None)
         for member in members:
             mapping[member] = (actor_id, "canonico" if member == shown else via.get(member, "alias"))
 
@@ -596,22 +653,54 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], di
             actores[entity_id] = dict(
                 actor_id=entity_id, tipo="empresa", nombre=label, nombre_norm=label, rut=rut, n_ruts=1,
                 n_variantes=1, posible_persona_fisica=0, nombre_ranking=label, entity_id=None,
-                n_resoluciones=counts.get(entity_id, 0))
+                n_resoluciones=counts.get(entity_id, 0), rut_fuente="texto", rut_valido=None, rut_estado=None,
+                rut_nombre=None)
             mapping[entity_id] = (entity_id, "rut_entidad")
             stats["actores_solo_rut"] += 1
+
+    revision: set[tuple] = set()
+
+    def revisar(actor: dict, motivo: str, rut: str | None, sugerido: str | None, otro: int | None = None) -> None:
+        nombre = registro.por_rut.get(sugerido or rut or "", (None, None))[0]
+        revision.add((actor["actor_id"], motivo, rut or "", sugerido or "", actor["nombre_ranking"], nombre, otro))
+
+    for actor in actores.values():
+        rut = actor["rut"]
+        if rut is None:
+            continue
+        actor["rut_valido"] = int(rr.rut_valido(rut))
+        oficial, estado = registro.por_rut.get(rut, (None, None))
+        if not actor["posible_persona_fisica"]:
+            actor.update(rut_nombre=oficial, rut_estado=estado)
+        seguros: set[str] = set()
+        names = org_names(groups.get(actor["actor_id"], ()))
+        if registro and not actor["posible_persona_fisica"] and actor["rut_fuente"] == "texto":
+            seguros, _ = registro.candidatos(names)
+        if not actor["rut_valido"]:
+            revisar(actor, "rut_invalido", rut, min(seguros) if len(seguros) == 1 else None)
+        elif seguros and rut not in seguros:
+            for sugerido in seguros:
+                revisar(actor, "otro_rut", rut, sugerido)
+        elif names and oficial and not actor["posible_persona_fisica"] and not rr.nombres_compatibles(
+                [*names, actor["nombre"]], oficial):
+            revisar(actor, "otro_nombre", rut, None)
+    for root, motivo, rut, otro in dudas:
+        revisar(actores[find(root)], motivo, None, rut, None if otro is None else find(otro))
     by_tipo = Counter(actor["tipo"] for actor in actores.values())
     out_stats = {
         "actores": len(actores), "actores_por_tipo": dict(by_tipo.most_common()),
         "actores_con_rut": sum(1 for a in actores.values() if a["rut"]),
+        "actores_con_rut_del_registro": sum(1 for a in actores.values() if a["rut_fuente"] == "registro"),
+        "rut_revision": dict(Counter(row[1] for row in revision).most_common()),
         "actores_con_variantes": sum(1 for a in actores.values() if a["n_variantes"] > 1),
         "actores_detalle": dict(stats),
     }
-    return actores, mapping, out_stats
+    return actores, mapping, revision, out_stats
 
 
 def write_actores(conn) -> dict:
-    """Bring `actores` and `actor_entities` in line with build_actores. Idempotent, written as a diff."""
-    actores, mapping, stats = build_actores(conn)
+    """Bring `actores` and `actor_entities` (and rut_revision) in line with build_actores. Idempotent, written as a diff."""
+    actores, mapping, revision, stats = build_actores(conn)
     current = {row[0]: tuple(row) for row in conn.execute(f"select {', '.join(_ACTOR_COLUMNS)} from actores")}
     wanted = {actor_id: tuple(row[c] for c in _ACTOR_COLUMNS) for actor_id, row in actores.items()}
     changed = [row for actor_id, row in wanted.items() if current.get(actor_id) != row]
@@ -637,6 +726,12 @@ def write_actores(conn) -> dict:
     for start in range(0, len(gone), BATCH):
         part = gone[start:start + BATCH]
         conn.execute(f"delete from actor_entities where entity_id in ({','.join('?' * len(part))})", part)
+        conn.commit()
+    columns = ", ".join(_REVISION_COLUMNS)
+    if {tuple(row) for row in conn.execute(f"select {columns} from rut_revision")} != revision:     # a few hundred rows
+        conn.execute("delete from rut_revision")
+        conn.executemany(f"insert into rut_revision ({columns}) values (?, ?, ?, ?, ?, ?, ?)", sorted(
+            revision, key=lambda row: row[:4]))
         conn.commit()
     stats.update(actores_written=len(changed), actores_removed=len(stale),
                  actor_entities_written=len(moved), actor_entities_removed=len(gone))
@@ -674,6 +769,7 @@ def run_aliases(conn, rebuild: bool = False) -> dict:
             conn.commit()
         metrics.update(stats, rebuild=rebuild, written=len(changed), removed=len(stale))
         metrics.update(write_persona_flags(conn))
+        metrics.update(registro_job.load_register(conn))
         metrics.update(write_actores(conn))
     return metrics
 
@@ -683,7 +779,9 @@ def summary_line(m: dict) -> str:
     return (f"aliases: {m['groups']} groups, {m['aliases']} alias entities [{methods}] "
             f"({m['written']} written, {m['removed']} removed); "
             f"{m['posible_persona_fisica']} of {m['organizaciones']} organizations may be natural persons; "
-            f"{m['actores']} actors ({m['actores_con_rut']} with RUT, {m['actores_con_variantes']} with variants)")
+            f"{m['actores']} actors ({m['actores_con_rut']} with RUT, {m['actores_con_variantes']} with variants)"
+            + (f"; {m['actores_con_rut_del_registro']} RUTs from the register" if m.get("registro_filas") else "")
+            + (f"; register NOT loaded: {m['registro_error']}" if m.get("registro_error") else ""))
 
 
 def _run(args) -> int:

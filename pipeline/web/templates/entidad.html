@@ -12,7 +12,7 @@
 {% if actor and actor.resumen %}
 <section>
   <h2>Actos sobre este actor</h2>
-  <p class="muted">{{ ACTOR_TIPOS.get(actor.tipo, actor.tipo)|capitalize }}{% if actor.rut %} · RUT {{ actor.rut }}{% endif %}{% if actor.n_variantes > 1 %} · {{ actor.n_variantes }} formas del nombre reunidas{% endif %}.
+  <p class="muted">{{ ACTOR_TIPOS.get(actor.tipo, actor.tipo)|capitalize }}{% if actor.rut %} · RUT {{ actor.rut }}{% if actor.rut_fuente == 'registro' %} (según el registro de proveedores, no consta en las resoluciones){% endif %}{% endif %}{% if actor.n_variantes > 1 %} · {{ actor.n_variantes }} formas del nombre reunidas{% endif %}.
   <strong>{{ actor.actos_total|num }}</strong> actos clasificados lo tienen como parte, bajo cualquiera de sus grafías.</p>
   <div class="scroll"><table class="narrow"><thead><tr><th>Grupo</th><th>En calidad de</th><th>Moneda</th><th class="n">Actos</th><th class="n">Total</th><th>Primero</th><th>Último</th></tr></thead>
   <tbody>{% for g in actor.resumen %}<tr><td>{{ ACTOR_GRUPOS.get(g.grupo, g.grupo) }}</td><td>{{ g.rol }}</td><td>{{ g.moneda or 'sin monto' }}</td><td class="n">{{ g.n_actos|num }}</td><td class="n">{{ g.total|num if g.total is not none else '' }}</td><td>{{ g.primera_fecha }}</td><td>{{ g.ultima_fecha }}</td></tr>{% endfor %}</tbody></table></div>
