@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v5').
+"""Rule-based classification of what a resolution does (extractor 'facts-v6').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v5"
+EXTRACTOR = "facts-v6"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -77,6 +77,13 @@ class Urbanismo:
 
 
 @dataclass
+class Expropiacion:
+    tramite: str = "otros"              # TRAMITES_EXPROPIACION
+    padrones: str | None = None         # ',' joined, without dots
+    destino: str | None = None
+
+
+@dataclass
 class Acto:
     organo_emisor: str
     tipo_acto: str
@@ -96,6 +103,7 @@ class Acto:
     confianza: str = "baja"
     reglas: list[str] = field(default_factory=list)
     urbanismo: Urbanismo | None = None
+    expropiacion: Expropiacion | None = None
     accion: str | None = None           # what is done to the closure / the transport permit (ACCIONES)
     motivo: str | None = None           # why: closure reason, fine motive, grounds of an observed expense (joined)
     motivos: list[str] = field(default_factory=list)    # reiteracion_gasto: one code per ground (MOTIVOS_GASTO)
@@ -680,6 +688,41 @@ def _parties(text: str, tipo: str, confirmar: str | None = None, subtipo: str | 
     return (ordered[0] if ordered else None), rut, len(people)
 
 
+# Who asked, in the VISTO of a prescription: 'VISTO: la gestión del Sr. X por la que solicita ...', 'las actuaciones
+# promovidas por ...'. The summary only has the plate or the account.
+_PETICION_RE = re.compile(
+    r"(?i)\bVISTO\b\W{0,3}(?:(?:la|las|el|los)\s+)?(?:presentes?\s+)?"
+    r"(?:gesti[oó]n(?:es)?|solicitud(?:es)?|actuaciones|petici[oó]n(?:es)?|nota|(?=sra?\.))"
+    r"(?:\s+de\s+prescripci[oó]n\s+de\s+(?:las?\s+)?multas?)?"
+    r"(?:\s+(?:realizad|presentad|promovid|formulad|iniciad|efectuad)[oa]s?)?\s*(?:por\s+|de(?=l?\s)\s*|(?=sra?\.))"
+    r"(?P<quien>(?!\s*(?:la\s+|las\s+)?(?:prescrip|deuda|adeudo|multa)).{4,260}?)(?=;|\bpor\s+(?:el|la|los|las)\s+(?:que|cual)|\bpor\s+concepto"
+    r"|,?\s+(?:relacionad|referid|en\s+relaci|respecto|solicitand|mediante|tendient)|$)"
+)
+# 'el Dr. X en representación de la empresa Y', 'X, apoderado de Y': the party is Y. An heir asks in their own name:
+# 'X, en su calidad de heredera de Z' is X.
+_REPRESENTA_RE = re.compile(
+    r"(?i)(?:\brepresentaci[oó]n(?:\s+legal)?|\b(?:apoderad|mandatari)[oa]s?|\ben\s+nombre|\bpor\s+(?:cuenta|poder|orden)"
+    r"|\brepresentantes?(?:\s+legal(?:es)?)?"
+    r"|\b(?:calidad|car[aá]cter)\s+de\s+(?:presidente|secretari[oa]|director|administrador|soci[oa]|gestor)a?)\s*\bde(?=l?\s)l?\s*|\brepresentando\s+al?\s+")
+
+
+def _peticionario(texto: str):
+    """-> the mention of the person or organization that asked, or None. Never the representative of somebody who
+    could not be read: that act stays without a party."""
+    m = _PETICION_RE.search(re.sub(r"\s+", " ", visto(texto)))
+    if not m:
+        return None
+    quien = m.group("quien")
+    representa = list(_REPRESENTA_RE.finditer(quien))
+    if representa:
+        quien = quien[representa[-1].end():]
+    # A court or a public bank that asks is the party, unlike in the other kinds of act, where they are only mentioned.
+    mentions = [x for x in ee.extract_entities(quien, firmante="-") if x.tipo in ("persona", "organizacion")
+                and x.rol != "funcionario" and x.valor_norm not in _NOT_PARTY_MENTIONED | _NOT_BENEFICIARY - {"PODER JUDICIAL"}]
+    flat = norm_text(quien)
+    return min(mentions, key=lambda x: flat.find(x.valor_norm.split()[0]) % (len(flat) + 1), default=None)
+
+
 def _ur_distintas(text: str) -> set[float]:
     return {value for _, currency, value in _montos(text) if currency == "UR"}
 
@@ -771,6 +814,16 @@ _UI_RE = re.compile(
 )
 _EXON_PCT_RE = re.compile(r"(?i)exoner\w+\s+(?:el\s+)?(?:pago\s+del\s+)?(?P<n>\d{1,3})\s*%")
 _SIN_PRECIO_RE = re.compile(r"(?i)sin\s+pago\s+del\s+precio\s+compensatorio|exonerad[oa]\s+del\s+precio\s+compensatorio")
+# Until 2025 no act gives the percentage: 'le alcanza lo establecido en el Art. D.223.40.7 ..., por lo que no le
+# corresponde el pago del precio compensatorio', 'le corresponde la exoneración del pago de precio compensatorio'. Read
+# only in the summary and the operative part: in the VISTO the exemption is what somebody asked for. 'Sin pago de precio
+# compensatorio' and 'no corresponde el pago' without the article of the exemptions are not here: they are also said
+# where no price was due because nothing extra is built.
+_EXON_TOTAL_RE = re.compile(
+    r"(?i)D\.?\s?223\.40\.7\b[^;\n]{0,140}?\bno\s+(?:le\s+)?corresponde\s+el\s+pago\s+del?\s+precio\s+compensatorio"
+    r"|(?<!no )(?<!no le )\b(?:corresponde|con|otorg\w+|conced\w+|aprob\w+|autoriz\w+)\s+la\s+exoneraci[oó]n\s+(?:total\s+)?del\s+(?:pago\s+del?\s+)?precio\s+compensatorio"
+    r"|(?<!solicitud de )(?<!solicita )(?<!no )\bexon[eé]r(?:ar|ase|a)\s+(?:totalmente\s+)?(?:d?el\s+)?(?:pago\s+)?del?\s+precio\s+compensatorio"
+)
 _EMPADRONADO_RE = re.compile(r"(?i)empadronado\s+(?:con\s+el\s+)?N\S{0,3}\s*(\d{1,3}(?:\.\d{3})+|\d{3,7})")
 # 'los predios empadronados con los Nos. 17.644, 17.645 y 425.507'
 _EMPADRONADOS_RE = re.compile(
@@ -823,6 +876,19 @@ def _limite_del_tramo(text: str, propuesta: float) -> float | None:
     return found.pop() if len(found) == 1 else None
 
 
+def _padrones(text: str) -> list[str]:
+    """The parcels named in running text, in order and without repeats."""
+    found: list[str] = []
+    for m in ee._PADRON_RE.finditer(text):
+        items = re.findall(ee._PADRON_ONE, m.group("list"))
+        found += items if m.group("plural") else items[:1]
+    found += [m.group(1) for m in _EMPADRONADO_RE.finditer(text)]
+    for m in _EMPADRONADOS_RE.finditer(text):
+        # '423.133 (antes Nos. 68.441 y 68.442), 170.688': the former numbers are not listed
+        found += re.findall(ee._PADRON_ONE, re.sub(r"\([^()]*\)", "", m.group("list")))
+    return list(dict.fromkeys(value for value in map(norm_padron, found) if value))
+
+
 def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     both = f"{resumen}\n{texto}"
     # What the act itself states: summary, VISTO and the operative part. The RESULTANDO is left out of
@@ -858,24 +924,7 @@ def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
         u.supera_altura, u.regimen_altura = True, "decreto_37912"
     niveles = [int(m.group("n")) for m in _NIVELES_RE.finditer(both)]
     u.niveles = max(niveles) if niveles else None
-    padrones: list[str] = []
-    for source in (resumen, texto):
-        for m in ee._PADRON_RE.finditer(source):
-            items = re.findall(ee._PADRON_ONE, m.group("list"))
-            for item in items if m.group("plural") else items[:1]:
-                value = norm_padron(item)
-                if value and value not in padrones:
-                    padrones.append(value)
-        found = [m.group(1) for m in _EMPADRONADO_RE.finditer(source)]
-        for m in _EMPADRONADOS_RE.finditer(source):
-            # '423.133 (antes Nos. 68.441 y 68.442), 170.688': the former numbers are not listed
-            found += re.findall(ee._PADRON_ONE, re.sub(r"\([^()]*\)", "", m.group("list")))
-        for item in found:
-            value = norm_padron(item)
-            if value and value not in padrones:
-                padrones.append(value)
-        if padrones:
-            break
+    padrones = _padrones(resumen) or _padrones(texto)
     u.padrones = ",".join(padrones[:12]) or None
     ui = _UI_RE.search(both)
     if ui:
@@ -884,10 +933,83 @@ def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     pct = _EXON_PCT_RE.search(both)
     if pct and "compensatorio" in both.lower():
         u.exoneracion_pct = float(pct.group("n"))
-    elif _SIN_PRECIO_RE.search(both):
+    elif _SIN_PRECIO_RE.search(both) or (
+        # What the act grants, in words. Where it also fixes a price, the exemption was of a part that it does not state.
+        u.precio_compensatorio is None and _EXON_TOTAL_RE.search(f"{resumen}\n{operativa(texto)}")
+    ):
         u.exoneracion_pct = 100.0
     u.notes = ", ".join(name for name, pattern in _NOTE_CUES if pattern.search(both)) or None
     return u
+
+
+# --------------------------------------------------------------------------- expropriations
+
+TRAMITES_EXPROPIACION = ("designacion", "modificacion", "indemnizacion", "desafectacion", "otros")
+# A column of a table: 'Carpeta Catastral | Nº de Padrón | Área a expropiar'. A cell may have a unit ('94358/002').
+_CELDA_PADRON_RE = re.compile(r"(?<![\d/.,])(\d{1,3}(?:\.\d{3})+|\d{1,7})(?:/\d{1,4})?(?![\d.,/])")
+_FIN_TABLA_RE = re.compile(r"(?i)^\s*(?:art[ií]culo\b|\d{1,2}\s*[.º°o-])")
+_DESTINO_MAS = r"\s*(?:renovaci|rehabilitaci|densificaci)"      # 'renovación, rehabilitación y densificación urbana'
+_DESTINO_RE = re.compile(
+    r"(?i)\bcon\s+destino\s+(?:al?\s+)?(?:(?:la|el|los|las)\s+)?(?P<d>[^;:\n|]{3,140}?)\s*(?=(?<!\bDr)(?<!\bAv)\.|[;:\n|]|$"
+    rf"|,(?!{_DESTINO_MAS})"
+    r"|\b(?:ubicad[oa]s?|en\s+el\s+marco|con\s+un\s+[aá]rea|con\s+frente|seg[uú]n|cuya|carpeta|el\s+padr[oó]n|los\s+padrones"
+    r"|al\s+padr[oó]n|la\s+fracci[oó]n|el\s+bien)\b)")
+_OBRAS_RE = re.compile(r"(?i)\bafectad[oa]s?\s+(?:parcialmente\s+|totalmente\s+)?por\s+(?:las?\s+)?obras?\b(?P<d>[^.;:\n|]{3,600})")
+_COMILLAS_RE = re.compile(r"[“\"]([^“”\"]{3,160})[”\"]")
+
+
+def _padrones_tabla(text: str) -> list[str]:
+    """The parcels listed in the 'Padrón' column of the tables of the operative part."""
+    found: list[str] = []
+    columna = None
+    for line in text.split("\n"):
+        cells = line.split("|")
+        if len(cells) > 1:
+            header = next((i for i, cell in enumerate(cells) if re.search(r"(?i)\bpadr[oó]n", cell)), None)
+            if header is not None:
+                columna = header
+            elif columna is not None and columna < len(cells):
+                found += _CELDA_PADRON_RE.findall(cells[columna])
+        elif _FIN_TABLA_RE.match(line):
+            columna = None
+    return [value for value in map(norm_padron, found) if value]
+
+
+def _destino(text: str) -> str | None:
+    m = _DESTINO_RE.search(text)
+    if m:
+        value = m.group("d")
+    else:
+        m = _OBRAS_RE.search(text)
+        if not m:
+            return None
+        nombres = _COMILLAS_RE.findall(m.group("d"))
+        value = "obras: " + "; ".join(dict.fromkeys(nombres)) if nombres else "obras" + m.group("d").split(",")[0]
+    value = re.sub(r"\s+", " ", value).strip(" -")
+    if value.isupper() or re.match(r"(?i)cartera|renovaci|rehabilitaci", value):      # one spelling, to group by
+        value = value.lower()
+    return value or None
+
+
+def _expropiacion(resumen: str, summary: str, texto: str, etapa: str) -> Expropiacion:
+    """`summary` is the normalized `resumen`."""
+    parte, resumen = (re.sub(r"(?i)\b(padr[oó]n)\s+matriz\b(?=\s+N)", r"\1", part) for part in (operativa(texto), resumen))
+    e = Expropiacion()
+    if etapa in ("proyecto_decreto", "promulgacion"):
+        # 'se designa para expropiar' and the forms the texts have: 'SE DESIGNAN', 'designa ara', 'para ser expropiado'
+        e.tramite = "designacion" if re.search(r"\bDESIGN\w*|\bANUENCIA\b|\bPARA EXPROPIA", summary) else "modificacion"
+        padrones = _padrones(parte) + _padrones_tabla(parte) or _padrones(resumen)
+    else:
+        if re.search(r"\bDESAFECTA|SIN EFECTO.{0,120}\bDESIGNACION PARA EXPROPIAR", summary):
+            e.tramite = "desafectacion"
+        elif re.search(r"\bINDEMNIZACION\b(?! ALGUNA)|\bTASACION", summary):
+            e.tramite = "indemnizacion"
+        elif re.search(r"^(?:SE )?MODIFICA", summary):
+            e.tramite = "modificacion"
+        padrones = _padrones(resumen) or _padrones(parte) + _padrones_tabla(parte)
+    e.padrones = ",".join(dict.fromkeys(padrones)) or None
+    e.destino = _destino(parte) or _destino(resumen)
+    return e
 
 
 # --------------------------------------------------------------------------- action and motive
@@ -1149,6 +1271,12 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
             again, rut2, _ = _parties(numeral1, tipo)       # the RUT is usually only in the RESUELVE part
             if again is None or _same_name(again.valor_norm, chosen.valor_norm):
                 rut = rut2
+        if tipo == "prescripcion":
+            pide = _peticionario(texto)
+            if pide is not None:
+                if chosen is None or not _same_name(pide.valor_norm, chosen.valor_norm):
+                    rut = None
+                chosen, tag = pide, "parte:visto"
         if chosen is not None:
             acto.beneficiario_nombre = chosen.nombre
             acto.beneficiario_key = (chosen.tipo, chosen.valor_norm)
@@ -1165,6 +1293,9 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
         acto.urbanismo = _urbanismo(resumen, texto, subtipo)
         if subtipo is None and acto.urbanismo.tipo_modificacion != "otros":
             acto.subtipo = acto.urbanismo.tipo_modificacion
+
+    if tipo == "expropiacion":
+        acto.expropiacion = _expropiacion(resumen, summary, texto, etapa)
 
     acto.caso_clave = caso_clave(expediente, acto.decreto_numero, numero)
     if tipo == "otros":

@@ -8,6 +8,7 @@ from pipeline import eval as ev
 from pipeline.chat import engines
 from pipeline.chat.engines import Answer, EngineError, ToolCall
 from pipeline.config import settings
+from pipeline.jobs import facts
 from pipeline.tools import core
 
 DOCS = [
@@ -65,6 +66,8 @@ def dbfile(tmp_path, monkeypatch):
     c.execute("insert into entities (id, tipo, valor_norm, nombre) values (1, 'resolucion', '150/40', '150/40')")
     c.executemany("insert into multas_transito (resolucion_id, fila, matricula, matricula_raw, categoria, monto_ur, raw_line) "
                   "values (5, ?, 'ZZZ9999', 'zzz 9999', 'luz_roja', 6, 'x')", [(1,), (2,)])
+    c.execute("insert into multas_transito_docs (resolucion_id, lineas_tabla, filas, completo, extractor) values (5, 2, 2, 1, 't')")
+    facts.refresh_matriculas(c)
     c.commit()
     db.refresh_derived(c)
     c.close()

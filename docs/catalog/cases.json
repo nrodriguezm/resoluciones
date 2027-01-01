@@ -57,7 +57,7 @@
       "entry": 5,
       "title": "Expropriations",
       "question": "¿Qué padrones se designaron para expropiar y para qué?",
-      "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'expropiacion' order by fecha"},
+      "recipe": {"sql": "select padrones, destino, etapa_alcanzada, numero_proyecto, fecha_proyecto, numero_promulgacion, fecha_promulgacion, numero_ultimo from v_expropiaciones where tramite = 'designacion' order by fecha_ultimo"},
       "min_cited": 1,
       "coverage_caveat": true
     },
@@ -66,7 +66,7 @@
       "entry": 6,
       "title": "Naming of streets and public spaces",
       "question": "¿Qué calles, plazas o espacios recibieron nombre, y en homenaje a quién?",
-      "recipe": {"sql": "select numero, fecha, etapa, resultado, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'nomenclatura' and reso_norm(resumen) like '%NOMBRE%' order by fecha"},
+      "recipe": {"sql": "select etapa_alcanzada, numero_proyecto, fecha_proyecto, numero_promulgacion, fecha_promulgacion, substr(resumen, 1, 200) as resumen from v_decretos where tipo_acto = 'nomenclatura' and reso_norm(resumen) like '%NOMBRE%' order by fecha_proyecto"},
       "required_numeros": ["5162/26"],
       "min_cited": 1
     },

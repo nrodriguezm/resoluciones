@@ -93,7 +93,7 @@ evidence. Numbers marked [DB] in those lines were read on 2026-12-31 and will gr
    `search_resoluciones`, `sql_query`, `get_resolucion`, `find_entities`, `entity_resolutions`,
    `related_entities`, `related_resolutions`. FTS5 ignores case and accents; use `*` for prefixes.
    The facts tier is reached with `sql_query`: tables `actos`, `acto_urbanismo`, `multas_transito`
-   and views `v_actos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`,
+   and views `v_actos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`,
    `v_exoneraciones`, `v_adjudicaciones`, `v_recursos`, `v_multas`, `v_acceso_informacion`,
    `v_multas_por_matricula`, `v_multas_ranking_anual`, `v_multas_ranking_mensual`,
    `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`. `caso_clave` counts a case
@@ -203,7 +203,7 @@ evidence. Numbers marked [DB] in those lines were read on 2026-12-31 and will gr
 - **Pregunta:** ¿Qué padrones se designaron para expropiar y para qué? (Parcels designated for expropriation.)
 - **Vocabulary** [SITE]: `designar para expropiar totalmente (or parcialmente) con toma urgente de posesión`, `con destino a cartera de tierras / apertura de calle / renovación urbana`, `desafectar`. 1,481 hits since 1999; 48, 74, 55, 23, 12 in 2022 to 2026.
 - **Where:** proyecto de decreto, then promulgación (two rows per case); later "aprobar la indemnización" acts [UNVERIFIED wording].
-- **Recipe (facts tier, authoritative since 2026-12-31):** `select numero, fecha, etapa, resultado, resumen from v_actos where tipo_acto = 'expropiacion'`. [DB: 4 in November 2026.]
+- **Recipe (facts tier, authoritative since 2026-12-31):** one row per case in `v_expropiaciones`: `select padrones, destino, etapa_alcanzada, numero_proyecto, numero_promulgacion, numero_ultimo from v_expropiaciones where tramite = 'designacion'`. Still at the Junta: `etapa_alcanzada = 'proyecto_decreto'`. `tramite` also separates the compensations (`indemnizacion`) and the releases (`desafectacion`), which have their own expediente. Counting requests by `etapa` in `v_actos` reports promulgated parcels as pending.
 - **Recipe:** `count_resoluciones(query='"designar para expropiar" OR "designa para expropiar" OR expropia*', match='raw')`; list padrones through the `padron` entities of each hit.
 - **Traps:** proyecto + promulgación; the price paid is in later resolutions or in court files, not here.
 - **Verified example:** [SITE] 3031/22, 1828/22 (proyectos), 2573/26, 1888/26, 2290/25 (promulgaciones). [DB, November 2026] 4653/26 (proyecto de decreto), 4336/26 (desafectación), 4751/26 (incorporated without compensation), 4753/26 (indemnización approved). None in December 2026.
@@ -213,7 +213,7 @@ evidence. Numbers marked [DB] in those lines were read on 2026-12-31 and will gr
 - **Pregunta:** ¿Qué calles, plazas o espacios recibieron nombre, y en homenaje a quién? (Street and space naming.)
 - **Vocabulary** [DB][SITE]: `designar con el nombre (de) ... el espacio público / el tramo de la calle / la plazoleta`, `nomenclatura`. 492 hits since 1999; 18, 53, 26, 61, 21 in 2022 to 2026.
 - **Where:** SECRETARIA GENERAL / PROYECTOS DE DECRETO, then SECRETARIA GENERAL / PROMULGACIONES DE DECRETO.
-- **Recipe (facts tier, authoritative since 2026-12-31):** `select numero, fecha, etapa, resultado, resumen from v_actos where tipo_acto = 'nomenclatura'`; names in force have `etapa = 'promulgacion'`. Check the summary: one interim-designation row is misfiled here (4364/26).
+- **Recipe (facts tier, authoritative since 2026-12-31):** `select etapa_alcanzada, numero_proyecto, numero_promulgacion, resumen from v_decretos where tipo_acto = 'nomenclatura'`, one row per case; names in force have `etapa_alcanzada = 'promulgacion'`. Never count the pending ones by `etapa` in `v_actos`: a promulgated name still has its request there. Check the summary: one interim-designation row is misfiled here (4364/26).
 - **Recipe:** `count_resoluciones(query='"con el nombre"', match='raw', tema='PROMULGACIONES DE DECRETO')` for names that took effect.
 - **Traps:** proyecto + promulgación; plaques and monuments use other wording (`colocar una placa`, `instalación de la obra escultórica`: 5152/26, 4956/26).
 - **Verified example:** [DB] 5159/26 (proyecto, a plaza), 5162/26 (promulgación, Decreto 39.548, a children's corner in a plaza).
