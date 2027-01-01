@@ -104,8 +104,15 @@ _DENIED_FUNCTIONS = frozenset(
 )
 
 
+# The supplier register lists parties that no resolution mentions, and its source mixes companies with sole
+# proprietors. What the answers need of it is in actores.
+HIDDEN_TABLES = frozenset({"rut_registro"})
+
+
 def _authorizer(action, arg1, arg2, dbname, source):
     """Allow reading and nothing else. Anything not listed is denied."""
+    if action == sqlite3.SQLITE_READ and (arg1 or "").lower() in HIDDEN_TABLES:
+        return sqlite3.SQLITE_DENY
     if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE):
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_FUNCTION:
@@ -425,6 +432,9 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
             "make it cheaper: filter on fecha/departamento/tema, use resoluciones_fts MATCH "
             "instead of LIKE over texto, avoid unbounded recursion",
         )
+    if ("prohibited" in low or "not authorized" in low) and any(name in (sql or "").lower() for name in HIDDEN_TABLES):
+        return ToolError("not_allowed", message, "the supplier register itself is not open to queries: read actores.rut, "
+                         "rut_fuente, rut_nombre and rut_estado")
     if "not authorized" in low or "authorization denied" in low or "prohibited" in low or "readonly" in low or "read-only" in low \
             or "too many attached" in low:
         return ToolError("not_allowed", message, _SQL_HINT)
@@ -629,8 +639,8 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
         ]
         virtual = {name for name, sql in names if sql.lower().startswith("create virtual")}
         for name, _sql in names:
-            if any(name.startswith(v + "_") for v in virtual):
-                continue   # shadow tables of FTS5 / vec0
+            if name in HIDDEN_TABLES or any(name.startswith(v + "_") for v in virtual):
+                continue   # not readable, or shadow tables of FTS5 / vec0
             columns = [
                 f"{c['name']} {c['type']}".strip() + (" PK" if c["pk"] else "")
                 for c in conn.execute(f'pragma table_info("{name}")')
@@ -789,8 +799,9 @@ _TABLE_NOTES = {
     "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
     "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
     "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix, espacios = same name spaced differently). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
-    "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
+    "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); rut_fuente = texto (printed in a resolution) | registro (matched by name in the national supplier register: say so); rut_valido = 0: wrong check digit, as printed; rut_estado, rut_nombre = its status and official name in that register; n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
     "actor_entities": "entity_id -> actor_id for every persona / organizacion entity and for the RUT entity of an actor (via = how it was linked). No C.I. entities.",
+    "rut_revision": "RUTs and names that disagree with the register, for a person to check. Not facts to report.",
     "acto_partes": "which entity each act (actos.resolucion_id) is about and in which capacity (rol); principal = 1 for the party of the act. Read it through v_actor_actos.",
     "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
     "resolucion_entities": "which resolution mentions which entity, with rol and a contexto snippet. An entity can appear with several roles in one resolution: count(distinct resolucion_id).",
@@ -1370,7 +1381,8 @@ TOOLS: list[Tool] = [
         "counted. Returns entity ids for entity_resolutions / related_entities. Rows of people, "
         "organizations and RUTs also carry the actor they belong to: actor_id, actor_nombre (the "
         "canonical name), actor_tipo (empresa, organismo_publico, organizacion, persona_fisica) and "
-        "rut when known; a RUT number as `text` finds the company. An organizacion row "
+        "rut when known, with rut_fuente ('texto' = printed in a resolution, 'registro' = taken from the "
+        "national supplier register by the name); a RUT number as `text` finds the company. An organizacion row "
         "has posible_persona_fisica: true when the 'company' may be a natural person trading under "
         "their own name (count those in rankings, do not list their names).",
         _obj(

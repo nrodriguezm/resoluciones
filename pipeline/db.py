@@ -20,6 +20,10 @@ _ADDED_COLUMNS = (
     ("resoluciones", "tema_norm", "text"),
     ("entities", "nombre_norm", "text"),
     ("entities", "posible_persona_fisica", "integer"),   # organizations only, filled by `reso aliases`
+    ("actores", "rut_fuente", "text"),                   # these four: `reso aliases`, see schema.sql
+    ("actores", "rut_valido", "integer"),
+    ("actores", "rut_estado", "text"),
+    ("actores", "rut_nombre", "text"),
 )
 # Indexes over the added columns: they can only be created once the columns exist.
 _POST_SQL = """

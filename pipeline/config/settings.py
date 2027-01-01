@@ -5,6 +5,9 @@ from pathlib import Path
 DATA_DIR = Path(os.getenv("RESO_DATA_DIR", "data"))
 RAW_DATA_DIR = Path(os.getenv("RESO_RAW_DIR", str(DATA_DIR / "raw")))
 DB_PATH = Path(os.getenv("RESO_DB_PATH", str(DATA_DIR / "resoluciones.db")))
+# Optional: the national supplier register (rut,nombre,estado,nombre_norm), read by `reso aliases`. An empty
+# variable counts as not set (Path("") would be the current folder).
+RUT_REGISTER_PATH = Path(os.getenv("RESO_RUT_REGISTER") or DATA_DIR / "ruts.csv")
 
 # IMM "gestar" Lotus Domino site. Pages are served as ISO-8859-1.
 SITE_BASE = "https://www.montevideo.gub.uy"

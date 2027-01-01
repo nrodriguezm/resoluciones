@@ -484,6 +484,8 @@ group by caso_clave;
 -- gasto_observado (reiteracion_gasto) | sanciones (multa, clausura) | exoneraciones | convenios | permisos (transport and
 -- commercial permits, public space, viabilidad de uso, building exceptions) | recursos (appeals and petitions it filed) |
 -- judicial | otros. monto is in `moneda` (UYU, USD, EUR, UR, UI): never add different currencies.
+-- actor_rut_fuente: texto (a resolution prints the RUT) | registro (taken from the national supplier register by the
+-- name). actor_rut_estado and actor_rut_nombre: status and official name of the RUT in that register.
 -- NOT here: personnel acts about employees (v_actor_actos_personal) and traffic fines by plate (never linked to actors).
 create view if not exists v_actor_actos as
 select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as actor_rut,
@@ -502,7 +504,8 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as 
             else 'otros' end as grupo,
        a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
        r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
-       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
+       ac.rut_fuente as actor_rut_fuente, ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
 join actores ac on ac.actor_id = ae.actor_id
@@ -521,7 +524,8 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.rut as 
        ap.rol, ap.principal, 'personal' as grupo,
        a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
        r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
-       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm
+       a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
+       ac.rut_fuente as actor_rut_fuente, ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
 join actores ac on ac.actor_id = ae.actor_id
@@ -538,7 +542,7 @@ where a.tipo_acto in ('designacion', 'asignacion_tareas', 'contratacion', 'compe
 create view if not exists v_actor_resumen as
 select actor_id, actor_nombre, actor_tipo, actor_rut, posible_persona_fisica, actor_ranking, grupo, rol, moneda,
        count(*) as n_actos, count(monto) as n_con_monto, round(sum(monto), 2) as total,
-       min(fecha) as primera_fecha, max(fecha) as ultima_fecha
+       min(fecha) as primera_fecha, max(fecha) as ultima_fecha, actor_rut_fuente, actor_rut_estado, actor_rut_nombre
 from v_actor_actos
 group by actor_id, grupo, rol, moneda;
 
@@ -546,7 +550,7 @@ group by actor_id, grupo, rol, moneda;
 create view if not exists v_actor_resumen_anual as
 select actor_id, actor_nombre, actor_tipo, actor_rut, posible_persona_fisica, actor_ranking, anio, grupo, rol, moneda,
        count(*) as n_actos, count(monto) as n_con_monto, round(sum(monto), 2) as total,
-       min(fecha) as primera_fecha, max(fecha) as ultima_fecha
+       min(fecha) as primera_fecha, max(fecha) as ultima_fecha, actor_rut_fuente, actor_rut_estado, actor_rut_nombre
 from v_actor_actos
 group by actor_id, anio, grupo, rol, moneda;
 

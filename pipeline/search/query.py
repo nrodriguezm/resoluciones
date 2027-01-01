@@ -470,14 +470,34 @@ def entity_group(conn, entity_id: int) -> list[int]:
 
 ACTOR_COLUMNS = ("actor_id", "tipo", "nombre", "rut", "n_ruts", "n_variantes", "posible_persona_fisica",
                  "entity_id", "n_resoluciones")
-_ACTOR_SELECT = "select " + ", ".join(f"a.{c}" for c in ACTOR_COLUMNS) + " from actores a "
+# Where the RUT comes from and what the supplier register says about it. Returned only when not null.
+RUT_COLUMNS = ("rut_fuente", "rut_valido", "rut_estado", "rut_nombre")
 ACTOR_NOTE = ("resumen: one row per grupo, rol and moneda (never add different currencies; the row with "
               "moneda null counts the acts without amount). Personnel acts are left out.")
+
+
+def _rut_columns(conn) -> tuple[str, ...]:
+    """RUT_COLUMNS, or none in a database `reso aliases` has not touched since they were added."""
+    present = {row[1] for row in conn.execute("pragma table_info(actores)")}
+    return RUT_COLUMNS if present.issuperset(RUT_COLUMNS) else ()
+
+
+def _actor_select(conn) -> str:
+    return "select " + ", ".join(f"a.{c}" for c in (*ACTOR_COLUMNS, *_rut_columns(conn))) + " from actores a "
+
+
+def _rut_info(values) -> dict:
+    """The non-null RUT_COLUMNS; rut_valido only when the check digit is wrong."""
+    info = {c: v for c, v in zip(RUT_COLUMNS, values) if v is not None and (c != "rut_valido" or not v)}
+    if "rut_valido" in info:
+        info["rut_valido"] = False
+    return info
 
 
 def _actor_row(row) -> dict:
     actor = dict(zip(ACTOR_COLUMNS, row))
     actor["posible_persona_fisica"] = bool(actor["posible_persona_fisica"])
+    actor.update(_rut_info(tuple(row)[len(ACTOR_COLUMNS):]))
     return actor
 
 
@@ -485,7 +505,7 @@ def actor_of(conn, entity_id: int) -> dict | None:
     """The actor an entity belongs to, or None (no actor layer yet, or an entity that is not a party)."""
     try:
         row = conn.execute(
-            _ACTOR_SELECT + "join actor_entities ae on ae.actor_id = a.actor_id where ae.entity_id = ?",
+            _actor_select(conn) + "join actor_entities ae on ae.actor_id = a.actor_id where ae.entity_id = ?",
             (entity_id,)).fetchone()
     except sqlite3.OperationalError:          # a database created before the actor layer
         return None
@@ -494,7 +514,7 @@ def actor_of(conn, entity_id: int) -> dict | None:
 
 def get_actor(conn, actor_id: int) -> dict | None:
     try:
-        row = conn.execute(_ACTOR_SELECT + "where a.actor_id = ?", (actor_id,)).fetchone()
+        row = conn.execute(_actor_select(conn) + "where a.actor_id = ?", (actor_id,)).fetchone()
     except sqlite3.OperationalError:
         return None
     return _actor_row(row) if row else None
@@ -503,7 +523,7 @@ def get_actor(conn, actor_id: int) -> dict | None:
 def actors_by_rut(conn, rut: str) -> list[dict]:
     """Actors whose RUT is `rut` (12 digits). More than one = two names claim it in the source."""
     try:
-        rows = conn.execute(_ACTOR_SELECT + "where a.rut = ? order by a.n_resoluciones desc, a.actor_id",
+        rows = conn.execute(_actor_select(conn) + "where a.rut = ? order by a.n_resoluciones desc, a.actor_id",
                             (rut,)).fetchall()
     except sqlite3.OperationalError:
         return []
@@ -575,30 +595,42 @@ def actor_block(conn, actor: dict, actos_limit: int = 0, personal: bool = False)
 
 
 def _attach_actor(conn, entities: list[dict]) -> None:
-    """Add actor_id, actor_nombre, actor_tipo and rut to the persona / organizacion / rut rows."""
+    """Add actor_id, actor_nombre, actor_tipo, rut and what is known about that RUT to the persona / organizacion / rut rows."""
     ids = [e["id"] for e in entities if e.get("tipo") in ("persona", "organizacion", "rut")]
     if not ids:
         return
     found: dict[int, tuple] = {}
     try:
+        extra = "".join(f", a.{c}" for c in _rut_columns(conn))
         for start in range(0, len(ids), 500):
             part = ids[start:start + 500]
             for row in conn.execute(
-                    "select ae.entity_id, a.actor_id, a.nombre, a.tipo, a.rut from actor_entities ae "
+                    f"select ae.entity_id, a.actor_id, a.nombre, a.tipo, a.rut{extra} from actor_entities ae "
                     f"join actores a on a.actor_id = ae.actor_id where ae.entity_id in ({_marks(part)})", part):
                 found[row[0]] = tuple(row)[1:]
     except sqlite3.OperationalError:
         return
     for entity in entities:
         if entity["id"] in found:
-            actor_id, nombre, tipo, rut = found[entity["id"]]
+            actor_id, nombre, tipo, rut, *info = found[entity["id"]]
             entity.update(actor_id=actor_id, actor_nombre=nombre, actor_tipo=tipo)
             if rut:
-                entity["rut"] = rut
+                entity.update(rut=rut, **_rut_info(info))
 
 
 def _marks(values) -> str:
     return ",".join("?" * len(values))
+
+
+def _register_rut_sql(conn, text: str, tipo: str | None) -> tuple[str, list]:
+    """A RUT taken from the supplier register may be in no text, hence in no entity: for a 12-digit `text`, the
+    entity of the actor that has it."""
+    rut = re.sub(r"[\s.-]", "", text)
+    if not re.fullmatch(r"[0-9]{12}", rut) or not _rut_columns(conn):
+        return "", []
+    sql = (" union select a.entity_id from actores a join entities n on n.id = a.entity_id "
+           "where a.rut = ? and a.rut_fuente = 'registro'")
+    return (sql + " and n.tipo = ?", [rut, tipo.lower()]) if tipo else (sql, [rut])
 
 
 def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> list[dict]:
@@ -615,13 +647,14 @@ def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> 
         condition += " and e.tipo = ?"
         params.append(tipo.lower())
     order = "order by resoluciones desc, length(c.valor_norm), c.id limit ?"
+    by_rut, rut_params = _register_rut_sql(conn, text, tipo)
     try:        # one row per actor: every name form of a party folds into the form the actor shows
         rows = conn.execute(
             "with canon(cid) as (select distinct case when e.tipo in ('persona', 'organizacion') "
             "then coalesce(ac.entity_id, a.canonical_id, e.id) else coalesce(a.canonical_id, e.id) end "
             "from entities e left join entity_aliases a on a.entity_id = e.id "
             "left join actor_entities ae on ae.entity_id = e.id "
-            f"left join actores ac on ac.actor_id = ae.actor_id where {condition}) "
+            f"left join actores ac on ac.actor_id = ae.actor_id where {condition}{by_rut}) "
             "select c.id, c.tipo, c.nombre, c.valor_norm, "
             "(select count(distinct re.resolucion_id) from resolucion_entities re "
             " where re.entity_id = c.id or re.entity_id in "
@@ -629,7 +662,7 @@ def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> 
             " (select m.entity_id from actor_entities mine join actor_entities m on m.actor_id = mine.actor_id "
             "  where mine.entity_id = c.id)) as resoluciones "
             "from canon join entities c on c.id = canon.cid " + order,
-            [*params, limit],
+            [*params, *rut_params, limit],
         ).fetchall()
     except sqlite3.OperationalError:        # a database created before the actor layer
         rows = conn.execute(

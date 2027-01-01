@@ -141,19 +141,52 @@ create table if not exists actores (
   posible_persona_fisica integer not null default 0,  -- 1 = a natural person (persona_fisica, or a sole proprietor)
   nombre_ranking text not null,      -- nombre, or '(personas físicas)' when posible_persona_fisica = 1: group rankings on it
   entity_id      integer,            -- the entity whose name is shown (null for an actor known only by RUT)
-  n_resoluciones integer not null default 0    -- resolutions that mention any of its forms
+  n_resoluciones integer not null default 0,   -- resolutions that mention any of its forms
+  rut_fuente     text,               -- where rut comes from: texto (printed in a resolution with the name) | registro
+                                     -- (the name was matched to the supplier register, no text links the two)
+  rut_valido     integer,            -- check digit of rut: 1 right, 0 wrong (a typo of the source, kept as printed)
+  rut_estado     text,               -- status of rut in the supplier register, null when it is not there
+  rut_nombre     text                -- official name of rut in the supplier register (not for natural persons)
 );
 create index if not exists actores_rut on actores(rut);
 create index if not exists actores_nombre_norm on actores(nombre_norm);
 -- entity -> actor. via: canonico (the name shown) | ci | rut | firmante | sufijo (entity_aliases) |
 -- mismo_nombre (persona and organizacion with one name in one resolution) | rut_unico (the single RUT
--- of the acts that name it) | rut_entidad (the RUT entity itself).
+-- of the acts that name it) | registro (its name is the register's name of the actor's RUT) | rut_entidad (the
+-- RUT entity itself).
 create table if not exists actor_entities (
   entity_id integer primary key references entities(id) on delete cascade,
   actor_id  integer not null,
   via       text not null
 );
 create index if not exists actor_entities_actor on actor_entities(actor_id);
+
+-- National supplier register (RUPE), companies and organizations only. Loaded by `reso aliases` from an optional
+-- file (pipeline/jobs/registro.py), empty without it. The query tools cannot read it (tools/core.HIDDEN_TABLES):
+-- what they need of it is in actores.
+create table if not exists rut_registro (
+  rut         text primary key,      -- 12 digits
+  nombre      text not null,         -- official name
+  estado      text,                  -- ACTIVO | EN INGRESO | BAJA DGI | BAJA VOLUNTARIA
+  nombre_norm text not null          -- words without accents or punctuation, legal form as a code
+) without rowid;
+
+-- What a person should look at: RUTs and names that disagree with the register. Rebuilt by `reso aliases`. motivo:
+-- rut_invalido (wrong check digit) | rut_estructura (right check digit, but not the usual shape: office 01 to 22, 00 in
+-- positions 9 and 10) | otro_rut (the register gives the name another RUT) | otro_nombre (the register
+-- gives the RUT an unrelated name) | rut_de_otro_actor (the name matches a RUT that an actor with an unrelated name
+-- has) | varios_rut (its names match several) | otra_forma_legal (X SRL here, X LTDA there) | otro_departamento (the
+-- only match is registered outside Montevideo). In the last four nothing was assigned.
+create table if not exists rut_revision (
+  actor_id        integer not null,
+  motivo          text not null,
+  rut             text not null default '',   -- the RUT of the texts
+  rut_registro    text not null default '',   -- the one the register suggests
+  nombre          text not null,              -- actores.nombre_ranking
+  nombre_registro text,                       -- official name of rut_registro, else of rut
+  otro_actor_id   integer,                    -- the actor that has rut_registro
+  primary key (actor_id, motivo, rut, rut_registro)
+) without rowid;
 
 -- Telemetry: every job run writes a row.
 create table if not exists pipeline_runs (

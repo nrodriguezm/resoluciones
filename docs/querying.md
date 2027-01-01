@@ -34,7 +34,7 @@ but only counts what was crawled: check the date range first.
 | `search_resoluciones` | `query`, `mode`, `departamento`, `tema`, `entity`, `date_from`, `date_to`, `limit` | ranked resolutions with snippet and `source_url` (a list, not a total) |
 | `count_resoluciones` | same filters, plus `match` (`all` / `any` / `raw`), `min_similarity`, `top_n` | `total`, `by_year`, `by_departamento`, `by_tema`, `sample`, and `meaning`: what exactly was counted |
 | `get_resolucion` | `numero_or_id`, `max_chars` | the full record: text, entities grouped by tipo, `source_url` |
-| `find_entities` | `text`, `tipo`, `limit` | entities whose name contains every word, with how many resolutions mention each |
+| `find_entities` | `text`, `tipo`, `limit` | entities whose name contains every word, with how many resolutions mention each, their actor, its RUT and where that RUT comes from (`rut_fuente`) |
 | `entity_resolutions` | `entity_id`, `name`, `rut` or `actor_id`; `limit`, `incluir_personal` | resolutions mentioning the entity under any spelling, with its roles and context, plus `actor`: what was decided about it per group and currency |
 | `related_entities` | `entity_id`, `name`, `rut` or `actor_id`; `limit` | entities appearing in the same resolutions |
 | `related_resolutions` | `numero_or_id`, `limit` | related resolutions and why (shared entities, similarity) |
@@ -357,7 +357,29 @@ An actor is one real-world party: `empresa`, `organismo_publico`, `organizacion`
   share no word are not merged by a common RUT (a copied number);
 - `rut_unico`: the beneficiary of an award, payment, reiteration, fine, closure or appeal whose
   resolution prints exactly one RUT other than the Intendencia's. Measured against the same-passage
-  rule where both exist: 1,393 of 1,397 agree; agreements are excluded (8 of 43 disagree).
+  rule where both exist: 1,393 of 1,397 agree; agreements are excluded (8 of 43 disagree);
+- `registro`: the name is the name of exactly one RUT in the national supplier register (RUPE), for
+  actors whose texts print no RUT. Only when the optional register file was loaded; rules, precision
+  and limits in `docs/coherence.md`.
+
+`actores` ends with four columns about the RUT, and the `v_actor_*` views with three of them
+(`actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`):
+
+| Column | Meaning |
+|---|---|
+| `rut_fuente` | `texto`: a resolution prints the RUT. `registro`: no text prints it with the name, it was found by name in the register. An answer must say which |
+| `rut_valido` | 0: the check digit is wrong, so the source has a typo. The number is kept as printed |
+| `rut_estado`, `rut_nombre` | status and official name of the RUT in the register; null when it is not there, and always null for natural persons |
+
+`n_ruts` still counts the RUTs seen in the texts (0 for a RUT of the register). `rut_revision` lists
+what a person should check: wrong check digits, RUTs of an unusual shape, names and RUTs that disagree
+with the register, and matches that were held back. The register itself (`rut_registro`) is not open to
+`sql_query`.
+
+```bash
+uv run reso sql "select motivo, count(*) from rut_revision group by 1 order by 2 desc"
+uv run reso sql "select nombre, rut, rut_nombre, rut_estado from actores where rut_fuente = 'registro' limit 20"
+```
 
 `reso facts` fills `acto_partes` (`resolucion_id`, `entity_id`, `rol`, `fuente`, `principal`): the
 beneficiary of the act, else the RUT the act states, else the only organization the summary names
@@ -366,9 +388,9 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 
 | View | One row per | Columns |
 |---|---|---|
-| `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm` |
+| `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre` |
 | `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive |
-| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha` |
+| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre` |
 | `v_actor_resumen_anual` | the same and `anio` | the same |
 
 `v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,

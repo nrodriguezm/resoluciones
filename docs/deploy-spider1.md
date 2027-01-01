@@ -97,6 +97,21 @@ that line is how to confirm that /1500 and /4700 publish late. If they publish l
 - `logs/backfill.log` rotates at 5 MB into `backfill.log.1` ... `.5` (`RESO_LOG_MAX_BYTES`, `RESO_LOG_KEEP`); follow it
   with `tail -F`. Docker's own logs are capped at 3 files of 10 MB for each service.
 
+### Supplier register (optional)
+
+`reso aliases` reads `ruts.csv` from the data directory (`RESO_RUT_REGISTER` overrides the path) and
+gives RUTs to companies by name (`docs/coherence.md`). The sister project writes the file to
+`~/rupe-data/export/ruts.csv`, which the containers do not see, so it is copied after each export.
+Neither the compose file nor the image changes:
+
+```bash
+ssh spider1 'cp ~/rupe-data/export/ruts.csv ~/resoluciones-data/ruts.csv.tmp && mv ~/resoluciones-data/ruts.csv.tmp ~/resoluciones-data/ruts.csv'
+ssh spider1 'docker exec resoluciones-loop uv run reso aliases && docker exec resoluciones-loop uv run reso facts'   # or wait for the loop
+```
+
+Copy under another name and rename, as above: the loop can read the file at any moment. To undo every
+RUT of the register, delete the file and run the same two jobs.
+
 ## What is on spider1 today
 
 Host: 20 CPU threads, 31 GB RAM (about 16 GB available), 292 GB free disk, Docker 29, Python 3.12.
