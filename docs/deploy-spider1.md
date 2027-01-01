@@ -11,10 +11,10 @@ in this document (MCP server, gateway, Telegram) is still a study and has not be
 | Data | `~/resoluciones-data` (raw HTML, `resoluciones.db`, models, `logs/backfill.log`) |
 | Container | `resoluciones-loop`, image `resoluciones:local`, compose project `resoluciones` (`deploy/spider1/docker-compose.yml`), `restart: unless-stopped`, 8 CPUs |
 | What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then keeps current (schedule below) |
-| State files | `.crawl.lock`, `.backfill-heartbeat`, `.backfill-next-month`, `.blocked-until`, `.keep-last-recent`, `.keep-last-late`, `.keep-last-digest`, all in the data directory |
+| State files | `.crawl.lock`, `.backfill-heartbeat`, `.backfill-next-month`, `.blocked-until`, `.keep-last-recent`, `.keep-last-late`, `.keep-last-digest`, `.publish.lock`, all in the data directory |
 
 Also installed (2026-12-31): `resoluciones-mcp`, the query tools over MCP with a bearer token, C.I.
-masking and a result cap (`docs/querying.md`). It is published on spider1's loopback only
+masking and a result cap (`docs/querying.md`, and "The copy that the query server reads" below). It is published on spider1's loopback only
 (`127.0.0.1:8791`); the token is in `~/resoluciones/deploy/spider1/.env` on the host. The chat bot is
 hosted elsewhere (omnius on Cloud Run) and reaches it through a Tailscale Funnel on the host
 (`sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8791`; off with `--https=8443 off`), at
@@ -96,6 +96,36 @@ that line is how to confirm that /1500 and /4700 publish late. If they publish l
   reports it (`docker ps`); nothing restarts the container for it.
 - `logs/backfill.log` rotates at 5 MB into `backfill.log.1` ... `.5` (`RESO_LOG_MAX_BYTES`, `RESO_LOG_KEEP`); follow it
   with `tail -F`. Docker's own logs are capped at 3 files of 10 MB for each service.
+
+### The copy that the query server reads
+
+`resoluciones-mcp` does not see the database. It mounts two directories read-only: `serve/`, with the copy
+without C.I. numbers that `reso publish` writes, and `models/`. What is in the copy: `docs/querying.md`,
+"HTTP server". The loop runs `reso publish` after the other stages of each range, so the bot is as current as the
+last range that was processed.
+
+| | |
+|---|---|
+| Files | `serve/resoluciones.db` (2.1 GB for a 2.3 GB database, plus as much while it is rebuilt), `.serve-vectors.db` (220 MB, only a cache), `.ci-key` |
+| Time, with 47,000 resolutions | 70 to 95 s on the workstation with 8 processes. The **first** one also computes 46,000 vectors: 16 minutes there |
+| Replacement | atomic; the server reads the new file from the next query on, without a restart |
+| `.ci-key` | random, created by the first run, mode 0600. Keep it secret and with the data: with it the tokens can be turned back into numbers. If it is lost the next copy has other tokens, nothing else breaks |
+
+**First deployment of this version**, in this order (the old server keeps answering until the last step):
+
+```bash
+cd ~/resoluciones && git pull
+mkdir -p ~/resoluciones-data/serve          # or Docker creates it as root and publish cannot write
+docker compose -f deploy/spider1/docker-compose.yml build
+docker compose -f deploy/spider1/docker-compose.yml up -d reso-loop
+docker exec resoluciones-loop uv run reso publish       # wait for its summary line
+docker compose -f deploy/spider1/docker-compose.yml up -d reso-mcp
+docker logs --tail 5 resoluciones-mcp       # "serving 10 tools ... bearer token, sanitized copy"
+```
+
+Later updates need nothing special, except when `SANITIZER_VERSION` changes: run `reso publish` with the new
+image before starting the new `reso-mcp`, which refuses the old copy. To go back, check out the previous commit,
+build, and start `reso-mcp`; `serve/` can stay. Rotating `RESO_MCP_TOKEN` is an edit of `.env` and `up -d reso-mcp`.
 
 ### Supplier register (optional)
 

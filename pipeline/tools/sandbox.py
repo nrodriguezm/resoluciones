@@ -82,7 +82,11 @@ class Pool:
     def warm(self) -> None:
         taken = [self._free.get() for _ in range(self.size)]
         for worker in taken:
-            self._free.put(worker or _Worker(self.config))
+            try:
+                worker = worker or _Worker(self.config)
+            except Exception as exc:
+                print(f"reso mcp: a worker did not start ({type(exc).__name__})", file=sys.stderr)
+            self._free.put(worker)               # None: the first call that needs it tries again
 
     def run(self, name: str, arguments: dict) -> tuple[str, bool]:
         from pipeline.tools import mcp_server

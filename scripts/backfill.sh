@@ -215,6 +215,7 @@ process_range() {  # from to [extra crawl options]
     stage embed
     stage classify      # needs embeddings
   fi
+  stage publish         # the sanitized copy that the HTTP server reads; last, so it has all of the above
   if [ "$incomplete" != 0 ]; then
     log "range $1..$2 is incomplete (documents or listings missing); sleeping 30 min before retrying it"
     nap 1800 "waiting to retry an incomplete range"

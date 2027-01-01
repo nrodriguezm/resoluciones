@@ -12,6 +12,7 @@ Over-masking is preferred to leaking.
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -41,7 +42,7 @@ _ID_LABELED = re.compile(
 # Without a label, a number with its check digit: 1.234.567-8, 234.567-8, 1234567-8. Except for the first form the
 # check digit has to be right: '123.456-7' is also how a parcel or an order is printed.
 _CI_WITH_DV = re.compile(
-    r"(?<!\d)(?<!\d[.,/-])(\d{1,2}[.\s]\d{3}[.\s]\d{3}|\d{3}\.\d{3}|\d{6,7})\s?[-–—]\s?(\d)(?![\d/]|[-.,]\d)")
+    r"(?<!\d)(?<!\d[.,/-])(\d{1,2}[.\s]\d{3}[.\s]\d{3}|\d\.\d{6}|\d{4}\.\d{3}|\d{3}\.\d{3}|\d{6,7})\s?[-–—]\s?(\d)(?![\d/]|[-.,]\d)")
 # A list goes on after a masked number: 'C.I. ••• , 2.345.678 y 3.456.789'.
 _CI_LIST = re.compile(
     MASK + r"(\]?\s*(?:,|;|/|\by\b|\be\b)\s*(?:y\s+)?(?:n[º°]\s*)?)"
@@ -98,7 +99,7 @@ def mask_known(text: str, ci_values: list[str]) -> str:
 # decimal are left out: only the numbers found in the known set are masked, and amounts can coincide.
 _NUMBER = re.compile(
     r"(?<!\d)(?<!\d[.,])(?<!\$)(?<!\$ )"
-    r"(?:(?P<core>\d{1,2}([.\s,:])\d{3}[.\s,]\d{3}|\d{3}[.\s]\d{3})|(?P<plain>\d{6,8}))"
+    r"(?:(?P<core>\d{1,2}([.\s,:])\d{3}[.\s,]\d{3}|\d\.\d{6}|\d{4}\.\d{3}|\d{3}[.\s]\d{3})|(?P<plain>\d{6,8}))"
     r"(?:(?: ?[-–—] ?|[./ ]?)(?P<dv>\d)(?![\dº°)]|\.-))?(?!\d|,\d\d(?!\d))")
 
 
@@ -180,7 +181,7 @@ def mask_result(value, known: frozenset = frozenset(), _ci_row: bool = False):
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, (int, float)):
-        return MASK if known and value == int(value) and mask_numbers(str(int(value)), known) == MASK else value
+        return MASK if known and math.isfinite(value) and value == int(value) and mask_numbers(str(int(value)), known) == MASK else value
     if isinstance(value, dict):
         ci_row = value.get("tipo") == "ci"
         columns, rows = value.get("columns"), value.get("rows")

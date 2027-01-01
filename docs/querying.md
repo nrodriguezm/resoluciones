@@ -233,15 +233,23 @@ One statement, reading only. Enforced in layers, each sufficient for the main da
 
 1. the file is opened `file:...?mode=ro` (a separate connection per call);
 2. `pragma query_only = on` and `SQLITE_LIMIT_ATTACHED = 0` (no `ATTACH`, no `VACUUM INTO`);
-3. an authorizer that allows only SELECT / READ / functions / a list of read-only pragmas and
-   denies everything else (INSERT, UPDATE, DELETE, DDL, transactions, other pragmas,
-   `load_extension`);
+3. an authorizer that allows only SELECT / READ, the functions of an allowlist (`_FUNCTIONS` in
+   `pipeline/tools/core.py`) and a list of read-only pragmas, and denies everything else;
 4. Python's `sqlite3` refuses more than one statement per call.
+
+Over HTTP there is more: no pragma at all, and only the tables, views and indexes listed in
+`pipeline/tools/public.py` (not `sqlite_master`, `pragma_*`, `dbstat`, `json_each`, the `_data` / `_idx`
+tables of the indexes, or the bookkeeping tables, which are not in that file anyway). A statement is first
+compiled as `EXPLAIN`, where every table name comes from the caller, and then run. **A new table of the
+schema goes in one of the two lists of `public.py`** (a test fails until it does).
 
 Limits: a progress handler stops the query after `RESO_SQL_TIMEOUT` seconds (default 10);
 `max_rows` (default 200, at most 2000) with `truncated: true` when more rows exist; text cells
 are cut at 2000 characters and blobs are replaced by their size (`cells_truncated: true`); no
-single value may exceed 5 MB.
+single value may exceed 1 MB. SQLite's own limits are low too: 50,000 characters of SQL, 200 columns,
+expressions 200 deep, 50 terms in a `union`, `LIKE` patterns of 1,000 characters. Rows are read one at a
+time: with a size cap (HTTP) a result a little over it comes back with the rows that fit, `truncated: true`
+and a `note`; one more than 3 times over is the error `result_too_large`.
 
 ## MCP
 
@@ -463,15 +471,36 @@ letters sent as UTF-8 bytes in a Latin-1 page and they were re-decoded (`mÃ¡xi
 rows joined in one line) and the row before a number that the document skips. `matricula =
 'SINMATRICULA'` is a fine to a vehicle without a plate (printed `SIN MATRICULA`), not one vehicle.
 
-## HTTP server: authentication, masking, size cap
+## HTTP server: authentication, sanitized copy, limits
 
-`reso mcp --http` is what a remote bot talks to. Over HTTP (not stdio):
+`reso mcp --http` is what a remote bot talks to. Whoever can write SQL can read whatever is in the file, however
+the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the full database. It reads the
+**sanitized copy** that `reso publish` writes (the loop does it after each range):
+
+- C.I. entities keep their id, so joins and counts do not change, but `valor_norm` is an opaque token
+  (`CI:` and 16 letters, a keyed hash, the same in every build) and `nombre` is `C.I. •••`;
+- C.I. numbers are masked in every text column, and the full-text and trigram indexes are built from that text;
+- the passages that changed get a new vector, computed from the masked text (cached in `.serve-vectors.db`);
+- bookkeeping tables, page hashes and `multas_transito.raw_line` are left out. Plates stay.
+
+The shell, stdio and the web explorer keep using the full database. The server refuses a file that is not such a copy,
+or one made with older masking rules (`SANITIZER_VERSION`): every tool then answers `no_database` until the next `reso publish`.
+
+What masking cannot find stays: a number printed with no label, no check digit that matches, no dots and not
+in the entity index. And `source_url` leads to the public page, which shows everything.
 
 | Setting | Effect |
 |---|---|
-| `RESO_MCP_TOKEN` | every request needs `Authorization: Bearer <token>`; wrong or missing gives 401 JSON. Binding a non-loopback address without a token of 24+ characters is refused |
+| `RESO_MCP_TOKEN` | every request needs `Authorization: Bearer <token>`; wrong or missing gives 401 JSON and a line in the log (without the token). Binding a non-loopback address without a token of 24+ characters is refused. Without a token only direct local requests pass, not forwarded ones |
 | `RESO_MCP_ALLOWED_HOSTS` / `--allow-host` | extra `Host` values accepted (a tunnel hostname); others get 421 |
-| `RESO_MASK_CI` | C.I. numbers are masked in every tool result (patterns plus every number the entity index knows as a C.I.). On by default over HTTP (`0` turns it off), off over stdio (`1` turns it on) |
-| `RESO_MCP_MAX_RESULT_CHARS` | total size cap of one result, 200,000 by default over HTTP; a larger result becomes an error `result_too_large` with `truncated: true` and a hint |
+| `RESO_SERVE_DB_PATH` | the sanitized copy; `DATA_DIR/serve/resoluciones.db` by default |
+| `RESO_CI_KEY` | key of the C.I. tokens (32+ characters), read by `reso publish` only. By default a random one is created in `DATA_DIR/.ci-key` (mode 0600). Whoever has it can turn the tokens back into numbers; a new key changes every token |
+| `RESO_PUBLISH_PROCESSES` | processes that mask, 8 at most by default |
+| `RESO_MASK_CI` | stdio only: `1` masks the results. Over HTTP results are always masked, as a second layer |
+| `RESO_MCP_MAX_RESULT_CHARS` | total size cap of one result, 200,000 by default over HTTP; see the limits above |
 
-Code: `pipeline/tools/mcp_server.py`, `pipeline/tools/privacy.py`.
+Queries run in 4 worker processes with a memory limit of 1 GB each. One that does not stop at its time limit is
+killed; when all are taken for 10 seconds the answer is the error `busy`. Error messages over HTTP carry no paths;
+the details go to the server's log.
+
+Code: `pipeline/tools/mcp_server.py`, `public.py`, `sandbox.py`, `privacy.py`, `pipeline/jobs/publish.py`.

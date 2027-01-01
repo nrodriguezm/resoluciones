@@ -173,7 +173,7 @@ uv run --no-sync python -c "{code}"; uv run --no-sync python -c "{code}" 9>&-"""
 def test_only_the_crawl_inherits_the_lock(loop):
     (loop.data / ".embed-enabled").touch()
     loop.run(THIS_YEAR, RESO_NOW="2027-01-04 10:00")
-    assert {"parse", "facts", "classify", "digest"} <= {c.split()[0] for c in loop.lines("calls")}
+    assert {"parse", "facts", "classify", "publish", "digest"} <= {c.split()[0] for c in loop.lines("calls")}
     assert set(loop.lines("has_fd9")) == {"crawl"}
 
 

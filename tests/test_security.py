@@ -275,7 +275,7 @@ def test_masking_leaves_other_numbers(text):
 
 def test_known_numbers_are_masked_in_every_spelling():
     known = frozenset({CI, CI6})
-    for text in (f"x {CI}", f"x {CI_DV}", f"x {DOTTED}", f"x {DOTTED}-{CI_DV[-1]}", f"x 4 111 222, y", f"(B{CI})",
+    for text in (f"x {CI}", f"x {CI_DV}", f"x {DOTTED}", f"x {DOTTED}-{CI_DV[-1]}", f"x {CI[0]}.{CI[1:]} y", f"x {CI[:4]}.{CI[4:]} y", f"x 4 111 222, y", f"(B{CI})",
                  f"9 {CI}", f"x {CI6}{privacy.check_digit(CI6)}", f"611.333-{privacy.check_digit(CI6)}"):
         assert privacy.MASK in privacy.mask_text(text, known) and "111" not in privacy.mask_text(text, known), text
     assert privacy.mask_text("padrón 611333", known) == "padrón 611333"       # 6 digits alone: too many parcels
@@ -285,7 +285,7 @@ def test_known_numbers_are_masked_in_every_spelling():
 def test_result_masking_covers_numbers_and_sql_rows():
     known = frozenset({CI})
     out = privacy.mask_result({"columns": ["id", "tipo", "x"], "rows": [[7, "ci", "4111 222 9"], [8, "persona", "118170"]],
-                               "n": int(CI), "f": float(CI_DV), "ok": True, "small": 12}, known)
+                               "n": int(CI), "f": float(CI_DV), "ok": True, "small": 12, "inf": float("inf")}, known)
     assert out["rows"] == [[7, "ci", privacy.MASK], [8, "persona", "118170"]]
     assert out["n"] == out["f"] == privacy.MASK and out["ok"] is True and out["small"] == 12
     assert privacy.mask_result({"entities": {"ci": [{"id": 3, "nombre": "C.I. 999.888"}]}})["entities"]["ci"][0]["nombre"] == "C.I. •••"

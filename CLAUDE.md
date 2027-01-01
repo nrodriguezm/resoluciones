@@ -14,7 +14,7 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 
 ## Architecture
 
-Stages: crawl -> parse -> entities -> aliases -> facts -> embed -> classify. `scripts/backfill.sh`
+Stages: crawl -> parse -> entities -> aliases -> facts -> embed -> classify -> publish. `scripts/backfill.sh`
 runs them month by month, backwards, then keeps the last months current.
 
 - `pipeline/collectors/` — daily index walker and document fetcher for the IMM Domino site
@@ -46,6 +46,7 @@ uv run reso sql "select ..."       # read-only SQL (the sqlite3 CLI is not insta
 uv run reso tool                   # list / call the query tools
 uv run reso ask "..."              # one question through the chat engine
 uv run reso eval --recipes-only    # replay the catalog recipes, no model call
+uv run reso publish                # the sanitized copy (no C.I. numbers) that `reso mcp --http` reads
 uv run reso web                    # http://127.0.0.1:8787/
 scripts/backfill.sh 2022 50        # the retrieval loop (start year, disk cap in GB)
 ```
@@ -57,6 +58,8 @@ scripts/backfill.sh 2022 50        # the retrieval loop (start year, disk cap in
   `reso telegram` and `reso eval` (without `--recipes-only`) call a model
 - The repo is public and the documents contain personal data: never commit `data/`, anonymize test
   fixtures, and keep names of private individuals and C.I. numbers out of docs, issues and commits
+- `reso mcp --http` is on the internet: it reads only the copy of `reso publish`. A new table goes in one of the
+  lists of `pipeline/tools/public.py` (`docs/querying.md`, "HTTP server")
 - Plates are searchable but never joined to a person name or C.I.
 - All jobs log to `pipeline_runs` table for telemetry
 - Raw HTML files stored at `data/raw/{year}/{month}/{unid}.html`, bytes untouched (ISO-8859-1)
