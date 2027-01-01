@@ -43,7 +43,7 @@ An actor gets a RUT from the register when all of this holds:
 3. one of its names equals a register name, legal form included, and only one RUT has that name (`X SRL`
    and `X LTDA` count as the same name here, so a register with both gives no match);
 4. the name is not too short: 3 letters with a legal form, two words and 8 letters without one;
-5. the RUT starts with 21 or 22 (Montevideo and the new national series). Same-named companies and
+5. the RUT starts with 21 (Montevideo) or 22 (the newest numbers). Same-named companies and
    clubs of other departamentos were the main cause of wrong matches.
 
 If another actor already has that RUT from the texts, the two become one actor when every name of
@@ -80,7 +80,7 @@ The limits were chosen on the same data, so the figure is somewhat optimistic. I
 companies whose RUT was printed; there is no such check for the others. The known risk is a company
 that is not in the register and has the same name as one that is.
 
-Repeat the measure after a large change of either database:
+After a large change of either database, look again at what disagrees:
 
 ```bash
 uv run reso sql "select motivo, count(*) from rut_revision group by 1"

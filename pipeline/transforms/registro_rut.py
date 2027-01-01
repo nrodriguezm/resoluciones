@@ -56,8 +56,8 @@ _DIGITS_APART_RE = re.compile(r"(?<=\d) (?=\d)")
 
 MIN_CON_FORMA = 3       # letters of the stem, in a name with a legal form ('ICM SA')
 MIN_SIN_FORMA = 8       # ... and in one without it, which also needs two words ('CLUB NEPTUNO')
-# First digits of a RUT: the office of the DGI that gave it. 21 and 22 are Montevideo and the new national
-# series. A same-named company or club of another departamento is the main cause of a wrong match.
+# First digits of a RUT: the office of the DGI that gave it. 21 is Montevideo, 22 has the newest
+# numbers. A same-named company or club of another departamento is the main cause of a wrong match.
 SERIES = ("21", "22")
 # Words that say what kind of organization it is, not which one. Compared by their first letters, like
 # names_related does: CONSTRUCCION, CONSTRUCTORA and CONSTRUCCIONES are one.
