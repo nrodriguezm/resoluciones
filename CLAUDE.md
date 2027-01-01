@@ -15,7 +15,7 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 ## Architecture
 
 Stages: crawl -> parse -> entities -> aliases -> facts -> embed -> classify. `scripts/backfill.sh`
-runs them month by month, backwards, then keeps the last days fresh.
+runs them month by month, backwards, then keeps the last months current.
 
 - `pipeline/collectors/` — daily index walker and document fetcher for the IMM Domino site
 - `pipeline/storage/` — raw HTML file writer with idempotency (SHA256)
@@ -41,6 +41,7 @@ runs them month by month, backwards, then keeps the last days fresh.
 uv sync
 uv run pytest                      # must pass before every commit
 uv run reso stats                  # coverage and latest runs
+uv run reso status                 # the loop: lock, month, blocks, disk, versions (no network; --json)
 uv run reso sql "select ..."       # read-only SQL (the sqlite3 CLI is not installed)
 uv run reso tool                   # list / call the query tools
 uv run reso ask "..."              # one question through the chat engine
@@ -64,8 +65,10 @@ scripts/backfill.sh 2022 50        # the retrieval loop (start year, disk cap in
 
 ## Scraping rules
 
-- One crawler at a time. Never run a second crawl or the site's search while the loop is running
-- `RESO_REQUEST_DELAY` is 2.5 s in the loop; do not lower it. A faster crawl got the client challenged
+- One crawler at a time. Never run a second crawl or the site's search while the loop is running.
+  `pipeline/locks.py` enforces it per data directory (exit code 4); never delete `.crawl.lock`
+- `RESO_REQUEST_DELAY` is 2.5 s and that is a floor in `settings.py`; do not lower it. A faster crawl got
+  the client challenged
 - The site's bot protection answers with a challenge page as HTTP 200. The crawler detects it
   (`Blocked`, exit code 3) and the loop sleeps 2 hours. Never try to get around it
 - A month that ends with `pending > 0` is retried, not skipped

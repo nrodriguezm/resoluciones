@@ -68,7 +68,8 @@ Schema: `pipeline/sql/schema.sql`. Settings and env overrides: `pipeline/config/
 | Catalog replay | `reso eval` | `docs/alerts.md` |
 
 The retrieval loop is `scripts/backfill.sh [START_YEAR] [MAX_GB]`: it walks months backwards, runs
-every stage, and then keeps the recent days fresh. It waits when the site's bot protection answers.
+every stage, and then re-checks the last months on a schedule. It waits when the site's bot protection
+answers, and a lock refuses a second crawler (exit code 4). `reso status` shows its state without a request.
 
 Roadmap: `docs/plan.md`. Deployment study (not executed): `docs/deploy-spider1.md`.
 

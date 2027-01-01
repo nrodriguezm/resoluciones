@@ -11,13 +11,29 @@ services:
     user: "${RESO_UID:-1000}:${RESO_GID:-1000}"
     command: ["scripts/backfill.sh", "${RESO_START_YEAR:-2022}", "${RESO_MAX_GB:-50}"]
     environment:
-      RESO_REQUEST_DELAY: "${RESO_REQUEST_DELAY:-2.5}"
+      RESO_REQUEST_DELAY: "${RESO_REQUEST_DELAY:-2.5}"      # a floor: lower values are ignored
+      # Keep-current schedule, once the backfill is done (docs/deploy-spider1.md has the request counts).
+      RESO_KEEP_INTERVAL_HOURS: "${RESO_KEEP_INTERVAL_HOURS:-6}"
+      RESO_KEEP_DAYS: "${RESO_KEEP_DAYS:-12345}"
+      RESO_KEEP_FROM_HOUR: "${RESO_KEEP_FROM_HOUR:-8}"
+      RESO_KEEP_UNTIL_HOUR: "${RESO_KEEP_UNTIL_HOUR:-20}"
+      RESO_LATE_INTERVAL_DAYS: "${RESO_LATE_INTERVAL_DAYS:-7}"
+      RESO_LATE_MONTHS: "${RESO_LATE_MONTHS:-3}"
     volumes:
       - ${RESO_DATA_HOST:-/home/nrodriguezm/resoluciones-data}:/data
     cpus: 8          # the host is shared; embedding would otherwise take every core
     init: true
     restart: unless-stopped
+    # Unhealthy when the loop has not touched its heartbeat for 3 hours. It touches it every 5 minutes
+    # while it sleeps, so a 2-hour block sleep is healthy. Docker only reports it, it restarts nothing.
+    healthcheck:
+      test: ["CMD", "scripts/healthcheck.sh"]
+      interval: 5m
+      timeout: 30s
+      retries: 2
+      start_period: 2m
     logging:
+      driver: json-file
       options: {max-size: "10m", max-file: "3"}
 
   # Query tools over MCP (streamable HTTP) for the chat bot. Published on spider1's loopback
@@ -41,4 +57,5 @@ services:
     init: true
     restart: unless-stopped
     logging:
+      driver: json-file
       options: {max-size: "10m", max-file: "3"}

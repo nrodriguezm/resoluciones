@@ -82,7 +82,7 @@ create table if not exists acto_urbanismo (
 create table if not exists multas_transito (
   resolucion_id integer not null references resoluciones(id) on delete cascade,
   fila          integer not null,   -- row number printed in the document
-  matricula     text not null,      -- normalized: uppercase letters and digits only
+  matricula     text not null,      -- normalized: uppercase letters and digits only ('SINMATRICULA' = no plate)
   matricula_raw text not null,      -- as printed ('saa 1234')
   forma         text,               -- plate shape: A = letter, 9 = digit ('AAA9999')
   articulo      text,               -- '13.3.A', '18.9.1', '7007', '1/116'
@@ -94,7 +94,7 @@ create table if not exists multas_transito (
   reparada      integer not null default 0,   -- 1 = the row had UTF-8 bytes read as Latin-1 and was repaired
   raw_line      text not null,      -- the line as stored in resoluciones.texto
   regimen       text,               -- 'transito' (traffic ordinance, UR) | 'sucive_patente' (Art 7007: fine of 25% of the patente for circulating with unpaid patente)
-  dudosa        integer not null default 0,   -- 1 = recovered from a defect of the source (row number or UR missing or glued): check raw_line
+  dudosa        integer not null default 0,   -- 1 = recovered from a defect of the source (row number or UR missing or glued, two rows joined, next row lost): check raw_line
   primary key (resolucion_id, fila)
 );
 create index if not exists multas_transito_matricula on multas_transito(matricula);
@@ -105,7 +105,7 @@ create table if not exists multas_transito_docs (
   resolucion_id   integer primary key references resoluciones(id) on delete cascade,
   layout          text,             -- header of the table as printed
   lote            text,             -- batch id from the summary (ResolucionInterna_<id>_<timestamp>)
-  lineas_tabla    integer not null, -- non-empty lines between the table header and the closing numeral
+  lineas_tabla    integer not null, -- non-empty lines between the table header and the closing numeral (two rows joined in one line count twice)
   filas           integer not null, -- rows extracted
   fila_max        integer,          -- highest row number printed
   filas_duplicadas integer not null default 0,  -- lines whose row number was already used (kept out)
@@ -625,6 +625,7 @@ select m.matricula,
        group_concat(distinct m.categoria) as categorias,
        rank() over (order by count(*) desc) as puesto
 from multas_transito m join resoluciones r on r.id = m.resolucion_id
+where m.matricula <> 'SINMATRICULA'          -- rows printed 'SIN MATRICULA': no plate, not one vehicle
 group by m.matricula;
 
 -- Bookkeeping of this tier (e.g. the hash of the view definitions last applied).

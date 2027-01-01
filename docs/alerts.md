@@ -108,8 +108,8 @@ not crawled yet", not "none exist".
   Without both variables it exits with code 2 before doing anything. Hits are recorded only
   after Telegram accepted the messages; if sending fails nothing is recorded and the exit code
   is 1. The text is capped at about four messages.
-- `scripts/backfill.sh` runs `reso digest --days 7 --send` once a day after the long refresh
-  (the script must be restarted to pick the line up). Seven days and not one, so that a day
+- `scripts/backfill.sh` runs `reso digest --days 7 --send` once a day, after the first successful
+  keep-current check of the day (working days; not during the backfill). Seven days and not one, so that a day
   the job did not run is caught up: watch hits are never repeated, the general section is a
   rolling week. Without a token it logs the refusal and changes nothing.
 

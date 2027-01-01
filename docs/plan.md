@@ -23,7 +23,10 @@ traffic-fine rows); the retrieval loop is walking back to 2022. The pipeline was
 2. **Finish the backfill** (track A). Nothing else should compete with it for the site: one crawler,
    2.5 s between requests. While it runs, re-check parse failures, new topic spellings and rule
    misses as each older year arrives.
-3. **Make the loop durable** (A/F): a service that restarts, on the workstation or on spider1.
+3. **Make the loop durable** (A/F): it runs on spider1 and restarts by itself. The hardening of #29 adds
+   the single-crawler lock, log rotation, a heartbeat with a Docker healthcheck, `reso status`, and an explicit
+   keep-current mode for when the backfill reaches January 2022 (two checks per working day of the last two
+   months, a weekly one of the last three for the offices that publish late; `docs/deploy-spider1.md`).
 4. **Fix the facts that the headline questions depend on** (#22): the height-exception view misses
    at least one case; exemptions and appeals views need tighter definitions.
 5. **Go live on Telegram** (D), once the owner provides a new bot token and the allowed user IDs.
@@ -51,6 +54,8 @@ traffic-fine rows); the retrieval loop is walking back to 2022. The pipeline was
 
 ## Known limits
 
+- A few bulk fine lists (9 of 1,020 on 2027-01-01) lost one row each before they were published: the page
+  itself skips a number. They stay `completo = 0` and the plate cannot be recovered.
 - Traffic fines carry no offence date, place or driver; geolocation needs another source (#17).
 - The semantic model has a 128-token window; long resolutions are chunked.
 - Classification accuracy was measured on 150 rows labelled by one annotator, December 2026 only.

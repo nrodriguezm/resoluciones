@@ -459,7 +459,9 @@ speeding (`hasta_20`, `21_a_30`, `31_a_doble`, `doble_o_mas`). Plates are never 
 `select * from multas_transito_docs where completo = 0` lists any document whose table was not
 parsed in full. `filas_reparadas` / `reparada = 1` is routine, not an error: the row had accented
 letters sent as UTF-8 bytes in a Latin-1 page and they were re-decoded (`mÃ¡ximas` -> `máximas`).
-`dudosa = 1` marks the few rows recovered from a defect of the source (row number or UR missing).
+`dudosa = 1` marks the few rows recovered from a defect of the source (row number or UR missing, two
+rows joined in one line) and the row before a number that the document skips. `matricula =
+'SINMATRICULA'` is a fine to a vehicle without a plate (printed `SIN MATRICULA`), not one vehicle.
 
 ## HTTP server: authentication, masking, size cap
 

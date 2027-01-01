@@ -109,6 +109,50 @@ def test_source_defects_are_recovered_and_flagged():
     assert mp.parse_row("ZZE5003 ART. 15.4: No respetar señales luminosas 6") is None
 
 
+LOST_TEXT = """RESUELVE:
+1.- Aplicar a los propietarios de los vehículos cuya matrícula se detalla en la siguiente planilla, las multas impuestas.
+Matrícula Artículo UR
+1 . ZZF6001 ART. 1 3.3.A: Superar las velocidades máximas permitidas (hasta 20 km) 5
+2 . ZZF6002 ART. 18.9.3: Estacionado con ticket vencido 1 . ZZF6003 ART. 15.4: No respetar señales luminosas 6
+4 . ZZF 6004 6004 ART. 18.9.1: Estacionar en lugar prohibido o regulado 2
+5. SIN MATRICULA ART. 3.1.1: No poseer licencia de conducir o tenerla suspendida 15
+6 . ZZF6006 ART. 18.9.2: Estacionado sin abonar tarifa 2
+7 . ZZF6007 ART. 18.9.2: Estacionado sin abonar tarifa 2
+8 . ZZF6008 ART. 18.9.2: Estacionado sin abonar tarifa 2
+9 . ZZF6009 ART. 18.9.2: Estacionado sin abonar tarifa 2
+1 . ZZF6010 ART. 18.9.2: Estacionado sin abonar tarifa 2
+11 . ZZF6011 ART. 18.9.2: Estacionado sin abonar tarifa 2
+2.- Notifíquese personalmente a los infractores a sus efectos.
+"""
+
+
+def test_rows_damaged_by_lost_characters_are_recovered():
+    """Patterns of the lists of 2023-2025 that were stored as incomplete (multas-v2)."""
+    doc = mp.parse_multas(LOST_TEXT, RESUMEN)
+    assert (doc.filas, doc.lineas_tabla, doc.fila_max, doc.completo) == (11, 11, 11, True)
+    row = {r.fila: r for r in doc.rows}
+    assert (row[1].articulo, row[1].monto_ur, row[1].dudosa) == ("13.3.A", 5, True)      # space inside the article
+    # two rows joined in one line: the UR before the dot belongs to the first
+    assert (row[2].matricula, row[2].articulo, row[2].monto_ur, row[2].dudosa) == ("ZZF6002", "18.9.3", 1, True)
+    assert (row[3].matricula, row[3].articulo, row[3].monto_ur, row[3].dudosa) == ("ZZF6003", "15.4", 6, True)
+    assert row[2].raw_line == row[3].raw_line and "ticket vencido" in row[3].raw_line
+    assert (row[4].matricula, row[4].matricula_raw, row[4].dudosa) == ("ZZF6004", "ZZF 6004 6004", True)
+    assert (row[5].matricula, row[5].forma, row[5].dudosa) == ("SINMATRICULA", "SIN MATRICULA", False)
+    assert (row[10].matricula, row[10].dudosa) == ("ZZF6010", True)                      # '1 .' where 10 goes
+    assert not row[11].dudosa
+
+
+def test_a_lost_row_stays_reported_and_its_neighbour_is_doubtful():
+    """The plate of row 3 is not in the document: nothing to recover, and row 2 may carry its UR."""
+    text = LOST_TEXT.replace("ticket vencido 1 . ZZF6003 ART. 15.4: No respetar señales", "señales")
+    doc = mp.parse_multas(text, RESUMEN)
+    assert (doc.filas, doc.fila_max, doc.completo) == (10, 11, False)
+    assert {r.fila: r.dudosa for r in doc.rows}[2] and not {r.fila: r.dudosa for r in doc.rows}[6]
+    # a real duplicate (same number, not a cut one) is still kept out
+    twice = mp.parse_multas(CGM_TEXT.replace("3 . ZZA1001", "2 . ZZA1001"), RESUMEN)
+    assert twice.filas_duplicadas == 1 and not twice.completo
+
+
 def test_regimen_and_category_edges():
     assert mp.regimen("patente_deuda") == "sucive_patente" and mp.regimen("luz_roja") == "transito"
     assert all(r.regimen == "sucive_patente" for r in mp.parse_multas(PATENTE_TEXT, RESUMEN).rows)
@@ -176,6 +220,14 @@ def test_job_stores_rows_and_views_answer(conn):
 
     assert job.run_facts(conn)["resolutions"] == 0          # idempotent
     assert conn.execute("select count(*) from multas_transito").fetchone()[0] == 9
+
+
+def test_rows_without_plate_are_not_one_most_fined_vehicle(conn):
+    conn.execute("update resoluciones set texto = ? where unid = 'm1'", (LOST_TEXT.replace("ZZF6006", "SIN MATRICULA"),))
+    conn.commit()
+    job.run_facts(conn)
+    assert conn.execute("select count(*) from multas_transito where matricula = 'SINMATRICULA'").fetchone()[0] == 2
+    assert conn.execute("select count(*) from v_multas_top_matriculas where matricula = 'SINMATRICULA'").fetchone()[0] == 0
 
 
 def test_regimen_column_separates_patente_fines(conn):
