@@ -10,6 +10,7 @@ JOB_MODULES = [
     "pipeline.jobs.facts",      # reso facts
     "pipeline.jobs.embed",      # reso embed
     "pipeline.jobs.classify",   # reso classify
+    "pipeline.jobs.publish",    # reso publish
     "pipeline.jobs.search",     # reso search / entity / related / topics
     "pipeline.jobs.status",     # reso status
     "pipeline.jobs.run_all",    # reso run

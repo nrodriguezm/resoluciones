@@ -469,7 +469,8 @@ def test_sql_cell_cap(dbfile):
     assert f"+{length - core.SQL_MAX_CELL_CHARS} chars" in cell
     r = ok(call_tool("sql_query", {"sql": "select embedding from chunks_vec limit 1"}))
     assert r["rows"][0][0].startswith("<blob ") and r["cells_truncated"] is True
-    e = err(call_tool("sql_query", {"sql": "select zeroblob(900000000)"}), "sqlite_error")
+    e = err(call_tool("sql_query", {
+        "sql": "with recursive c(x) as (select 'x' union all select x || x from c) select max(length(x)) from c"}), "sqlite_error")
     assert "too big" in e["message"]
 
 
@@ -784,7 +785,7 @@ def test_bearer_auth_rejects_missing_and_wrong_tokens():
     async def inner(scope, receive, send):
         seen.append(scope)
 
-    app = mcp_server.BearerAuth(inner, "t" * 32)
+    app = mcp_server.Gate(inner, "t" * 32)
 
     async def call(headers):
         sent = []

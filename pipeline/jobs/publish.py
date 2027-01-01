@@ -1,0 +1,340 @@
+"""`reso publish`: build the sanitized copy of the database that the HTTP server reads.
+
+The full database holds C.I. numbers as entities, inside texts and in the search indexes, and whoever can write SQL
+can read them whatever is done to the results. So the HTTP server gets another file, without them:
+
+- a C.I. entity keeps its id, so joins and counts give the same, but its value is an opaque token: a keyed hash,
+  the same in every build. The key is RESO_CI_KEY or a random one kept in the data directory (.ci-key);
+- every text column goes through privacy.sanitize, except the identifiers in _VERBATIM. The full-text indexes are
+  built from the masked text;
+- a passage that changed gets a new vector, computed from the masked text: a vector of the original can be compared
+  with vectors of candidate numbers. They are cached, so each is computed once;
+- tables that are not public (pipeline/tools/public.py) are not copied.
+
+It writes a temporary file and renames it, so the server always sees a whole copy.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import hmac
+import multiprocessing
+import os
+import secrets
+import sqlite3
+import sys
+import time
+from collections import deque
+from functools import lru_cache
+from multiprocessing.pool import ThreadPool
+from pathlib import Path
+
+import sqlite_vec
+
+from pipeline import db
+from pipeline.config import settings
+from pipeline.jobs.embed import embedding_input
+from pipeline.tools import privacy, public
+from pipeline.transforms import embedder as embedder_mod
+
+# Columns that are identifiers of something else; digits in them are never a C.I.
+_VERBATIM = {
+    "resoluciones": {"unid", "numero", "expediente", "fecha", "source_url", "parsed_at"},
+    "multas_transito": {"matricula", "matricula_raw"},
+    "acto_urbanismo": {"padrones"},
+}
+# Hashes of the source pages (they would confirm a guess) and the printed line of each traffic fine, which repeats
+# the other columns. No tool reads them: empty in the copy.
+_DROPPED = {("resoluciones", "payload_hash"), ("actos", "payload_hash"), ("multas_transito", "raw_line")}
+# Masked in SQL, with a cache: many rows, few different values. The others go through a pool of processes.
+_REPETITIVE = {"multas_transito"}
+# Entities whose value is a number of another kind.
+_VERBATIM_TIPOS = ("expediente", "resolucion", "norma", "padron", "matricula", "monto", "licitacion")
+EMBED_BATCH = 256
+COPY_BATCH = 500
+
+
+class PublishError(Exception):
+    pass
+
+
+def load_key() -> bytes:
+    """The key of the tokens. Without it a token could be reversed by hashing every possible number."""
+    given = os.getenv("RESO_CI_KEY", "").strip()
+    if given:
+        if len(given) < 32:
+            raise PublishError("RESO_CI_KEY must have 32 characters or more")
+        return given.encode()
+    path = settings.DATA_DIR / ".ci-key"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    key = path.read_text().strip()
+    if len(key) < 32:
+        raise PublishError(f"{path} is damaged: delete it and run `reso publish` again")
+    return key.encode()
+
+
+def ci_token(key: bytes, value: str) -> str:
+    """'CI:' and 16 letters. No digits, so that no masking rule can take it for a number."""
+    digest = hmac.new(key, value.encode(), hashlib.sha256).hexdigest()[:16]
+    return "CI:" + digest.translate(str.maketrans("0123456789abcdef", "ABCDEFGHIJKLMNOP"))
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+_pool_known: frozenset = frozenset()
+
+
+def _pool_init(known: frozenset) -> None:
+    global _pool_known
+    _pool_known = known
+
+
+def _mask_rows(rows: list[tuple], masked: list[bool], resolucion: int | None, short: dict) -> list[tuple]:
+    out = []
+    for row in rows:
+        mine = short.get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
+        out.append(tuple(
+            None if isinstance(value, bytes) else
+            privacy.sanitize(value, _pool_known, mine) if mask and isinstance(value, str) else value
+            for value, mask in zip(row, masked)))
+    return out
+
+
+class _Builder:
+    def __init__(self, conn: sqlite3.Connection, key: bytes):
+        self.conn, self.key = conn, key
+        self.objects = {(kind, name): sql for kind, name, sql in conn.execute(
+            "select type, name, sql from src.sqlite_master where sql is not null")}
+        self.known = frozenset(filter(None, (privacy.ci_core(row[0]) for row in conn.execute(
+            "select valor_norm from src.entities where tipo = 'ci'"))))
+        self.short: dict[int, frozenset] = {}         # resolucion -> its C.I. numbers of 6 digits
+        for resolucion_id, value in conn.execute(
+                "select re.resolucion_id, e.valor_norm from src.entities e join src.resolucion_entities re "
+                "on re.entity_id = e.id where e.tipo = 'ci' and length(e.valor_norm) = 6"):
+            self.short[resolucion_id] = self.short.get(resolucion_id, frozenset()) | {value}
+        cached = lru_cache(200_000)(lambda text: privacy.sanitize(text, self.known))
+        conn.create_function("ci_mask", 1, cached)
+        conn.create_function("ci_token", 1, lambda value: ci_token(key, value))
+
+    def columns(self, table: str) -> list[str]:
+        return [row[1] for row in self.conn.execute(f"pragma src.table_info({_quoted(table)})")]
+
+    def copy_table(self, table: str, pool) -> int:
+        """The table with every text column masked. A column nobody listed is masked too."""
+        columns = self.columns(table)
+        names = ", ".join(map(_quoted, columns))
+        self.conn.execute(self.objects["table", table])
+        sources = ["''" if (table, c) in _DROPPED else _quoted(c) for c in columns]
+        masked = [c not in _VERBATIM.get(table, ()) for c in columns]
+        where = " where rol not like '\\_%' escape '\\'" if table == "resolucion_entities" else ""
+        if table in _REPETITIVE:
+            sources = [f"case when typeof({s}) = 'text' and {s} glob '*[0-9]*' then ci_mask({s}) else {s} end"
+                       if m and s != "''" else s for s, m in zip(sources, masked)]
+            return self.conn.execute(f"insert into main.{_quoted(table)} ({names}) "
+                                     f"select {', '.join(sources)} from src.{_quoted(table)}{where}").rowcount
+        resolucion = columns.index("id") if table == "resoluciones" else (
+            columns.index("resolucion_id") if "resolucion_id" in columns else None)
+        rows = self.conn.execute(f"select {', '.join(sources)} from src.{_quoted(table)}{where}")
+        insert = f"insert into main.{_quoted(table)} ({names}) values ({', '.join('?' * len(columns))})"
+        done = 0
+        # `waiting` bounds the rows in memory: the pool would read the whole table ahead of the inserts.
+        waiting: deque = deque()
+        while True:
+            batch = rows.fetchmany(COPY_BATCH)
+            if batch:
+                short = {row[resolucion]: self.short[row[resolucion]] for row in batch
+                         if row[resolucion] in self.short} if resolucion is not None else {}
+                waiting.append(pool.apply_async(_mask_rows, (batch, masked, resolucion, short)))
+            while waiting and (not batch or len(waiting) >= 32):
+                result = waiting.popleft().get()
+                self.conn.executemany(insert, result)
+                done += len(result)
+            if not batch:
+                return done
+
+    def copy_entities(self) -> int:
+        columns = self.columns("entities")
+        special = {
+            "valor_norm": "case when tipo = 'ci' then ci_token(valor_norm) when {v} then valor_norm "
+                          "else ci_mask(valor_norm) end",
+            "nombre": f"case when tipo = 'ci' then 'C.I. {privacy.MASK}' when {{v}} then nombre "
+                      "else ci_mask(nombre) end",
+            "nombre_norm": f"case when tipo = 'ci' then 'C.I. {privacy.MASK}' when {{v}} then nombre_norm "
+                           "when nombre_norm is not null then ci_mask(nombre_norm) end",
+        }
+        verbatim = f"tipo in ({', '.join(repr(t) for t in _VERBATIM_TIPOS)})"
+        exprs = [special[c].format(v=verbatim) if c in special else _quoted(c) for c in columns]
+        self.conn.execute(self.objects["table", "entities"])
+        names = ", ".join(map(_quoted, columns))
+        # (tipo, valor_norm) is unique: two names that only differ in a number they should not carry would collide.
+        kept = self.conn.execute(
+            f"insert or ignore into main.entities ({names}) select {', '.join(exprs)} from src.entities "
+            "where tipo not like '\\_%' escape '\\' order by id").rowcount
+        special["valor_norm"] = "ci_mask(valor_norm) || ' #' || id"
+        exprs = [special[c].format(v=verbatim) if c in special else _quoted(c) for c in columns]
+        again = self.conn.execute(
+            f"insert into main.entities ({names}) select {', '.join(exprs)} from src.entities where tipo <> 'ci' and "
+            "tipo not like '\\_%' escape '\\' and id not in (select id from main.entities)").rowcount
+        return kept + again
+
+    def finish_objects(self) -> None:
+        for (kind, name), sql in self.objects.items():
+            table = self.conn.execute("select tbl_name from src.sqlite_master where name = ?", (name,)).fetchone()[0]
+            if kind == "index" and table in public.PUBLIC_TABLES:
+                self.conn.execute(sql)
+        for name in ("resoluciones_fts", "entities_fts"):
+            self.conn.execute(self.objects["table", name])
+            self.conn.execute(f"insert into main.{name}({name}) values ('rebuild')")
+        for (kind, name), sql in self.objects.items():
+            if kind == "view" and name.startswith(public.VIEW_PREFIX):
+                self.conn.execute(sql)
+
+    def copy_vectors(self, cache_path: Path, embedder) -> dict:
+        """The vectors, recomputed for the passages that the masking changed."""
+        conn = self.conn
+        conn.execute(self.objects["table", "chunks_vec"])
+        conn.execute("create temp table changed (id integer primary key)")
+        conn.execute("insert into changed select p.id from main.chunks p join src.chunks f on f.id = p.id "
+                     "where f.texto <> p.texto or (p.seq = 0 and exists (select 1 from main.resoluciones a "
+                     "join src.resoluciones b on b.id = a.id where a.id = p.resolucion_id and a.tema is not b.tema))")
+        conn.execute("insert into main.chunks_vec (rowid, embedding) select rowid, embedding from src.chunks_vec "
+                     "where rowid not in (select id from changed) and rowid in (select id from main.chunks)")
+        cache = sqlite3.connect(cache_path)
+        try:
+            cache.execute("create table if not exists vectors (key blob primary key, embedding blob) without rowid")
+            rows = conn.execute(
+                "select c.id, c.seq, c.texto, r.tema, c.embedding_model from main.chunks c "
+                "join main.resoluciones r on r.id = c.resolucion_id "
+                "where c.id in (select id from changed) and c.embedding_model is not null").fetchall()
+            out = {"vectors_changed": len(rows), "vectors_computed": 0}
+            for start in range(0, len(rows), EMBED_BATCH):
+                batch = []
+                for chunk_id, seq, texto, tema, model in rows[start:start + EMBED_BATCH]:
+                    text = embedding_input(texto, seq, tema)
+                    batch.append((chunk_id, hashlib.sha256(f"{model}\0{text}".encode()).digest(), text))
+                found = {k: cache.execute("select embedding from vectors where key = ?", (k,)).fetchone()
+                         for _, k, _ in batch}
+                missing = {k: text for _, k, text in batch if found[k] is None}
+                if missing:
+                    embedder = embedder or embedder_mod.get_embedder()
+                    for k, vector in zip(missing, embedder.embed(list(missing.values()))):
+                        found[k] = (sqlite_vec.serialize_float32(vector.tolist()),)
+                        cache.execute("insert or replace into vectors values (?, ?)", (k, found[k][0]))
+                    cache.commit()
+                    out["vectors_computed"] += len(missing)
+                conn.executemany("insert into main.chunks_vec (rowid, embedding) values (?, ?)",
+                                 [(chunk_id, found[k][0]) for chunk_id, k, _ in batch])
+            return out
+        finally:
+            cache.close()
+
+    def check(self) -> None:
+        """What must hold in the copy, whatever the code above does."""
+        bad = self.conn.execute("select count(*) from main.entities where tipo = 'ci' and (valor_norm not glob "
+                                "'CI:[A-P]*' or valor_norm glob '*[0-9]*' or nombre glob '*[0-9]*' "
+                                "or nombre_norm glob '*[0-9]*')").fetchone()[0]
+        if bad:
+            raise PublishError(f"{bad} C.I. entities kept their number")
+        for table in self.conn.execute("select name from main.sqlite_master where type = 'table'").fetchall():
+            name = table[0]
+            if name not in (*public.PUBLIC_TABLES, *public.PUBLIC_VIRTUAL) and not name.startswith(
+                    (*(f"{v}_" for v in public.PUBLIC_VIRTUAL), "sqlite_")):
+                raise PublishError(f"table {name} is not public")
+        for (view,) in self.conn.execute("select name from main.sqlite_master where type = 'view'").fetchall():
+            self.conn.execute(f"select * from main.{_quoted(view)} limit 0")     # fails if it reads a private table
+
+
+def build(source: Path, target: Path, key: bytes, embedder=None, cache_path: Path | None = None,
+          processes: int | None = None) -> dict:
+    """Write the sanitized copy of `source` in `target`. Returns metrics."""
+    started = time.monotonic()
+    source, target = Path(source), Path(target)
+    if source.resolve() == target.resolve():
+        raise PublishError("the copy cannot replace the database")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    processes = processes or int(os.getenv("RESO_PUBLISH_PROCESSES", "0")) or min(8, os.cpu_count() or 1)
+    cache_path = Path(cache_path or settings.DATA_DIR / ".serve-vectors.db")
+    with open(cache_path.with_name(".publish.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise PublishError("another `reso publish` is running") from None
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        conn = sqlite3.connect(f"file:{tmp}", uri=True, timeout=60, isolation_level=None)
+        try:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
+            for pragma in ("journal_mode = off", "synchronous = off", "cache_size = -200000", "temp_store = memory"):
+                conn.execute(f"pragma {pragma}")
+            conn.execute("attach database ? as src", (f"{source.resolve().as_uri()}?mode=ro",))
+            conn.execute("begin")                            # one snapshot of the source for everything
+            builder = _Builder(conn, key)
+            metrics = {"rows": {}, "not_copied": []}
+            pool_of = multiprocessing.get_context("spawn").Pool if processes > 1 else ThreadPool
+            with pool_of(processes, _pool_init, (builder.known,)) as pool:
+                for table in public.PUBLIC_TABLES:
+                    if ("table", table) in builder.objects:
+                        metrics["rows"][table] = (
+                            builder.copy_entities() if table == "entities" else builder.copy_table(table, pool))
+            metrics["copy_seconds"] = round(time.monotonic() - started, 1)
+            builder.finish_objects()
+            metrics["index_seconds"] = round(time.monotonic() - started, 1)
+            metrics.update(builder.copy_vectors(cache_path, embedder))
+            builder.check()
+            known = {*public.PUBLIC_TABLES, *public.PUBLIC_VIRTUAL, *public.PRIVATE_TABLES}
+            metrics["not_copied"] = sorted(
+                name for kind, name in builder.objects if kind == "table" and name not in known
+                and not name.startswith(("sqlite_", *(f"{v}_" for v in public.PUBLIC_VIRTUAL))))
+            conn.execute("commit")
+            conn.execute("detach database src")
+            # Last, so that an unfinished file is never taken for a copy.
+            conn.execute(f"pragma application_id = {public.APPLICATION_ID}")
+            conn.execute(f"pragma user_version = {public.SANITIZER_VERSION}")
+            conn.close()
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+        finally:
+            conn.close()
+            tmp.unlink(missing_ok=True)
+    metrics["mb"] = round(target.stat().st_size / 1e6)
+    metrics["seconds"] = round(time.monotonic() - started, 1)
+    return metrics
+
+
+def _cmd_publish(args) -> int:
+    target = Path(args.output) if args.output else public.serve_db_path()
+    conn = db.connect()
+    try:
+        with db.pipeline_run(conn, "publish") as metrics:
+            metrics.update(build(settings.DB_PATH, target, load_key()))
+    except PublishError as exc:
+        print(f"publish: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    if metrics["not_copied"]:
+        print(f"publish: tables in neither list of pipeline/tools/public.py, not copied: "
+              f"{', '.join(metrics['not_copied'])}", file=sys.stderr)
+    print(f"publish {target}: {metrics['rows'].get('resoluciones', 0)} resoluciones, {metrics['mb']} MB, "
+          f"vectors recomputed={metrics['vectors_computed']} of {metrics['vectors_changed']} changed, "
+          f"{metrics['seconds']} s")
+    return 0
+
+
+def register(subparsers) -> None:
+    p = subparsers.add_parser(
+        "publish", help="build the sanitized copy (no C.I. numbers) that `reso mcp --http` reads")
+    p.add_argument("-o", "--output", default=None, help="default: $RESO_SERVE_DB_PATH or DATA_DIR/serve/resoluciones.db")
+    p.set_defaults(func=_cmd_publish)

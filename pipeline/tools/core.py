@@ -9,6 +9,11 @@ Nothing here writes. Each call opens its own read-only connection (`file:...?mod
 is cheap and makes the tools safe to call from any thread while the crawler keeps writing.
 `sql_query` adds an authorizer, `pragma query_only`, a time limit and output caps on top.
 
+Who calls is an `Access` (a context variable): the shell, the stdio server and the web explorer read the
+full database; the HTTP server runs every call inside `using(Access(public=True, ...))`, which opens only
+the sanitized copy (`reso publish`), lets `sql_query` read the public tables and nothing else, bounds
+every tool in time and keeps internal details out of the error messages.
+
 Three query styles:
 - logic: `sql_query`, `count_resoluciones`, `list_topics` (exact counts and aggregations)
 - text: `search_resoluciones` mode 'keyword', `count_resoluciones` with a query (FTS5)
@@ -18,11 +23,16 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
+import traceback
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -32,13 +42,17 @@ import sqlite_vec
 
 from pipeline.config import settings
 from pipeline.search import query as q
+from pipeline.tools import public
 from pipeline.transforms import embedder as embedder_mod
 
 SQL_TIMEOUT_SECONDS = float(os.getenv("RESO_SQL_TIMEOUT", "10"))
 SQL_MAX_ROWS = 200            # default row cap of sql_query
 SQL_MAX_ROWS_HARD = 2000      # the most a caller may ask for
 SQL_MAX_CELL_CHARS = 2000     # longer text cells are cut
-SQL_MAX_VALUE_BYTES = 5_000_000   # SQLITE_LIMIT_LENGTH: no string/blob larger than this
+SQL_MAX_VALUE_BYTES = 1_000_000   # SQLITE_LIMIT_LENGTH: no string/blob larger than this (the longest texto has 320 KB)
+NORM_MAX_CHARS = 400_000      # longest input of reso_norm inside sql_query
+PUBLIC_TIMEOUT_SECONDS = 20.0     # the other tools, over HTTP
+FAR_OVER = 3                  # a result this many times over the budget is an error, not a partial answer
 SEARCH_MAX_LIMIT = 50
 DEFAULT_MIN_SIMILARITY = 0.6
 SIMILARITY_STEPS = (0.4, 0.5, 0.6, 0.7)
@@ -66,27 +80,78 @@ class ToolError(Exception):
 
 # ---------------------------------------------------------------- connections
 
+@dataclass(frozen=True)
+class Access:
+    """What the caller may see. The default is a local, trusted one."""
+    public: bool = False           # only the sanitized copy and its public tables
+    db_path: str | None = None
+    max_chars: int = 0             # output budget of sql_query, in characters of JSON (0: none)
+
+
+_access: ContextVar[Access] = ContextVar("reso_access", default=Access())
+
+
+@contextmanager
+def using(access: Access):
+    token = _access.set(access)
+    try:
+        yield access
+    finally:
+        _access.reset(token)
+
+
+class _Connection(sqlite3.Connection):
+    allowed: frozenset | None = None      # relations sql_query may read; None = every table of the file
+
+
 def _db_path(db_path=None) -> Path:
-    return Path(db_path) if db_path else Path(settings.DB_PATH)
+    return Path(db_path or _access.get().db_path or settings.DB_PATH)
 
 
 def connect_ro(db_path=None) -> sqlite3.Connection:
     """Read-only connection with sqlite-vec loaded. Never creates or migrates the file."""
     path = _db_path(db_path)
+    is_public = _access.get().public
+    if is_public and not path.exists():
+        raise ToolError("no_database", "the database is not available now", "tell the user to try again later")
     if not path.exists():
         raise ToolError(
             "no_database", f"database not found: {path}",
             "run `reso run` (or `reso crawl` + `reso parse`) first, or set RESO_DB_PATH",
         )
     uri = f"file:{quote(str(path.resolve()))}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=15, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
-    conn.enable_load_extension(False)
-    conn.execute("pragma busy_timeout = 15000")
-    conn.create_function("reso_norm", 1, q.norm, deterministic=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15, check_same_thread=False, factory=_Connection)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        conn.execute("pragma busy_timeout = 15000")
+        conn.create_function("reso_norm", 1, q.norm, deterministic=True)
+        if is_public:
+            if not public.is_sanitized(conn):       # never the full database, whatever the configuration says
+                print(f"reso: {path} is not a copy made by this version of `reso publish`: refused", file=sys.stderr)
+                raise ToolError("no_database", "the database is not available now", "tell the user to try again later")
+            conn.allowed = frozenset({*public.PUBLIC_TABLES, *public.PUBLIC_VIRTUAL, *(
+                row[0].lower() for row in conn.execute("select name from sqlite_master where type = 'view'")
+                if row[0].startswith(public.VIEW_PREFIX))})
+            _limit_resources(conn)
+            _set_deadline(conn, PUBLIC_TIMEOUT_SECONDS)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _limit_resources(conn) -> None:
+    for limit, value in _SQLITE_LIMITS:
+        conn.setlimit(limit, value)
+    conn.execute("pragma temp_store = memory")      # a sort can fill the memory it is given, not the disk
+
+
+def _set_deadline(conn, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
 
 
 # ---------------------------------------------------------------- sql_query
@@ -96,12 +161,34 @@ _READ_PRAGMAS = frozenset(
     "database_list compile_options function_list module_list pragma_list collation_list "
     "freelist_count".split()
 )
-# data_version is read by FTS5 itself on every MATCH.
-_READ_PRAGMAS_NO_ARG = frozenset({"page_count", "page_size", "data_version"})
-_DENIED_FUNCTIONS = frozenset(
-    "load_extension fts3_tokenizer readfile writefile edit vec_npy_file "
-    "vec_static_blob_from_raw sqlite_compileoption_set".split()
+_READ_PRAGMAS_NO_ARG = frozenset({"page_count", "page_size"})
+# Everything else is denied. What the catalog, the bot's instructions and the v_ views use is here (a test runs them
+# all), plus the usual scalar, date, window and JSON functions. Left out on purpose: whatever builds a large value
+# from nothing (zeroblob, randomblob), reads the internals of an index (matchinfo, vec_debug, vec_to_json) or
+# tells about the server (sqlite_version, sqlite_compileoption_*).
+_FUNCTIONS = frozenset(
+    "abs avg bm25 ceil ceiling char coalesce concat concat_ws count cume_dist current_date current_time "
+    "current_timestamp date datetime dense_rank exp first_value floor format glob group_concat hex highlight if "
+    "ifnull iif instr json json_array json_array_length json_extract json_group_array json_group_object json_object "
+    "json_quote json_type json_valid -> ->> julianday lag last_value lead length like likelihood likely ln log log10 "
+    "log2 lower ltrim match max min mod nth_value ntile nullif octet_length percent_rank pow power printf quote "
+    "rank replace reso_norm round row_number rtrim sign snippet sqrt strftime string_agg substr substring sum time "
+    "timediff total trim trunc typeof unicode unixepoch unlikely upper vec_distance_cosine vec_f32 vec_length".split()
 )
+_SQLITE_LIMITS = (
+    (sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES),
+    (sqlite3.SQLITE_LIMIT_SQL_LENGTH, 50_000),
+    (sqlite3.SQLITE_LIMIT_COLUMN, 200),
+    (sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 200),
+    (sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 50),
+    (sqlite3.SQLITE_LIMIT_VDBE_OP, 100_000),
+    (sqlite3.SQLITE_LIMIT_FUNCTION_ARG, 100),
+    (sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1_000),
+    (sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1_000),
+    (sqlite3.SQLITE_LIMIT_ATTACHED, 0),
+    (sqlite3.SQLITE_LIMIT_WORKER_THREADS, 0),
+)
+_EXPLAIN_RE = re.compile(r"(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*explain\b", re.I | re.S)
 
 
 # The supplier register lists parties that no resolution mentions, and its source mixes companies with sole
@@ -109,27 +196,68 @@ _DENIED_FUNCTIONS = frozenset(
 HIDDEN_TABLES = frozenset({"rut_registro"})
 
 
-def _authorizer(action, arg1, arg2, dbname, source):
-    """Allow reading and nothing else. Anything not listed is denied."""
-    if action == sqlite3.SQLITE_READ and (arg1 or "").lower() in HIDDEN_TABLES:
-        return sqlite3.SQLITE_DENY
-    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE):
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_FUNCTION:
-        return sqlite3.SQLITE_DENY if (arg2 or "").lower() in _DENIED_FUNCTIONS else sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_PRAGMA:
-        name = (arg1 or "").lower()
-        if name in _READ_PRAGMAS or (name in _READ_PRAGMAS_NO_ARG and arg2 is None):
+class _Guard:
+    """Authorizer that allows reading what `conn.allowed` names and nothing else.
+
+    FTS5 and sqlite-vec read their own shadow tables through the same connection while a statement RUNS, and the
+    authorizer cannot tell those reads from the caller's. So a statement is compiled twice: first as EXPLAIN, with
+    `running` false, where every name comes from the caller's text; if that passes, the same text runs with the
+    shadow tables of the public indexes open.
+    """
+
+    def __init__(self, conn):
+        self.allowed = conn.allowed
+        self.running = False
+        # Connect the virtual tables now: that also reads their shadow tables.
+        relations = {row[0].lower(): (row[1] or "").lower() for row in conn.execute("select name, sql from sqlite_master")}
+        virtual = [name for name, sql in relations.items() if sql.startswith("create virtual table")]
+        for name in virtual:
+            conn.execute(f'select 1 from "{name}" limit 0')
+        self.shadow = frozenset(name for name in relations if any(
+            name.startswith(f"{v}_") for v in virtual if self.allowed is None or v in self.allowed))
+        self.hidden = frozenset(relations) | {row[0].lower() for row in conn.execute("pragma module_list")}
+
+    def __call__(self, action, arg1, arg2, dbname, source):
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
             return sqlite3.SQLITE_OK
-    return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_READ:
+            return sqlite3.SQLITE_OK if self.may_read((arg1 or "").lower(), arg2) else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION:
+            return sqlite3.SQLITE_OK if (arg2 or "").lower() in _FUNCTIONS else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA:
+            name = (arg1 or "").lower()
+            if name == "data_version" and arg2 is None and self.running:      # FTS5, on every MATCH
+                return sqlite3.SQLITE_OK
+            if self.allowed is None and (name in _READ_PRAGMAS or (name in _READ_PRAGMAS_NO_ARG and arg2 is None)):
+                return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    def may_read(self, table: str, column: str | None) -> bool:
+        if table in HIDDEN_TABLES:
+            return False
+        if self.allowed is None:
+            return True
+        if table in self.allowed or self.running and table in self.shadow:
+            return True
+        # `select count(*) from c` names no column, and SQLite then asks about c even when it is a CTE of the query.
+        return not column and table not in self.hidden and not table.startswith(("sqlite_", "pragma_"))
 
 
-def _harden(conn: sqlite3.Connection) -> None:
+def _harden(conn: sqlite3.Connection) -> _Guard:
     conn.execute("pragma query_only = on")
     conn.execute("pragma trusted_schema = off")
-    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)
-    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
-    conn.set_authorizer(_authorizer)
+    _limit_resources(conn)
+    conn.create_function("reso_norm", 1, _bounded_norm, deterministic=True)
+    guard = _Guard(conn)
+    conn.set_authorizer(guard)
+    return guard
+
+
+def _bounded_norm(text):
+    """reso_norm for sql_query: Python code that no time limit can stop, so its input is bounded."""
+    if isinstance(text, (str, bytes)) and len(text) > NORM_MAX_CHARS:
+        raise ValueError("input too long")
+    return q.norm(text)
 
 
 def _cell(value, max_chars: int) -> tuple[Any, bool]:
@@ -143,8 +271,8 @@ def _cell(value, max_chars: int) -> tuple[Any, bool]:
 
 
 _SQL_HINT = (
-    "one read-only statement: SELECT, WITH ... SELECT, EXPLAIN QUERY PLAN or a read-only "
-    "PRAGMA such as pragma table_info(resoluciones). Call describe_schema for the tables."
+    "one read-only statement: SELECT, WITH ... SELECT or EXPLAIN QUERY PLAN, over the tables and views "
+    "that describe_schema lists, with the usual SQL functions"
 )
 
 
@@ -161,45 +289,66 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
     max_rows = max(1, min(int(max_rows), SQL_MAX_ROWS_HARD))
     timeout_s = SQL_TIMEOUT_SECONDS if timeout_s is None else float(timeout_s)
 
+    budget = _access.get().max_chars
     conn = connect_ro(db_path)
     try:
-        _harden(conn)
-        deadline = time.monotonic() + timeout_s
-        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
+        _set_deadline(conn, timeout_s)
+        guard = _harden(conn)
         started = time.perf_counter()
+        rows, cells_truncated, more_rows, chars, seen = [], False, False, 0, 0
         try:
+            if not _EXPLAIN_RE.match(sql):
+                conn.execute(f"explain {sql}", params).close()       # refuses what the text itself may not read
+                guard.running = True
             cur = conn.execute(sql, params)
             if cur.description is None:
                 raise ToolError("not_allowed", "the statement returns no rows; only queries are allowed", _SQL_HINT)
             columns = [d[0] for d in cur.description]
-            fetched = cur.fetchmany(max_rows + 1)
+            chars = len(json.dumps(columns, ensure_ascii=False))
+            for row in cur:
+                if seen == max_rows:
+                    more_rows = True
+                    break
+                out = []
+                for value in row:
+                    value, cut = _cell(value, max_cell_chars)
+                    cells_truncated = cells_truncated or cut
+                    out.append(value)
+                seen += 1
+                if budget:
+                    chars += len(json.dumps(out, ensure_ascii=False)) + 2
+                    if chars > budget * FAR_OVER:
+                        raise ToolError(
+                            "result_too_large", f"the result is over {budget * FAR_OVER} characters, and the limit is {budget}",
+                            TOO_LARGE_HINT, truncated=True)
+                if not budget or chars <= budget:       # past the budget: only measure
+                    rows.append(out)
         except ToolError:
             raise
+        except MemoryError:
+            raise ToolError("result_too_large", "the query needs too much memory", TOO_LARGE_HINT) from None
         except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError) as exc:
             raise _sql_error(exc, timeout_s, sql=sql, conn=conn, params=params) from None
-        truncated = len(fetched) > max_rows
-        rows, cells_truncated = [], False
-        for row in fetched[:max_rows]:
-            out = []
-            for value in row:
-                value, cut = _cell(value, max_cell_chars)
-                cells_truncated = cells_truncated or cut
-                out.append(value)
-            rows.append(out)
         result = {
             "columns": columns,
             "rows": rows,
             "row_count": len(rows),
-            "truncated": truncated,
+            "truncated": more_rows or len(rows) < seen,
             "cells_truncated": cells_truncated,
             "query_ms": round((time.perf_counter() - started) * 1000, 1),
         }
-        if truncated:
+        if len(rows) < seen:
+            result["note"] = (
+                f"only the first {len(rows)} rows fit in the limit of {budget} characters and more exist: this is a "
+                "PARTIAL list, do not count it. Ask for fewer or shorter columns, aggregate (count/group by), or page "
+                "with LIMIT/OFFSET and ORDER BY"
+            )
+        elif more_rows:
             result["note"] = (
                 f"only the first {max_rows} rows are returned and more exist: aggregate "
                 "(count/group by), add a LIMIT with ORDER BY, or raise max_rows"
             )
-        if not rows:
+        if not seen:
             note = _code_column_note(sql)
             if note:
                 result["note"] = note
@@ -209,6 +358,9 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
         conn.close()
 
 
+TOO_LARGE_HINT = (
+    "ask for fewer rows or columns (max_rows, limit, max_chars), aggregate with count/group by, or page with limit/offset"
+)
 _FTS_OPERAND_HINT = (
     "the left operand of MATCH must be the FTS table's own name, never an alias, a column or "
     "`resoluciones`: select count(*) from resoluciones_fts where resoluciones_fts match 'multa'"
@@ -307,14 +459,20 @@ def _fts_column_hint(sql: str, text: str, column: str) -> str | None:
     )
 
 
-def _query_relations(conn, sql: str) -> list[str]:
-    """Tables and views the query names (views first), by word match against sqlite_master."""
-    words = set(re.findall(r"\w+", sql.lower()))
+def _relations(conn) -> list[str]:
+    """Tables and views the caller may know of, views first."""
+    allowed = getattr(conn, "allowed", None)
     return [
         row[0] for row in conn.execute(
             "select name from sqlite_master where type in ('table', 'view') order by type desc, name")
-        if row[0].lower() in words
+        if allowed is None or row[0].lower() in allowed
     ]
+
+
+def _query_relations(conn, sql: str) -> list[str]:
+    """Tables and views the query names (views first), by word match against sqlite_master."""
+    words = set(re.findall(r"\w+", sql.lower()))
+    return [name for name in _relations(conn) if name.lower() in words]
 
 
 def _ambiguous_hint(conn, sql: str | None, column: str) -> str:
@@ -355,8 +513,7 @@ def _undefined_alias_hint(conn, sql: str, column: str) -> str | None:
     if "." not in column:
         return None
     qualifier, bare = (part.strip('"`[] ') for part in column.rsplit(".", 1))
-    relations = {row[0].lower(): row[0] for row in conn.execute(
-        "select name from sqlite_master where type in ('table', 'view')")}
+    relations = {name.lower(): name for name in _relations(conn)}
     defined: dict[str, str] = {}             # qualifier usable in the query -> the relation it stands for ('' unknown)
     flat = re.sub(r"'(?:[^']|'')*'", "''", sql)
     for table, alias, table2, alias2, sub_alias, cte in _ALIAS_RE.findall(flat):
@@ -422,6 +579,8 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
                conn=None, params=None) -> ToolError:
     message = str(exc)
     low = message.lower()
+    if conn is not None:          # the statement is over: what follows are our own queries, for the hint
+        conn.set_authorizer(None)
     values = params.values() if isinstance(params, dict) else (params or ())
     # where an FTS expression can be: the string literals of the statement and its text parameters
     text = " ".join([*re.findall(r"'((?:[^']|'')*)'", sql or ""),
@@ -432,10 +591,11 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
             "make it cheaper: filter on fecha/departamento/tema, use resoluciones_fts MATCH "
             "instead of LIKE over texto, avoid unbounded recursion",
         )
-    if ("prohibited" in low or "not authorized" in low) and any(name in (sql or "").lower() for name in HIDDEN_TABLES):
+    if any(word in low for word in ("prohibited", "not authorized", "no such table")) and any(
+            name in (sql or "").lower() for name in HIDDEN_TABLES):
         return ToolError("not_allowed", message, "the supplier register itself is not open to queries: read actores.rut, "
                          "rut_fuente, rut_nombre and rut_estado")
-    if "not authorized" in low or "authorization denied" in low or "prohibited" in low or "readonly" in low or "read-only" in low \
+    if "not authorized" in low or "authorization denied" in low or "prohibited" in low or "not allowed" in low or "readonly" in low or "read-only" in low \
             or "too many attached" in low:
         return ToolError("not_allowed", message, _SQL_HINT)
     if "one statement at a time" in low:
@@ -622,12 +782,29 @@ def _actor_block(conn, entity: dict, actos_limit: int = 0, personal: bool = Fals
 def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
     """Tables and views with their columns, row counts, category values and query-writing notes."""
     top_n = _limit(top_n, 25, 200)
-    path = _db_path(db_path)
-    key = (str(path), top_n)
-    cached = _schema_cache.get(key)
-    if cached and time.monotonic() - cached[0] < SCHEMA_CACHE_SECONDS:
-        return cached[1]
-    conn = connect_ro(db_path)
+    full = _full_schema(_db_path(db_path))
+    return {**full, **{key: full[key][:top_n] for key in ("departamentos", "temas_top", "entity_roles")}}
+
+
+def _full_schema(path: Path) -> dict:
+    """describe_schema with the longest lists, cached. One caller computes it and the others wait."""
+    is_public = _access.get().public
+    with _schema_lock:
+        # The sanitized copy never changes: a new one is another file.
+        stat = path.stat() if is_public and path.exists() else None
+        key = (str(path), (stat.st_ino, stat.st_mtime_ns) if stat else None)
+        cached = _schema_cache.get(key)
+        if cached and (is_public or time.monotonic() - cached[0] < SCHEMA_CACHE_SECONDS):
+            return cached[1]
+        result = _compute_schema(path, is_public)
+        _schema_cache.clear()
+        _schema_cache[key] = (time.monotonic(), result)
+        return result
+
+
+def _compute_schema(path: Path, is_public: bool) -> dict:
+    top_n = 200
+    conn = connect_ro(path)
     try:
         tables = {}
         names = [
@@ -641,6 +818,8 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
         for name, _sql in names:
             if name in HIDDEN_TABLES or any(name.startswith(v + "_") for v in virtual):
                 continue   # not readable, or shadow tables of FTS5 / vec0
+            if is_public and name not in conn.allowed:
+                continue
             columns = [
                 f"{c['name']} {c['type']}".strip() + (" PK" if c["pk"] else "")
                 for c in conn.execute(f'pragma table_info("{name}")')
@@ -663,7 +842,7 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
 
         dates = conn.execute("select min(fecha), max(fecha), count(*) from resoluciones").fetchone()
         result = {
-            "database": str(path),
+            "database": path.name if is_public else str(path),
             "resoluciones": {"count": dates[2], "fecha_min": dates[0], "fecha_max": dates[1]},
             "by_year": grouped(
                 "select substr(fecha, 1, 4), count(*) from resoluciones group by 1 order by 1"
@@ -704,11 +883,11 @@ def describe_schema(top_n: int = 25, *, db_path=None) -> dict:
         }
     finally:
         conn.close()
-    _schema_cache[key] = (time.monotonic(), result)
     return result
 
 
 _schema_cache: dict = {}
+_schema_lock = threading.Lock()
 
 _CODE_VALUES_ABOUT = (
     "Every value stored in the code columns of the facts tables and views (most frequent first). They "
@@ -1294,8 +1473,8 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "sql_query",
-        "Run ONE read-only SQLite statement (SELECT, WITH ... SELECT, EXPLAIN QUERY PLAN, read-only "
-        "PRAGMA) and get columns + rows. Use it for logic: exact counts, group by, joins between "
+        "Run ONE read-only SQLite statement (SELECT, WITH ... SELECT, EXPLAIN QUERY PLAN) "
+        "and get columns + rows. Use it for logic: exact counts, group by, joins between "
         "resoluciones, entities and resolucion_entities, date filters, and FTS5 with "
         "`resoluciones_fts match ?`. The function reso_norm(text) uppercases and strips accents. "
         "Limits: about 10 seconds, max_rows rows (the result says truncated=true when more exist), "
@@ -1510,6 +1689,22 @@ def _check_arguments(tool: Tool, arguments: dict) -> dict:
     return clean
 
 
+def _unexpected(name: str, exc: Exception) -> ToolError:
+    """A failure no tool explains. Over HTTP the details (paths, SQL, types) go to stderr, not to the caller."""
+    is_public = _access.get().public
+    if isinstance(exc, sqlite3.Error):
+        if "interrupted" in str(exc).lower():
+            return ToolError("timeout", f"stopped after {PUBLIC_TIMEOUT_SECONDS:g} s",
+                             "narrow it: add a date range, a departamento or a tema, or a more specific text")
+        if not is_public:
+            return ToolError("sqlite_error", str(exc))
+    elif not is_public:
+        return ToolError("internal_error", f"{type(exc).__name__}: {exc}")
+    where = traceback.extract_tb(exc.__traceback__)[-1]
+    print(f"reso: {name} failed: {type(exc).__name__} at {Path(where.filename).name}:{where.lineno}", file=sys.stderr)
+    return ToolError("internal_error", "the tool failed", "try another way of asking; if it repeats, say it is a server problem")
+
+
 def call_tool(name: str, arguments: dict | None = None) -> dict:
     """Run a tool by name. Never raises: failures come back as {"error": {...}}."""
     started = time.perf_counter()
@@ -1522,10 +1717,8 @@ def call_tool(name: str, arguments: dict | None = None) -> dict:
         result = tool.fn(**_check_arguments(tool, arguments or {}))
     except ToolError as exc:
         result = exc.to_dict()
-    except sqlite3.Error as exc:
-        result = ToolError("sqlite_error", str(exc)).to_dict()
     except Exception as exc:   # a tool bug must not take the server or the chat loop down
-        result = ToolError("internal_error", f"{type(exc).__name__}: {exc}").to_dict()
+        result = _unexpected(name, exc).to_dict()
     result = dict(result)
     result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return result
