@@ -388,8 +388,9 @@ def test_a_number_published_twice_does_not_duplicate_the_case(conn):
                         "where caso_clave = 'EXP:2026-9999-98-000001'").fetchall()
     assert len(rows) == 1 and (rows[0]["numero_proyecto"], rows[0]["numero_promulgacion"]) == ("4101/26", "4250/26")
     assert conn.execute("select numero from resoluciones where id = ?", (rows[0]["resolucion_id_proyecto"],)).fetchone()[0] == "4101/26"
-    assert conn.execute("select count(*) from v_actos where numero = '4101/26'").fetchone()[0] == 2
-    assert conn.execute("select count(distinct resolucion_id) from v_actos where numero = '4101/26'").fetchone()[0] == 2
+    assert conn.execute("select count(*) from v_actos where numero = '4101/26'").fetchone()[0] == 1
+    assert conn.execute("select count(*) from actos a join resoluciones r on r.id = a.resolucion_id where r.numero = '4101/26'").fetchone()[0] == 2     # both are stored
+    assert conn.execute("select count(distinct resolucion_id) from v_actos where numero = '4101/26'").fetchone()[0] == 1
 
 
 def test_existing_database_gets_the_new_view_columns(conn):

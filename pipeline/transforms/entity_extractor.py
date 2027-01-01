@@ -34,7 +34,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from pipeline.transforms.persona_fisica import has_legal_suffix, has_org_marker
 
 EXTRACTOR = "rules-v1"
 
@@ -52,6 +55,7 @@ class Mention:
     nombre: str
     rol: str
     contexto: str
+    inicio: int = field(default=-1, compare=False)     # first position in the summary, -1 when not named there
 
 
 @dataclass
@@ -187,8 +191,8 @@ _COLON_MILLIONS_RE = re.compile(r"^(\d{1,3}(?::\d{3})+),(\d{3})(?=,|$)")
 
 def norm_monto(currency: str, number: str) -> str | None:
     """('$', '1.283. 293, 00') -> 'UYU 1283293.00'. '.' and ':' group thousands, ',' is decimal."""
-    cur = norm_text(currency).replace(".", "")
-    cur = {"$": "UYU", "U$S": "USD", "US$": "USD", "USD": "USD", "€": "EUR",
+    cur = norm_text(currency).replace(".", "").replace(" U", "U")
+    cur = {"$": "UYU", "$U": "UYU", "U$S": "USD", "US$": "USD", "USD": "USD", "€": "EUR",
            "UR": "UR", "UI": "UI", "UNIDADES REAJUSTABLES": "UR",
            "UNIDADES INDEXADAS": "UI"}.get(cur)
     number = re.sub(r"\s", "", number)
@@ -217,10 +221,12 @@ _NAME = rf"{_NTOK}(?:[ ]+(?:{_NPART}[ ]+)?{_NTOK}){{0,5}}"
 _NUM = r"(?:(?:N(?:ro|[úu]m|\.?[°ºo])?s?\.?|#)\s*)?"
 
 _TITLE = (r"(?:(?i:sr(?:es)?|sras?|srta|dra?|ing|arq|cra?|esc|lic|mag|soc|prof|psic|mtr[oa]|t[eé]c|proc)\.)")
+_TITLE_WORD = r"(?i:se[ñn]or(?:es|as|a)?)(?=[ ])"
 _TITLE_EXTRA = r"(?:(?i:agr(?:imensor[a]?|[oó]nom[oa])?\.?|civil|qu[ií]m\.?)[ ]+)?"
 
 # Words that end a person name (normalized). Role words, structure words, prepositions.
 _NAME_STOP = set("""
+ESCRIBANAS ANALISTA EDILES DIRECTORES GERENTES REPRESENTANTE INTEGRANTES MIEMBROS VECINOS PROPIETARIOS PERMISARIOS ILUSTRE DISPUESTA DISPUESTO GERENCIA CAMARA
 A AL ANTE CON CONTRA DESDE EN ENTRE HACIA HASTA PARA POR SEGUN SIN SOBRE TRAS QUIEN QUIENES QUE
 CUYA CUYO COMO Y E O U EL LA LOS LAS LO UN UNA SE SU SUS ES NO SI
 ALCALDE ALCALDESA INTENDENTE INTENDENTA DIRECTOR DIRECTORA DIR ASESOR ASESORA SECRETARIO
@@ -307,7 +313,7 @@ _RESOL_RE = re.compile(
 _PADRON_ONE = r"(?:\d{1,3}(?:\.\d{3})+|\d{1,7})(?![\d])"
 _PADRON_RE = re.compile(
     r"(?i:\bpadr[oó]n(?P<plural>es)?)\s*" + _NUM
-    + rf"(?P<list>{_PADRON_ONE}(?:\s*(?:,|y|e|al)\s*{_PADRON_ONE})*)"
+    + rf"(?P<list>{_PADRON_ONE}(?:\s*(?:,|(?i:y|e|al))\s*{_PADRON_ONE})*)"
 )
 _MATRICULA_CUE_RE = re.compile(
     r"(?i:\bmatr[ií]culas?)\s*" + _NUM + r"(?P<plate>[A-Z]{3}[ -]?\d{4}|[A-Z]{2}[ -]?\d{4,6})(?![\d])"
@@ -318,9 +324,15 @@ _MATRICULA_NOT = {"SIR"}
 # First alternative: ':' for the millions with ',' for the thousands ('20:097,792,00'), an old notation that the
 # general form would cut at the first comma.
 _MONEY_NUM = (r"\d{1,3}(?::\d{3})+,\d{3}(?:,(?:\d{2}|[oO]{2}))?(?!\d)"
-              r"|\d{1,3}(?:[ ]?[.:][ ]?\d{3})+(?:[ ]?,[ ]?(?:\d{2}|[oO]{2}))?(?!\d)|\d+(?:,(?:\d{1,2}|[oO]{2}))?(?!\d)")
+              # '3.498.20', '970.632.00': the last dot, before two final digits, is the decimal point
+              r"|\d{1,3}(?:[.:]\d{3})+\.\d{2}(?![\d.,:])"
+              r"|\d{1,3}(?:[ ]?[.:][ ]?\d{3})+(?:[ ]?,[ ]?(?:\d{2}|[oO]{2}))?(?!\d)"
+              # 'UR 942.77': a dot before two final digits is a decimal point
+              r"|\d{1,6}\.\d{1,2}(?![\d.,:])"
+              # never the first digits of a mistyped number: '2:7000.000,oo' is left unread, not read as 2
+              r"|\d+(?:,(?:\d{1,2}|[oO]{2}))?(?!\d|:\d|\.\d)")
 _MONTO_RES = [
-    re.compile(rf"(?P<cur>U\$S|US\$|USD|(?<![A-Za-z])\$|€)[ ]?(?P<num>{_MONEY_NUM})"),
+    re.compile(rf"(?P<cur>U\$S|US\$|USD|\$(?<![A-Za-z]\$)[ ]?U(?=[ ]?\d)|\$(?:(?<![A-Za-z]\$)|(?<=\b[dD][eE]\$))|€)[ ]?(?P<num>{_MONEY_NUM})"),
     re.compile(rf"(?<![\w.])(?P<cur>U\.?R\.?|U\.?I\.?)\)?[ ]+(?P<num>{_MONEY_NUM})"),
     re.compile(rf"(?<![\w.,])(?P<num>{_MONEY_NUM})[ ]+(?P<cur>UR|UI|U\.R\.|U\.I\.|Unidades[ ]Reajustables|Unidades[ ]Indexadas)(?![\w])"),
 ]
@@ -417,7 +429,7 @@ _PERSON_CUE_RE = re.compile(
     r"(?<![\w])(?P<cue>(?i:funcionari[oa]|ciudadan[oa]|pasante|becari[oa]))(?:/a|/o)?[ ]+"
     rf"(?P<title>{_TITLE}[ ]*)?{_TITLE_EXTRA}(?P<name>{_NAME})"
 )
-_PERSON_TITLE_RE = re.compile(rf"(?<![\w.])(?P<title>{_TITLE})[ ]*{_TITLE_EXTRA}(?P<name>{_NAME})")
+_PERSON_TITLE_RE = re.compile(rf"(?<![\w.])(?P<title>{_TITLE}|{_TITLE_WORD})[ ]*{_TITLE_EXTRA}(?P<name>{_NAME})")
 _NAME_BEFORE_RE = re.compile(rf"(?P<name>{_NAME})[ ]*,?[ ]*(?:titular[ ]de[ ]la[ ]+)?$")
 _TABLE_ROW_RE = re.compile(
     rf"(?:^|\|[ ])(?P<ci>\d\.\d{{3}}\.\d{{3}}|\d{{7,8}})(?:-\d)?[ ]\|[ ](?P<name>{_UC}(?:[ ]+{_UC}){{0,5}})"
@@ -441,16 +453,19 @@ _ROLE_BY_CUE = {"FUNCIONARI": "funcionario", "CIUDADAN": "ciudadano", "PASANTE":
 # --------------------------------------------------------------------------- organizations
 
 _SUFFIX = (r"(?:S\.[ ]?A\.[ ]?S\.?|S\.[ ]?R\.[ ]?L\.?|S\.[ ]?A\.?|SAS|SRL|SA|LTDA\.?|Ltda\.?"
-           r"|LIMITADA|Limitada)")
+           r"|LIMITADA|Limitada|SOCIEDAD[ ]AN[OÓ]NIMA|Sociedad[ ]An[oó]nima)")
+# A number inside a name: 'CDC 507 SRL', 'A & M 2002 LIMITADA', 'Cooperativa 31 de Enero', 'Acción Promocional 18 de Julio'.
+_ONUM = (rf"(?:\d{{1,2}}[ ](?:de|DE)[ ](?i:enero|febrero|marzo|abril|mayo|junio|julio|agosto|se[pt]*iembre|octubre|noviembre"
+         rf"|diciembre)(?![ ]+(?i:del?)[ ]+\d)|\d{{1,4}}(?=[ ]+(?!UR\b|UI\b|U\.)(?:{_SUFFIX}(?![\w])|{_NTOK}[ ]+{_SUFFIX}(?![\w]))))")
 _OTOK = rf"(?:{_SUFFIX}(?![\w])|[{_U}][\w&\-]*)"
 _OCONN = r"(?:de[ ]la|de[ ]los|de[ ]las|del|de|y|e|&|DE[ ]LA|DE[ ]LOS|DEL|DE|Y)"
-_ONAME = rf"{_OTOK}(?:[ ]+(?:{_OCONN}[ ]+)?{_OTOK}){{0,9}}"
+_ONAME = rf"{_OTOK}(?:[ ]+(?:{_OCONN}[ ]+)?(?:{_OTOK}|{_ONUM})){{0,9}}"
 _ORG_CUE_RE = re.compile(
     r"(?<![\w])(?P<cue>(?i:empresas?|firmas?|proveedor(?:a|es|as)?))[ ]+(?:(?i:unipersonal(?:es)?|adjudicatarias?)[ ]+)?"
     rf"(?:(?i:denominada)[ ]+)?(?P<name>{_ONAME})"
 )
 _ORG_SUFFIX_RE = re.compile(
-    rf"(?<![\w])(?P<name>{_OTOK}(?:[ ]+(?:{_OCONN}[ ]+)?{_OTOK}){{0,7}}?[ ]*,?[ ]+{_SUFFIX})(?![\w])"
+    rf"(?<![\w])(?P<name>{_OTOK}(?:[ ]+(?:{_OCONN}[ ]+)?(?:{_OTOK}|{_ONUM})){{0,7}}?[ ]*,?[ ]+{_SUFFIX})(?![\w])"
 )
 _ORG_HEADS = (r"Asociaci[oó]n[ ][Cc]ivil|[Aa]sociaci[oó]n[ ]civil|Asociaci[oó]n|[Cc]ooperativa|Sociedad"
               r"|Fundaci[oó]n|Club|Sindicato|Federaci[oó]n|Compañ[ií]a|Corporaci[oó]n|Consorcio"
@@ -460,7 +475,7 @@ _ORG_HEADS = (r"Asociaci[oó]n[ ][Cc]ivil|[Aa]sociaci[oó]n[ ]civil|Asociaci[oó
               r"|Presidencia[ ]de[ ]la[ ]Rep[uú]blica")
 _ORG_HEAD_RE = re.compile(
     rf"(?<![\w])(?P<head>{_ORG_HEADS})"
-    rf"(?P<rest>(?:[ ]+(?i:denominada))?(?:[ ]+(?:(?:de[ ]la|de[ ]los|de[ ]las|del|de|y|e)[ ]+)?(?:{_TC}|{_UC}))*)"
+    rf"(?P<rest>(?:[ ]+(?i:denominada))?(?:[ ]+(?:(?:de[ ]la|de[ ]los|de[ ]las|del|de|y|e)[ ]+)?(?:{_TC}|{_UC}|{_ONUM}))*)"
 )
 _ORG_FIXED = {"JUNTA DEPARTAMENTAL", "TRIBUNAL DE CUENTAS", "TRIBUNAL DE LO CONTENCIOSO ADMINISTRATIVO",
               "PODER EJECUTIVO", "PODER JUDICIAL", "PODER LEGISLATIVO", "CONGRESO DE INTENDENTES",
@@ -476,16 +491,239 @@ _ORG_ADELANTE_RE = re.compile(
     r"(?P<gap>[^;()]{0,160}?)(?=R\.?U\.?T\.?\b)"
 )
 _ORG_STOP = set("""
+GARANTIA
 A AL ANTE CON CONTRA DESDE EN ENTRE HACIA HASTA PARA POR SEGUN SIN SOBRE TRAS QUE QUIEN EL LA LOS
 LAS LO UN UNA SE SU SUS FAVOR EMPRESA EMPRESAS FIRMA PROVEEDOR PROVEEDORA RUT CI RESOLUCION
 EXPEDIENTE VISTO RESULTANDO CONSIDERANDO RESUELVE INTERPUESTO ADJUDICAR ADJUDICADA REITERAR
-PAGO GASTO SUMA MONTEVIDEO OTRA PARTE CONVIENEN
+PAGO GASTO SUMA MONTEVIDEO OTRA PARTE CONVIENEN PROPIEDAD PROPIETARIO PROPIETARIA
 """.split())
 _ORG_CONN = {"DE", "DEL", "Y", "E", "&"}
 _ORG_IGNORE = {"INTENDENCIA DE MONTEVIDEO", "INTENDENCIA", "IDEM", "IM", "IMM"}
+_BARE_SUFFIXES = {"SA", "SAS", "SRL", "LTDA"}        # the suffix of a name the rules did not catch
 _PROVIDER_BEFORE_RE = re.compile(
     r"(?i:a[ ]favor[ ]de|adjudic\w+|contrat\w+|proveedor\w*|pago|compra|ampl[ií]\w+)[^.;]{0,60}$"
 )
+
+# --------------------------------------------------------------------------- party cues
+
+# Wording that introduces the party of an act, whatever its name looks like ('interpuesto en subsidio por X', 'se exonera
+# a X del pago', 'a favor de X'). A name found here needs no legal suffix: it is a person when a personal title or a C.I.
+# says so, otherwise an organization (which `reso aliases` flags as a possible natural person unless its name says it is not).
+PARTY_CUES = {
+    "recurso": r"(?:interpuest|presentad|deducid|promovid|formulad)[oa]s?(?:,?[ ]+en[ ]+subsidio,?)?[ ]+por[ ]+",
+    "exonera": r"exon(?:erar?|erad[oa]s?|[eé]rase)[ ]+(?=al?[ ])",
+    "uso": r"(?:autorizando|autori[cz]ar?|autor[ií]zase)[ ]+(?=al?[ ])",
+    "organiza": r"organizad[oa]s?[ ]+por[ ]+",
+    "favor": r"a[ ]+favor[ ]+del?[ ]+",
+    "razon_social": r"raz[oó]n[ ]+social(?:[ ]+es)?[ ]+",
+    "responsable": r"(?:responsabilidad|propiedad)[ ]+del?[ ]+",
+    "multa": r"multas?[ ]+de[ ]+(?:U\.?R\.?[ ]+\d[\d.,]*|\d[\d.,]*[ ]+U\.?R\.?)(?:,[^,;.]{1,40},)?[ ]+(?=al?[ ])",
+    "convenio": r"(?:entre|entra)[ ]+(?:esta[ ]+intendencia|la[ ]+intendencia[ ]+de[ ]+montevideo)[ ]+[ye][ ]+",
+    "convenio_antes": r"entre[ ]+(?=(?:el|la|los|las)[ ]+(?!intendencia)[^.;]{3,160}?[ ]y[ ]+(?:esta|la)[ ]+intendencia\b)",
+    # who assigns the credit ('a favor de' names the bank that receives it)
+    "cesion": r"cesi[oó]n(?:es)?[ ]+de[ ]+cr[eé]ditos?(?:[ ]+en[ ]+garant[ií]a)?[ ]+(?:de[ ]+(?=del?[ ]))?del?[ ]+",
+    "suscribir": r"(?:suscribir|celebrar|concesi[oó]n[ ]+de[ ]+uso|comodato|convenio)(?:se)?[ ]+con[ ]+",
+    "donacion": r"(?:ofrecida|realizada|efectuada)[ ]+por[ ]+",
+    "comillas": r"empresa[ ]+(?=[\"“])",
+    "local": r"establecimiento(?:[ ]+comercial)?(?:[ ]+denominado)?[ ]+(?=[\"“])",
+    "adjudica": r"adjud[ií]c(?:an?|ar|ada|ase|[oó])[ ]+(?=al?[ ])",
+}
+_PARTY_CUE_RE = re.compile("(?i)(?<![\\w])(?:" + "|".join(f"(?P<{k}>{v})" for k, v in PARTY_CUES.items()) + ")")
+# What stands between the cue and the name: article, kind of party, personal title.
+_PARTY_LEAD_RE = re.compile(
+    r"(?i)(?:a[ ]+(?=las?[ ]|los[ ]))?(?:al?[ ]+|el[ ]+|las?[ ]+|los[ ]+)?"
+    r"(?P<org>(?:empresa[ ]+productora|empresas?|firma|productora|raz[oó]n[ ]+social|sociedad[ ]+de[ ]+hecho"
+    r"|instituci[oó]n[ ]+ben[eé]fica|asociaci[oó]n[ ]+civil(?:[ ]+sin[ ]+fines[ ]+de[ ]+lucro)?|ONG)(?:[ ]+denominada)?[ ]+)?"
+    r"(?P<per>(?:(?:mtr[oa]|prof|dra?|ing|arq(?:ta)?|lic|cra?|esc|soc|psic)\.[ ]*(?:em[eé]rit[oa][ ]+|directora?[ ]+)?(?:arq\.[ ]*)?)+"
+    r"|(?:ex-?[ ]?)?(?:funcionari[oa]s?|ciudadan[oa]s?|artistas?|se[ñn]or(?:es|as|a)?|srt?[ae]?s?\.?|"
+    r"estudiantes?(?:[ ]+de(?:[ ]+la){0,2}(?:[ ]+(?-i:[A-Z]{2,6}),?)?)?)[ ]+(?:srt?[ae]?s?\.[ ]*)?)?"
+)
+# First words that are not the name of a party: municipal offices, things, and groups without a name.
+_PARTY_NOT = set("""
+A ACTUAL ADOPTAR ALGUNAS ALGUNOS AMBAS AMBOS APLICAR APROBAR AQUEL AQUELLA AQUELLOS BIENES CADA CARGO CONCEPTO CONDUCTORES
+CONTADURIA CUATRO CUAL DEPARTAMENTO DICHA DICHAS DICHO DICHOS DIRECCION DIRECTOR DIRECTORA DISTINTAS DISTINTOS DIVERSAS DIVERSOS
+DIVISION DOS EL ELLA EQUIPO ESA ESE ESOS ESPACIO ESPACIOS ESPECTACULO ESTA ESTE ESTABLECIMIENTO EVENTO FERIANTES FESTIVAL
+FUNCIONARIA FUNCIONARIAS FUNCIONARIO FUNCIONARIOS GANADORES GERENCIA IGUAL IMPUESTO INMUEBLE INMUEBLES INTENDENCIA INTENDENTE
+LA LAS LO LOS LOCAL LOCALES MUNICIPIO MUNICIPIOS NO NUEVA NUEVO OFICINA ORQUESTA OTRA OTRAS OTRO OTROS PADRON PADRONES PARTE PERMISARIOS
+PERMISO PERSONA PERSONAL PERSONAS PLANTA PREDIO PROPIETARIOS PROSECRETARIA PROYECTO PROYECTOS PUESTO QUIEN QUIENES RECURRENTE SE
+SECRETARIA SERVICIO SERVICIOS SHOW SIGUIENTES SU SUS TAL TERCEROS TITULAR TITULARES TODAS TODOS TRES UN UNA UNIDAD UNIDADES
+UNO VARIAS VARIOS VEHICULO VEHICULOS CONCIERTO EFECTOS FAVOR MISMA MISMO UNIPERSONAL ARRENDADORAS LAS/OS LOS/AS EL/LA LA/EL SRES/AS SRAS/ES SR/A SRA/SR VARIOS/AS VARIAS/OS INTERPUESTO MENCIONADA
+MENCIONADO PRECITADA PRECITADO REFERIDA REFERIDO FIRMAS RESOLUCION LICENCIADA LIC MAG AMPARO CITADA CITADO SIN SRES SRAS COPROPIETARIOS
+COMPRA CONSTRUCCION CONTRATACION EJECUCION INSTALACION OCUPACION REALIZACION SUSCRIPCION TRANSFERENCIA
+""".split())
+# 'SE AUTORIZA A REALIZAR ...': the act, not a name
+_PARTY_VERBS = set("""
+ABONAR ACCEDER ADECUAR ADQUIRIR AMPLIAR CELEBRAR CIRCULAR COLOCAR COMPRAR CONSTRUIR CONTINUAR CONTRATAR DEMOLER DESEMPENAR DESTINAR
+ENAJENAR EXCEDER EXPLOTAR FUNCIONAR HACER INGRESAR INICIAR INSTALAR MANTENER MODIFICAR OCUPAR OTORGAR PAGAR PERMANECER PRESENTAR
+PROCEDER REALIZAR REGISTRAR RETIRAR SUPERAR SUSCRIBIR TOMAR TRANSFERIR TRASLADAR USAR USUFRUCTUAR UTILIZAR VENDER
+""".split())
+# No person's name starts like this; has_org_marker does not know them.
+_NOT_A_PERSON = {"ADMINISTRACION", "AGRUPACION", "ARQUITECTOS", "CENTRO", "COMERCIANTES", "CORTE", "EDIFICIO", "INTEGRANTES",
+                 "PARTIDO", "TRABAJADORES", "VECINOS"}
+# In a summary in capitals nothing but the next word says where the name ends.
+_PARTY_BREAK = set("""
+A ACTUAL ADEMAS AL ANTE APROBADO ASISTIDO COMO CON CONTRA CORRESPONDIENTE CORRESPONDIENTES CUYA CUYO CUYAS CUYOS DEPENDIENTE DESDE
+DESIGNANDO DESTINADA DESTINADO DOMICILIADA DOMICILIADO DONDE DURANTE EN ENCAMINADA ENCAMINADO ENTRE ESTABLECIENDO HASTA LUEGO
+MEDIANTE NI PARA PERMISARIA PERMISARIO PERTENECIENTE POR PREVIO PROPIETARIA PROPIETARIO PROVEEDOR QUE QUIEN QUIENES REALIZADA REALIZADO
+REALIZADOS REFERENTE RELATIVA RELATIVO REPRESENTADA RESPECTO RESPONSABLE RUT SE SEGUN SI SIN SITA SITO SOBRE SOLICITANDO TENDIENTE
+TITULAR TRAS UBICADA UBICADO UBICADOS UTILIZANDO VISTO
+""".split())
+_PARTY_BREAK_DE = re.compile(
+    r"DEL?(?: LAS?| LOS)? (?:PAGO|ADEUDOS|\d|IMPUESTO|TRIBUTO|TASA|COSTO|CANON|ACUERDO|CONFORMIDAD|FORMA|FECHA|REFERENCIA)"
+    r"|DEL (?:COSTO|TOTAL)|(?:EL|LA|LOS|LAS) (?:USO|ESPACIOS?|COMPRA|LICITACION|SUMA|REALIZACION|PAGO|INMUEBLES?|DIAS?|TRANSFERENCIA|EXPLOTACION)"
+    r"|Y (?:ESTA|LA|SE|AL?|NO|EL|LOS|LAS|OTR[OA]S?)\b"
+)
+_PARTY_ACRONYM_RE = re.compile(r"^(?P<name>[^,;()\n]{6,110}?)[ ]*\([ ]*(?P<acr>[A-ZÑ][A-ZÑ.\-]{2,16})[ ]*\)")
+_PARTY_QUOTED_RE = re.compile(r"^(?P<before>(?:[^\W\d]+[ ]+){0,3})[\"“](?P<name>[^\"”“\n]{2,90}?)(?:,?[ ]+RUT\b[^\"”“\n]*)?[\"”]")
+_PARTY_WORD_RE = re.compile(r"[ ]*(?P<w>[^\s,;()\"“”]+)")
+_TITLED_RE = re.compile(r"(?i)(?<!\w)(?:se[ñn]or|sr|dra?\b|ing\b|arq|cra?\b|esc\b|lic\b)")
+_KIND_ONLY = {"ORGANIZACION", "COOPERATIVA", "COOPERATIVA DE VIVIENDA", "COOPERATIVA DE VIVIENDAS", "ASOCIACION", "FACULTAD", "FUNDACION", "SOCIEDAD", "COMISION", "INSTITUCION",
+              "FIDEICOMISO", "CONSORCIO", "CLUB", "INSTITUTO", "MINISTERIO", "COORDINADOR", "COORDINADORA",
+              "EMPRESA", "CENTRO", "AGENCIA", "ESCUELA", "COOPERATIVAS", "ASOCIACION CIVIL", "COMISION HONORARIA",
+              "ORGANIZACION NO GUBERNAMENTAL", "CONSORCIO FORMADO", "CONSTITUIDA", "ARTISTAS", "MEDICOS"}
+# 'al funcionario del Ministerio X en comisión', 'a 8 horas diarias': not who the act is for
+_NOT_THE_PARTY_RE = re.compile(r"(?:DE )?DEL?(?: LAS?| LOS)? (?P<org>\w+)|\d+ HORAS\b")
+_CI_AFTER_NAME = r"[^\w]{0,4}(?:C\.?[ ]?I\b|CEDULA|PASAPORTE)"       # over folded text
+
+
+_FOLD = str.maketrans("ÁÉÍÓÚÑÜÇÀÈÌÒÙÂÊÎÔÛÄËÏÖÃÕáéíóúñüçàèìòùâêîôûäëïöãõ", "AEIOUNUCAEIOUAEIOUAEIOAOAEIOUNUCAEIOUAEIOUAEIOAO")
+
+
+@lru_cache(maxsize=2)
+def _fold(text: str) -> str:
+    """Without accents and in capitals, one character for each one of `text` (so that positions are the same)."""
+    plain = text.translate(_FOLD)
+    folded = plain.upper()
+    return folded if len(folded) == len(text) else "".join(c.upper()[:1] for c in plain)      # 'ß'.upper() is 'SS'
+
+
+def _same_words(name: str, text: str, after: str = r"(?!\w)") -> list[tuple[int, int]]:
+    """Where `text` has the words of `name`, whatever their case and accents ('ANA PEREZ' for 'Ana Pérez')."""
+    words = [re.escape(w) for w in _fold(name).split()]
+    if not words or not text:
+        return []
+    return [m.span("w") for m in re.finditer(r"(?<!\w)(?P<w>" + r"[ ]+".join(words) + ")" + after, _fold(text))]
+
+
+def _mixed_case_in(name: str, text: str) -> str | None:
+    """The name written with lower case somewhere in `text` (words in order), or None."""
+    for start, end in _same_words(name, text):
+        if not text[start:end].isupper():
+            return text[start:end]
+    return None
+
+
+def _party_name(text: str, at: int, confirmar: str) -> tuple[int, int, str] | None:
+    """(start, end, kind) of the name that starts at `at`: kind 'persona', 'organizacion' or '' (not known)."""
+    lead = _PARTY_LEAD_RE.match(text, at)
+    kind = "persona" if lead.group("per") else "organizacion" if lead.group("org") else ""
+    start = lead.end()
+    if kind != "persona":
+        quoted = _PARTY_QUOTED_RE.match(text[start:start + 130])
+        if quoted and norm_text(quoted.group("before")).startswith("ESTA "):
+            return None
+        if quoted and has_org_marker(norm_text(quoted.group("before")).replace("GRUPO", "")):       # 'COOPERATIVA SOCIAL "X"'
+            return start, start + quoted.end("name") + 1, "organizacion"
+        if quoted and re.fullmatch(r"(?:(?:CONJUNTO|GRUPO|BANDA|ORQUESTA|MURGA|COMPARSA|MUSICAL|ARTISTICO|DENOMINAD[OA]) )*",
+                                   norm_text(quoted.group("before")) + " " * bool(quoted.group("before"))):
+            return start + quoted.start("name"), start + quoted.end("name"), "organizacion"
+        acronym = _PARTY_ACRONYM_RE.match(text[start:start + 140])
+        if acronym:
+            first = (norm_text(acronym.group("name")).split() or ["A"])[0]
+            letters = re.sub(r"[^A-Z]", "", strip_accents(acronym.group("acr")))
+            if first not in _PARTY_NOT and first not in _PARTY_VERBS and first[0] == letters[0] and not re.search(r"\d", acronym.group("name")):
+                return start, start + acronym.end("name"), "organizacion"
+    end, words, upper = start, [], None
+    pos = start
+    while len(words) < 12:
+        m = _PARTY_WORD_RE.match(text, pos)
+        if not m:
+            break
+        raw = m.group("w")
+        word = norm_text(raw).strip(".-:")
+        if upper is None:
+            upper = raw.isupper()
+        if not word or word in _PARTY_BREAK or re.match(r"(?:(?:C\.?I|R\.?U\.?T)(?![^\W\d])|N(?:[º°.]|(?:ro|RO|o|O)s?\.))", raw) or (words and raw in ("-", "–")):
+            break
+        if (word in ("SR", "SRA", "SRTA") and words and words[-1][0] != "NUESTRA"
+                and has_org_marker(" ".join(w for w, _ in words))):
+            break                                # 'de la Escuela X Sra. ...': a person, not part of the school's name
+        if _PARTY_BREAK_DE.match(norm_text(text[m.start("w"):m.start("w") + 40])):
+            break
+        particle = word in ("DE", "DEL", "LA", "LAS", "LOS", "Y", "E")
+        if raw[0].islower() and not particle:
+            break                                   # mixed-case text: the run of capitalized words is over
+        if raw[0].isdigit() and not (
+            words and words[0][0] == "FIDEICOMISO" or re.match(_ONUM, text[m.start("w"):m.start("w") + 24])
+            or re.fullmatch(r"\d{1,4}", raw) and not (words and words[-1][0] in ("EL", "AL", "DEL"))      # not 'el 30 de ...'
+        ):
+            break
+        words.append((word, m.end("w")))
+        pos = end = m.end("w")
+        if raw.endswith((".-", ".")) and len(word) > 3 or text[end:end + 1] in ",;()":
+            break
+    while words and words[-1][0] in ("DE", "DEL", "LA", "LAS", "LOS", "Y", "E", "EL", "LO"):
+        words.pop()
+    if not words or words[0][0] in _PARTY_NOT or words[0][0] in _PARTY_VERBS or len("".join(w for w, _ in words)) < 3:
+        return None
+    end = words[-1][1]
+    while end > start and text[end - 1] in ".-:, " and not re.search(r"(?:^|[ .])[A-Z]\.$", text[start:end]):
+        end -= 1
+    if not kind:
+        if _same_words(text[start:end], confirmar, _CI_AFTER_NAME):
+            kind = "persona"
+    return start, end, kind
+
+
+def party_cues(text: str) -> list[tuple[str, int]]:
+    """(cue, position right after it) for every wording of PARTY_CUES in `text`, in order."""
+    return [(m.lastgroup, m.end()) for m in _PARTY_CUE_RE.finditer(text)]
+
+
+def _cued_parties(doc: _Doc, text: str, src: int, confirmar: str) -> None:
+    """Names introduced by a party cue of the summary that no other rule found."""
+    for cue, at in party_cues(text):
+        found = _party_name(text, at, confirmar)
+        if not found:
+            continue
+        start, end, kind = found
+        if _overlaps([(h.start, h.end) for h in doc.hits if h.src == src and h.tipo in ("persona", "organizacion")],
+                     at, end):
+            continue
+        name = _WS.sub(" ", text[start:end]).strip(" ,.-")
+        value = norm_org(name)
+        if not value or value in _ORG_IGNORE or value in _BARE_SUFFIXES or value.isdigit() or value in _KIND_ONLY:
+            continue
+        owner = _NOT_THE_PARTY_RE.match(value)
+        if owner and (owner.group("org") in (None, "UNIDAD", "DIVISION") or has_org_marker(owner.group("org"))):
+            continue
+        acronym = re.match(r"[ ]*\([ ]*(?P<acr>[A-Z\-]{2,10})[ ]*\)", text[end:])
+        if acronym and _ORG_ACRONYM_RE.fullmatch(acronym.group("acr")):
+            value, end = acronym.group("acr"), end + acronym.end()       # same key as add_org
+        elif name.isupper():
+            # the body writes the same name in lower case: prefer it, and drop what follows the name there
+            written = _mixed_case_in(name, confirmar)
+            if written:
+                shown = written.split()
+                while len(shown) > 1 and shown[-1][0].islower():
+                    shown.pop()
+                if sum(word[0].isupper() for word in shown) < 2:
+                    shown = written.split()          # 'la cooperativa social desde adentro': nothing to cut
+                name = " ".join(shown).strip(" ,.-")
+                name = name[0].upper() + name[1:]
+                value, end = norm_org(name), start + len(name)
+        titled = _TITLED_RE.search(text[at:start]) and not has_legal_suffix(value)    # 'al Sr. Camara ...': a surname, not a chamber
+        if titled or (kind != "organizacion" and not has_org_marker(value)):
+            tokens = _person_tokens(name)
+            if kind == "persona" and not tokens:
+                continue
+            # an appeal without any word of an organization is a person's
+            if tokens and (kind == "persona" or cue == "recurso") and norm_text(tokens[0]) not in _NOT_A_PERSON:
+                display = _display_person(tokens)
+                doc.add("persona", norm_persona(display), display, "", start, end, src)
+                continue
+        doc.add("organizacion", value, name, "", start, end, src)
+
 
 # --------------------------------------------------------------------------- municipal units
 
@@ -632,11 +870,16 @@ def _persons(doc: _Doc, text: str, src: int) -> None:
         cue = norm_text(m.group("cue"))
         rol = next(v for k, v in _ROLE_BY_CUE.items() if cue.startswith(k))
         weak = name.split()[0].isupper() and not m.group("title")
+        if weak and norm_text(name.split()[0]) in _NAME_PARTICLES:
+            continue                        # 'FUNCIONARIA DE LA ESCUELA DE ARTE DRAMATICO': the office, not the person
         add_person(name, m.start("name"), rol, weak=weak)
 
     for m in _PERSON_TITLE_RE.finditer(text):
         before = text[max(0, m.start() - 45):m.start()]
-        if _PLACE_BEFORE_RE.search(before) or _DOOR_AFTER_RE.match(text, m.end("name")):
+        # the door number is looked for after the cleaned name: 'SR. X Y CONTRA LA RESOLUCIÓN Nº 2434/26' has none
+        tokens = _person_tokens(m.group("name"))
+        end = m.start("name") + len(" ".join(tokens)) if tokens else m.end("name")
+        if _PLACE_BEFORE_RE.search(before) or _DOOR_AFTER_RE.match(text, end):
             continue
         add_person(m.group("name"), m.start("name"), "")
 
@@ -683,7 +926,7 @@ def _org_tokens(raw: str, *, backward: bool) -> list[str]:
     if suffix_at is not None:                       # nothing belongs to the name after 'S.A.'
         tokens, normed = tokens[:suffix_at + 1], normed[:suffix_at + 1]
     if backward:
-        cut = max((i + 1 for i, word in enumerate(normed) if word in _ORG_STOP), default=0)
+        cut = max((i + 1 for i, word in enumerate(normed) if word in _ORG_STOP and normed[i + 1:i + 2] != ["&"]), default=0)
         tokens, normed = tokens[cut:], normed[cut:]
     else:
         for i, word in enumerate(normed):
@@ -703,7 +946,7 @@ def _organizations(doc: _Doc, text: str, src: int) -> None:
     def add_org(name: str, start: int, end: int, priority: int, rol: str | None = None):
         name = _WS.sub(" ", name).strip(" ,.-")
         value = norm_org(name)
-        if not value or value in _ORG_IGNORE or len(value) < 2 or value.isdigit():
+        if not value or value in _ORG_IGNORE or len(value) < 2 or value.isdigit() or value in _BARE_SUFFIXES:
             return
         tail = re.match(r"[ ]*\([ ]*(?:en[ ]adelante[ ]+)?[“\"]?[ ]*(?P<name>[A-Z\-]{2,10})[ ]*[”\"]?[ ]*\)", text[end:])
         if tail and _ORG_ACRONYM_RE.fullmatch(tail.group("name")):
@@ -753,6 +996,8 @@ def _organizations(doc: _Doc, text: str, src: int) -> None:
             tokens = _org_tokens(raw, backward=False)
             if not tokens or (len(tokens) == 1 and len(tokens[0]) < 3):
                 continue
+            if cue.startswith("PROVEEDOR") and tokens == ["SAP"]:
+                continue                    # 'proveedor SAP 200521': the number of the party in the accounting system
             name = " ".join(tokens)
             add_org(name, start, start + len(name), 2)
     for m in _ORG_ONG_RE.finditer(text):
@@ -880,13 +1125,18 @@ def _unify_person_variants(hits: list[_Hit]) -> None:
 # --------------------------------------------------------------------------- public API
 
 def extract_entities(texto: str, *, resumen: str | None = None, firmante: str | None = None,
-                     expediente: str | None = None, numero: str | None = None) -> list[Mention]:
+                     expediente: str | None = None, numero: str | None = None,
+                     confirmar: str | None = None) -> list[Mention]:
     """Extract entity mentions from one resolution.
 
     `numero` and `expediente` are the resolution's own identifiers: they are always emitted with
     rol 'propio' (even when the body does not repeat them), so lookups of related documents can
     exclude the self-reference. One Mention per (tipo, valor_norm, rol).
+
+    `confirmar` is text that is read only to confirm the names of the summary (default: `texto`): a caller
+    that wants the parties of the summary alone passes texto='' and the body here.
     """
+    confirmar = (texto if confirmar is None else confirmar) or ""
     sources = [(texto or "").replace("\u00a0", " "), (resumen or "").replace("\u00a0", " "),
                (firmante or "").replace("\u00a0", " ")]
     doc = _Doc(sources)
@@ -902,13 +1152,17 @@ def extract_entities(texto: str, *, resumen: str | None = None, firmante: str | 
         _persons(doc, text, src)
         _organizations(doc, text, src)
         _units(doc, text, src)
+    if sources[1].strip():
+        _cued_parties(doc, sources[1], 1, confirmar)
     if sources[2].strip():
         _signers(doc, sources[2], 2, whole=True)
     else:
         _signers(doc, sources[0], 0, whole=False)
 
-    # A weak hit (an all-caps name after a bare cue) only counts when another hit confirms it.
-    strong = {(h.tipo, h.valor_norm) for h in doc.hits if not h.weak}
+    # A weak hit (an all-caps name after a bare cue) only counts when another hit confirms it, or the body
+    # has the same words as a name ('ANA PEREZ' ... 'la funcionaria Ana Pérez').
+    strong = {(h.tipo, h.valor_norm) for h in doc.hits
+              if not h.weak or h.src == 1 and _mixed_case_in(h.nombre, confirmar)}
     hits = [h for h in doc.hits if (h.tipo, h.valor_norm) in strong]
     hits.sort(key=lambda h: (h.src, h.start))
     _unify_person_variants(hits)
@@ -933,5 +1187,6 @@ def extract_entities(texto: str, *, resumen: str | None = None, firmante: str | 
         for rol in roles:
             hit = linked or next((h for h in group if h.rol == rol), group[0])
             contexto = _snippet(sources[hit.src], hit.start, hit.end)
-            mentions.append(Mention(tipo, valor, nombre, rol, contexto))
+            inicio = min((h.start for h in group if h.src == 1), default=-1)
+            mentions.append(Mention(tipo, valor, nombre, rol, contexto, inicio))
     return mentions

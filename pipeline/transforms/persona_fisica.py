@@ -47,6 +47,7 @@ _PARTICLES = frozenset("DE DEL LA LAS LOS DA DI DOS Y E".split())
 # "... y otros", "... hnos": partnerships of people, the words are not part of a name.
 _TAILS = frozenset("OTROS OTRO OTRA OTRAS HNOS HERMANOS HIJOS HIJO SUCESORES SUCESION SUC".split())
 _DE_HECHO = "SOCIEDAD DE HECHO "            # a partnership of natural persons, named after them
+_DE_HECHO_FINAL = re.compile(r"(?<=\w) SOCIEDAD(?: DE HECHO)?$")     # the same after the names (or cut short)
 GIVEN_MIN_COUNT = 3        # a first word of this many person names is a given name
 ORG_VOCAB_MIN_COUNT = 2    # a word of this many marked organizations / offices is organization vocabulary
 MAX_NAME_WORDS = 9         # two full names joined by "y"
@@ -70,12 +71,14 @@ def has_legal_suffix(valor_norm: str) -> bool:
     return bool(LEGAL_SUFFIXES.intersection(words)) or (len(words) > 1 and words[-1] == "S")
 
 
+def _sin_de_hecho(valor_norm: str) -> str:
+    return _DE_HECHO_FINAL.sub("", valor_norm.removeprefix(_DE_HECHO))
+
+
 def has_org_marker(valor_norm: str) -> bool:
     if has_legal_suffix(valor_norm):
         return True
-    if valor_norm.startswith(_DE_HECHO):
-        valor_norm = valor_norm[len(_DE_HECHO):]
-    return bool(ORG_MARKERS.intersection(valor_norm.split()))
+    return bool(ORG_MARKERS.intersection(_sin_de_hecho(valor_norm).split()))
 
 
 def build_lexicon(personas, organizaciones, unidades=()) -> Lexicon:
@@ -105,8 +108,7 @@ def looks_like_person(valor_norm: str, lexicon: Lexicon) -> bool:
     """True when nothing in the name says 'organization' (see the module docstring)."""
     if has_org_marker(valor_norm):
         return False
-    name = valor_norm[len(_DE_HECHO):] if valor_norm.startswith(_DE_HECHO) else valor_norm
-    words = _words(name)
+    words = _words(re.sub(r"\b[DO] (?=[^\W\d]{2})", "", _sin_de_hecho(valor_norm)))      # "O'Neill"
     partnership = False
     while words and words[-1] in _TAILS:
         words.pop()

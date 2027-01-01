@@ -31,6 +31,7 @@ _ADDED_COLUMNS = [
     ("multas_transito", "dudosa", "integer not null default 0"),
     ("actos", "accion", "text"),
     ("actos", "motivo", "text"),
+    ("actos", "duplicado_de", "integer"),
 ]
 
 
@@ -157,13 +158,23 @@ def link(conn) -> dict:
         "  order by cr.id desc limit 1) "
         "where tipo_acto = 'clausura' and accion <> 'clausura' and motivo is null and resolucion_origen is not null"
     )
+    # Exact copies under another document id (same numero, date, summary and text): the lowest id counts, the views
+    # leave the others out. A number the source gave to two different resolutions is not a copy.
+    copias = conn.execute(
+        "select b.id, min(r.id) from resoluciones r join resoluciones b on b.numero = r.numero and b.id > r.id "
+        "and b.fecha is r.fecha and b.resumen is r.resumen and b.texto = r.texto group by b.id").fetchall()
+    actuales = dict(conn.execute("select resolucion_id, duplicado_de from actos where duplicado_de is not null"))
+    nuevos = {row[0]: row[1] for row in copias}
+    for rid in actuales.keys() | nuevos.keys():
+        if actuales.get(rid) != nuevos.get(rid):
+            conn.execute("update actos set duplicado_de = ? where resolucion_id = ?", (nuevos.get(rid), rid))
     # Acts classified before `reso entities` had seen the resolution: reprocess them on the next run.
     cur = conn.execute(
         "update actos set extractor = extractor || '?' where sin_entidades = 1 "
         "and exists (select 1 from resolucion_entities re where re.resolucion_id = actos.resolucion_id)"
     )
     conn.commit()
-    return {"casos_unidos": casos, "reintentar_entidades": cur.rowcount}
+    return {"casos_unidos": casos, "reintentar_entidades": cur.rowcount, "duplicados": len(nuevos)}
 
 
 _PARTES_SQL = """

@@ -41,7 +41,7 @@ from dataclasses import dataclass, field, replace
 
 from pipeline.transforms.entity_extractor import norm_matricula, norm_text
 
-PARSER = "multas-v3"
+PARSER = "multas-v4"
 SIN_MATRICULA = "SINMATRICULA"
 
 _HEADER_RE = re.compile(r"^\s*Matr[ií]cula\s+Art[ií]culo\b.*$", re.I | re.M)
@@ -107,35 +107,43 @@ def repair_encoding(text: str) -> tuple[str, bool]:
 
 
 # Closed vocabulary. First match wins; tested on the normalized, repaired description.
-# Derived from the 77 articles seen in the 2026-08-06 lists. Nothing in them concerns alcohol or
-# bus lanes (those are handled by other acts), so there is no such category.
+# Derived from the 77 articles seen in the 2026-08-06 lists, plus the old numbering ('1/103/2A', '1/106')
+# and its short wordings, which most rows approved up to February 2024 carry. Nothing in them concerns
+# alcohol or bus lanes (those are handled by other acts), so there is no such category.
 _CATEGORIAS = [
     ("patente_deuda", re.compile(r"DEUDA DE PATENTE")),
-    ("exceso_velocidad", re.compile(r"VELOCIDAD")),
-    ("luz_roja", re.compile(r"SENALES LUMINOSAS")),
+    ("exceso_velocidad", re.compile(r"VELOCIDAD|\bNO REDUCE VEL\b")),
+    # 'Cruzar o girar con luz roja' is the offence; any other LUZ is equipment of the vehicle
+    ("luz_roja", re.compile(r"SENALES LUMINOSAS|\b(?:CRUZ|GIR)\w+ .{0,20}\bLUZ ROJA")),
+    ("senalizacion_maniobras", re.compile(r"\bINGRESA (?:A|DE) GARAJE")),      # a manoeuvre, not parking
     ("zona_exclusion", re.compile(r"ZONA DE EXCLUSION|CIRC PROHIB")),
-    ("estacionamiento", re.compile(r"(?<!FRENO DE )\bESTACION|\bESTAC\b|\bEST\b|GARAJE|CONTENEDOR")),
-    ("licencia", re.compile(r"LICENCIA")),
-    ("documentacion", re.compile(r"DOCUMENTACION|INSPECCION TECNICA")),
+    ("estacionamiento", re.compile(r"(?<!FRENO DE )\bESTACION|\bESTAC\b|\bEST\b|GARAJE|CONTENEDOR"
+                                   r"|TICKET VENCIDO|SIN ESPACIO PARA MANIOBRAR")),
+    ("licencia", re.compile(r"LICENCIA|\bLIC\b\.? COND")),
+    ("documentacion", re.compile(r"DOCUMENTACION|INSPECCION TECNICA|NO LLEVA LIC\.? O DIV|VEHIC\S* A INSP")),
     ("celular", re.compile(r"CELULAR")),
-    ("cinturon_casco", re.compile(r"CASCO|CINTURON|RETENCION INFANTIL|ASIENTO DELANTERO|CHALECO|ACOMPANANTE")),
-    ("matricula", re.compile(r"PLACA|MATRICULAS? NO VIGENTE")),
+    ("cinturon_casco", re.compile(r"CASCO|CINTURON|RETENCION INFANTIL|ASIENTO DELANTERO|CHALECO|ACOMPANANTE"
+                                  r"|ELEMENTOS REFLECTIV|SIST\.? RET\.? INF")),
+    ("matricula", re.compile(r"PLACA|MATRICULAS? NO (?:VIGENTE|ORIGINAL)")),
     ("luces_equipamiento", re.compile(
         r"\bLUZ|LUCES|FAROS|LAMPARAS|ESPEJO|SILENCIADOR|ESCAPE|CUBIERTAS|FRENOS?\b|LETREROS|SENALAR INCORRECTAMENTE"
-        r"|\bCARECER DE\b|PARA ?GOLPE|PARABRISAS|MALETIN|CONTAMINANTES|SALIENTE")),
+        r"|\bCARECER DE\b|PARA ?GOLPE|PARABRISAS|MALETIN|CONTAMINANTES|SALIENTE"
+        r"|\bCOND(?:IC\w*)?\.? ANTIRREGLAM|EXCESO DE HUMO|CARROCERIA|\bLUMINOSO EN MALAS")),
     ("senalizacion_maniobras", re.compile(
-        r"SENALAMIENTO|CARTEL|PREFERENCIA|CONTRAMANO|GIRO|MARCHA|ADELANTAR|DISTANCIA"
-        r"|\bSENDAS?\b|ROTONDA|CICLOVIA|PASO A NIVEL|MOVIMIENTO EN FORMA INSEGURA")),
-    ("conducta", re.compile(r"IMPRUDENCIA|SIN CUIDADO|PERSONAL INSPECTIVO|DESOBEDIENCIA")),
-    ("abandono_obstruccion", re.compile(r"ABANDONADO|OBSTACULICEN|GUINCHADO|ACERAS|BASURA")),
+        r"SENALAMIENTO|CARTEL|PREFERENCIA|CONTRAMANO|SENTIDO CONTRARIO|GIRO|/GIRAR|PARA GIRAR|MARCHA|ADELANTA(?:R|RSE|MIENTO)?\b|DISTANCIA"
+        r"|\bSENDAS?\b|ROTONDA|CICLOVIA|PASO A NIVEL|MOVIMIENTO EN FORMA INSEGURA|CEDA EL PASO|CAMBIO DE FRENTE|CIRCULAR POR IZQUIERDA")),
+    ("conducta", re.compile(r"IMPRUDENCIA|SIN CUIDADO|PERSONAL INSPECTIVO|SENAS DE FUNC|DESOBEDIENCIA|\bDESOB\b")),
+    ("abandono_obstruccion", re.compile(r"ABANDONADO|OBSTACULICEN|OBSTRUYE|GUINCHADO|\bACERAS?\b|BASURA")),
 ]
-CATEGORIAS = tuple(name for name, _ in _CATEGORIAS) + ("otros",)
+CATEGORIAS = tuple(dict.fromkeys(name for name, _ in _CATEGORIAS)) + ("otros",)
 # Used only when the description matches nothing (a typo in the source: 'Superar las máximas
 # permitidas', 'documentacióin'): the article decides. Prefix match on the printed article.
 _ARTICULO_CATEGORIA = [
     ("7007", "patente_deuda"), ("13.3.", "exceso_velocidad"), ("15.4", "luz_roja"),
     ("18.", "estacionamiento"), ("3.1.", "licencia"), ("4.1.", "documentacion"),
 ]
+# The old speeding articles 1/103/2A, 2B and 2C are not here: their rows only say 'Exceso de velocidad', so the
+# range is not stated and the band stays null (v_multas_ranking_* count them in n_velocidad_sin_banda).
 _ARTICULO_BANDA = {"13.3.A": "hasta_20", "13.3.B": "21_a_30", "13.3.C": "31_a_doble", "13.3.D": "doble_o_mas"}
 REGIMENES = ("transito", "sucive_patente")
 _BANDAS = [
