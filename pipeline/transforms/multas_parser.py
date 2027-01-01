@@ -15,7 +15,18 @@ broken characters, so a row that mixes both encodings is fixed too.
 
 Defects of the source that are recovered (the row is kept and flagged `dudosa`): the row number
 printed without its dot ('1031 SAA 1234 ART. ...'), the row number missing ('. SAA 1234 ART. ...',
-taken from the position in the table), the UR glued to the text and the UR missing.
+taken from the position in the table), the row number cut short ('204 .' where 2041 goes), a space
+inside the article ('ART. 1 3.3.A'), digits repeated after the plate, the UR glued to the text and
+the UR missing.
+
+Some lists lost characters before they were published: the page itself goes from row 15 to row 17,
+with the start of 15 and the end of 16 joined in one line. When the plate of the second row survived,
+the line is split in two rows. When it did not, that fine cannot be recovered: the list stays
+`completo = 0` and the row before the gap is `dudosa`, because its text and UR may be those of the
+lost row.
+
+'SIN MATRICULA' is printed for vehicles without a plate; those rows are kept with the matricula
+'SINMATRICULA', which is not a plate (v_multas_top_matriculas leaves it out).
 
 `regimen` separates the two legal bases that share these lists: 'transito' (the traffic ordinance,
 amount in UR) and 'sucive_patente' (Art 7007, circulating with unpaid patente: a fine of 25% of the
@@ -26,11 +37,12 @@ Pure functions, no database access. See docs/catalog/traffic-fines-study.md.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from pipeline.transforms.entity_extractor import norm_matricula, norm_text
 
-PARSER = "multas-v2"
+PARSER = "multas-v3"
+SIN_MATRICULA = "SINMATRICULA"
 
 _HEADER_RE = re.compile(r"^\s*Matr[ií]cula\s+Art[ií]culo\b.*$", re.I | re.M)
 _END_RE = re.compile(r"^\s*\d{1,2}\s*[º°o]?\s*\.\s*-")              # '2.- Notifíquese ...'
@@ -41,6 +53,10 @@ _ROW_NO_NUMBER_RE = re.compile(r"^\s*\.\s*(?P<rest>\S.*)$")                     
 _HEAD_RE = re.compile(
     r"^(?P<plate>.+?)\s*-?\s*(?i:art)\.?\s*(?P<art>[\w./]*\w)\s*:\s*(?P<tail>.*)$"
 )
+_ART_SPACE_RE = re.compile(r"((?i:art)\.?\s*\d{1,2})\s+(\d{1,2}\.[\w.]*\s*:)")           # 'ART. 1 3.3.A:'
+_PLATE_REPEATED_RE = re.compile(r"^([A-Za-z]{2,4}\s?\d{3,4})\s+\d{3,4}$")                  # 'AAA 1234 1234'
+# The start of another row inside a line: its number is lost, its plate and article are not.
+_FUSED_RE = re.compile(r"\s\.\s*(?=(?:[A-Za-z]{1,4}\s?\d{2,6}|\d{3}\s?[A-Za-z]{3})\s*-?\s*(?i:art)\.?\s*[\w./]+\s*:)")
 _TAIL_DASH_RE = re.compile(r"^(?P<desc>.*?)\s*-\s*(?P<ur>\d+(?:[.,]\d+)?|\.)?\s*-\s*(?P<desc2>\S{0,3})\s*$")
 _TAIL_SPACE_RE = re.compile(r"^(?P<desc>.*\S)\s+(?P<ur>\d+(?:,\d+)?)\s*$")
 _TAIL_GLUED_RE = re.compile(r"^(?P<desc>.*[^\d\s,./-])(?P<ur>\d+(?:,\d+)?)\s*$")
@@ -254,12 +270,18 @@ def parse_row(line: str, *, has_descargos: bool | None = None, fila_esperada: in
         if not start:
             return None
         dudosa = True
-    head = _HEAD_RE.match(start.group("rest"))
+    rest = start.group("rest")
+    head = _HEAD_RE.match(rest)
+    if not head:
+        head = _HEAD_RE.match(_ART_SPACE_RE.sub(r"\1\2", rest, count=1))
+        dudosa = True
     if not head:
         return None
     plate_raw = head.group("plate").strip(" -")
-    matricula = norm_matricula(plate_raw)
-    if not matricula or len(matricula) > 10:
+    repeated = _PLATE_REPEATED_RE.match(plate_raw)
+    dudosa = dudosa or repeated is not None
+    matricula = norm_matricula(repeated.group(1) if repeated else plate_raw)
+    if not matricula or (len(matricula) > 10 and matricula != SIN_MATRICULA):
         return None
     tail = head.group("tail")
     descargos = None
@@ -285,7 +307,7 @@ def parse_row(line: str, *, has_descargos: bool | None = None, fila_esperada: in
     cat = categoria(desc, articulo)
     return MultaRow(
         fila=fila, matricula=matricula, matricula_raw=plate_raw,
-        forma=plate_shape(matricula), articulo=articulo,
+        forma="SIN MATRICULA" if matricula == SIN_MATRICULA else plate_shape(matricula), articulo=articulo,
         descripcion=desc, categoria=cat, banda_velocidad=banda_velocidad(desc, articulo),
         monto_ur=ur, descargos=descargos,
         reparada=reparada, dudosa=dudosa, raw_line=line, regimen=regimen(cat),
@@ -322,10 +344,36 @@ def parse_multas(texto: str, resumen: str | None = None) -> MultasDoc | None:
                 doc.lineas_tabla -= 1          # a totals line is not a fine
                 doc.lineas_no_fila -= 1
             continue
+        expected = (doc.fila_max or 0) + 1
+        if row.fila in seen and str(expected).startswith(str(row.fila)):
+            row = replace(row, fila=expected, dudosa=True)       # the last digits of its number are lost
         if row.fila in seen:
             doc.filas_duplicadas += 1
             continue
         seen.add(row.fila)
         doc.fila_max = max(doc.fila_max or 0, row.fila)
         doc.rows.append(row)
+    _mend_gaps(doc, has_descargos)
     return doc
+
+
+def _mend_gaps(doc: MultasDoc, has_descargos: bool) -> None:
+    """Rows whose number is followed by a gap of one: the line may hold two rows joined by the source."""
+    if doc.lineas_no_fila or not doc.rows:
+        return                                   # the gap is explained by a line that was not understood
+    rows: list[MultaRow] = []
+    for row, following in zip(doc.rows, [*doc.rows[1:], None]):
+        if following is None or following.fila <= row.fila + 1:
+            rows.append(row)
+            continue
+        own = re.search(r"(?i)\bart\b", row.raw_line)            # past the row's own number and plate
+        cuts = list(_FUSED_RE.finditer(row.raw_line, own.end())) if own else []
+        if following.fila == row.fila + 2 and len(cuts) == 1:
+            first = parse_row(row.raw_line[:cuts[0].start()], has_descargos=has_descargos, fila_esperada=row.fila)
+            second = parse_row(row.raw_line[cuts[0].start():], has_descargos=has_descargos, fila_esperada=row.fila + 1)
+            if first and second:
+                rows += [replace(r, dudosa=True, raw_line=row.raw_line) for r in (first, second)]
+                doc.lineas_tabla += 1            # one printed line, two rows of the table
+                continue
+        rows.append(replace(row, dudosa=True))   # its tail may belong to the lost row
+    doc.rows = rows

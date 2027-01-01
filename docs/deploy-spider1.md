@@ -10,7 +10,8 @@ in this document (MCP server, gateway, Telegram) is still a study and has not be
 | Code | `~/resoluciones` (clone of this repo, branch `main`) |
 | Data | `~/resoluciones-data` (raw HTML, `resoluciones.db`, models, `logs/backfill.log`) |
 | Container | `resoluciones-loop`, image `resoluciones:local`, compose project `resoluciones` (`deploy/spider1/docker-compose.yml`), `restart: unless-stopped`, 8 CPUs |
-| What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then re-walks the last 120 days once a day and the last 7 days every 6 hours |
+| What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then keeps current (schedule below) |
+| State files | `.crawl.lock`, `.backfill-heartbeat`, `.backfill-next-month`, `.blocked-until`, `.keep-last-recent`, `.keep-last-late`, `.keep-last-digest`, all in the data directory |
 
 Also installed (2026-12-31): `resoluciones-mcp`, the query tools over MCP with a bearer token, C.I.
 masking and a result cap (`docs/querying.md`). It is published on spider1's loopback only
@@ -29,8 +30,72 @@ start the loop on the workstation again** while this worker runs (one crawler on
 ssh spider1 'tail -n 20 ~/resoluciones-data/logs/backfill.log'            # progress
 ssh spider1 'cd ~/resoluciones && git pull && docker compose -f deploy/spider1/docker-compose.yml up -d --build'   # update
 ssh spider1 'docker stop resoluciones-loop'                               # stop (safe at any time)
+ssh spider1 'docker exec resoluciones-loop uv run reso status'            # lock, month, blocks, disk (--json)
 ssh spider1 'docker exec resoluciones-loop uv run reso stats'             # counts
 ```
+
+Stopping or updating in the middle of a month is safe: every downloaded document is committed on its
+own, so the restarted loop asks again for that month's listings (about 30 requests) and downloads only
+what is missing. A restart during the 2-hour wait after a block waits out the rest (`.blocked-until`).
+
+### One crawler: the lock
+
+`scripts/backfill.sh` holds an `flock` on `.crawl.lock` for its whole life, and `reso crawl` (so also
+`reso run`) takes the same lock. A second one waits 5 seconds, prints who holds it and ends with **exit
+code 4** without any request. The kernel frees the lock when the process ends, so nothing stale is left
+after a crash or a container restart; never delete the file by hand. It works between containers and
+the host because they share the file, but it covers **one data directory**: a crawl on another machine
+or with another data directory is not stopped by it.
+
+Manual crawls therefore need the loop stopped. `RESO_REQUEST_DELAY` can only slow a crawl down: values
+under 2.5 s are ignored.
+
+The other stages do not take the lock. SQLite allows one writer at a time and each job waits up to 60 s
+for its turn, so, next to a loop that is **crawling**:
+
+| Command | Next to the loop |
+|---|---|
+| `reso status`, `stats`, `sql`, `tool`, `search`, `web`, `mcp` | safe: they only read |
+| `reso parse`, `entities`, `facts`, `embed`, `classify` | safe: they commit in small batches. If the loop reaches the same stage meanwhile, both do the same work and one may fail on a duplicate key; the next run completes it |
+| `reso aliases` | safe, but it works on the whole database: if the loop reaches `entities` or `aliases` meanwhile, run it again afterwards |
+| any stage with `--rebuild`, `parse --reparse` | **stop the loop first**: they delete whole tables and can hold the write lock for more than 60 s, which makes the loop's crawl fail (it waits 15 minutes and retries) and shows empty tables to the readers meanwhile |
+
+### Keep-current schedule
+
+Once January of the start year is done (the state file is past it), the loop never walks back again:
+
+| Check | Listings asked for | When (default) | Variables |
+|---|---|---|---|
+| recent | from the 1st of the previous month to yesterday | every 6 h, Monday to Friday, starting between 8 and 20 h: two per day | `RESO_KEEP_INTERVAL_HOURS`, `RESO_KEEP_DAYS` (`12345`), `RESO_KEEP_FROM_HOUR`, `RESO_KEEP_UNTIL_HOUR` |
+| late publication | the three months before the current one, to yesterday | every 7 days, in place of a recent check | `RESO_LATE_INTERVAL_DAYS`, `RESO_LATE_MONTHS` |
+
+One listing is one request, and each new resolution is one more. Per working day that is **about 90
+listing requests (62 to 122)**, plus 60 more on the day of the weekly check, plus the 50 to 80 documents
+published that day: some 6 minutes of crawling at 2.5 s. Nothing at weekends. (Before, the loop asked for
+141 listings every day.) Each check logs what it listed for the first time, by month and by
+office, for example `crawl new: 15 newly listed in 2026-10-01..2027-01-03 by month [2026-10=15] by office [/4700=15]`;
+that line is how to confirm that /1500 and /4700 publish late. If they publish later than three months, raise
+`RESO_LATE_MONTHS`.
+
+- The times of the last checks are files, so a restart does not repeat a check.
+- A block is handled as in the backfill: wait 2 hours (`RESO_BLOCK_SLEEP` can only make it longer), try again. The check stays due.
+- A check that ends with documents or listings missing is retried after 30 minutes, at most 3 times; the
+  rest is left to the next check, with a `WARNING` in the log. In the backfill a month with pending
+  documents is retried without limit, and one where only listings fail is left after 3 tries (`reso status`
+  keeps showing it as incomplete). When five listings in a row fail the site is down: the crawl stops asking
+  and the loop retries every 30 minutes, without giving the range up.
+- After an outage longer than the late window, delete `.backfill-next-month`: the loop walks all the
+  months again (listings only for what it already has).
+
+### Health and logs
+
+- `reso status` reads the database and the state files: no request, no write.
+- The container has a `healthcheck` on the heartbeat file: unhealthy after 3 hours without a beat
+  (`RESO_HEARTBEAT_MAX_AGE`, seconds). The loop beats before each stage and every 5 minutes while it sleeps, so the
+  longest normal silence is the crawl of a month (1 to 1.5 h), not the block sleep. Docker only
+  reports it (`docker ps`); nothing restarts the container for it.
+- `logs/backfill.log` rotates at 5 MB into `backfill.log.1` ... `.5` (`RESO_LOG_MAX_BYTES`, `RESO_LOG_KEEP`); follow it
+  with `tail -F`. Docker's own logs are capped at 3 files of 10 MB for each service.
 
 ## What is on spider1 today
 

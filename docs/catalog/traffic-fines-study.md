@@ -157,7 +157,11 @@ the owner.
 Measured on a snapshot with April to December 2026 (9,701 resolutions parsed, 11,229 listed).
 
 - **Volume**: 197 lists, 310,324 fine rows, all lists complete (`multas-v2`). 124 are `MULTAS CGM`
-  (111 from the División Tránsito, 13 from Movilidad) and 73 `MULTAS PATENTES`.
+  (111 from the División Tránsito, 13 from Movilidad) and 73 `MULTAS PATENTES`. Update 2027-01-01: of
+  1,020 lists (back to November 2023), `multas-v2` left 15 incomplete. In 11 the published page lost
+  characters and two rows came out as one; `multas-v3` splits the 2 where the second plate survived.
+  The other 4 had `SIN MATRICULA` rows, a space inside the article, repeated plate digits and a row number
+  cut short, all read now. 9 lists stay incomplete by one row each.
 - **Recognition**: a list is recognised by its table header (`Matrícula Artículo ...`). On every
   fetched resolution this agrees one to one with the index metadata (tema `MULTAS CGM` /
   `MULTAS PATENTES`, summary "cuya matrícula se detalla"): 197 and 197. No other resolution has a
