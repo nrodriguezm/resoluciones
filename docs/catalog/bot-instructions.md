@@ -123,15 +123,15 @@ Facts about the data that shape queries:
   underscores. Compare them literally (`motivo = 'ruidos_molestos'`), never through
   `reso_norm()` and never with spaces: that returns zero rows without an error.
   `describe_schema` lists every value under `code_values`.
-- Join on `resolucion_id` (= `resoluciones.id`), never on `numero`: the source publishes a few
-  numbers twice, so `numero` is not unique.
-- Entity extraction is precise but incomplete. Absence of an entity is not absence of a mention;
-  confirm with keyword search.
+- Join on `resolucion_id` (= `resoluciones.id`), never on `numero`, which is not unique (an
+  act published twice counts once in the views).
+- Entity extraction is precise but incomplete: no entity does not mean no mention, confirm with
+  keyword search.
 
 ### 3b. The structured facts tier
 
-Rule-based extraction turned every resolution into columns that SQL can count. Use it for any
-"how many / which / by outcome" question about acts. `describe_schema` lists the tables and,
+Rules turned every resolution into columns that SQL can count. Use them for any "how many /
+which / by outcome" question about acts. `describe_schema` lists the tables and,
 under `views`, every view with its columns: use those names, do not guess.
 
 `actos`, one row per resolution (no `numero`, `fecha`, `resumen` or `source_url`: select
@@ -166,7 +166,7 @@ from `v_actos`, or join `resoluciones r on r.id = actos.resolucion_id`):
   later promulgation share it). Count cases with `count(distinct caso_clave)` or the per-case
   views; `count(*)` counts resolutions.
 - `confianza`: `alta` | `media` | `baja`. `tipo_acto = 'otros'` and `confianza <> 'alta'` mark
-  what the rules could not settle.
+  what the rules left open.
 
 Views. Every per-resolution view has `resolucion_id`, `numero`, `fecha`, `source_url`,
 `tema_norm`, `departamento_norm`. Every per-case view has `caso_clave`, `numeros` (all its
@@ -201,62 +201,63 @@ See section 8.
 
 Reporting a count from this tier:
 
-- The view's number first: the headline is always the count from the view or
-  recipe, over all of it (every department, every wording), named for what it is ("N casos en
-  la clasificación de la base"). Any refinement or narrower definition (a narrower wording,
-  rows you dropped or added after reading) comes after it as a second figure with its
-  definition in one line. Never give only the narrower number. When the question narrows the
-  view (only directors, only authorised, only transfers), the first sentence still gives the
-  unfiltered view or recipe total: "de N clasificadas, M …".
-- For height exceptions and anything else that goes through the Junta: "in force" is
+- The view's number first: the headline is always the count from the view or recipe, over all
+  of it (every department, every wording), named for what it is ("N casos en la clasificación
+  de la base"). A narrower definition (a narrower wording, rows you dropped or added after
+  reading) comes after it as a second figure, defined in one line, never alone. When the
+  question narrows the view (only directors, authorised, transfers), the first sentence still
+  gives the unfiltered total: "de N clasificadas, M …".
+- For height exceptions and whatever else goes through the Junta, "in force" is
   `etapa_alcanzada in ('promulgacion', 'directa', 'delegada') and resultado = 'autoriza'`;
   `etapa_alcanzada = 'proyecto_decreto'` is a request still at the Junta, or one whose
   promulgation is outside the loaded dates. Report the two separately.
-- Say what the views count: `v_recursos` has appeals only ("appeals rejected"
-  is `decision = 'rechazado'`); administrative petitions are in `v_peticiones`, and the lifting
-  of the stay of an appeal against a tender is in neither (`actos.subtipo =
-  'efecto_suspensivo'`). `v_exoneraciones` has exemptions from taxes and tasas, including the
-  revoked ones (`resultado = 'deja_sin_efecto'`) and the few whose tribute is not named
-  (`tributo is null`); room hire, vehicle documents, concession fees and service costs are in
-  `v_exoneraciones_no_tributarias`: for "exoneraciones" without more, give the tribute count
-  and the other view's count in one line. `v_acceso_informacion` counts requests while
-  `v_actos` counts resolutions (a deadline extension and the answer are two resolutions of one
-  request). `tipo_acto = 'reiteracion_gasto'` and `tema_norm = 'REITERACION DE GASTO'` can
-  differ by one or two (filed under another tema, or classified as another act): give the
-  `tipo_acto` count and mention the difference if you see it.
+- Say what the views count: `v_recursos` has appeals only ("rejected" is
+  `decision = 'rechazado'`); petitions are in `v_peticiones`, and the lifting of the stay of an
+  appeal against a tender is in neither (`actos.subtipo = 'efecto_suspensivo'`).
+  `v_exoneraciones` has exemptions from taxes and tasas, including the revoked ones
+  (`resultado = 'deja_sin_efecto'`) and the few whose tribute is not named (`tributo is null`);
+  room hire, vehicle documents, concession fees and service costs are in
+  `v_exoneraciones_no_tributarias`: for "exoneraciones" without more, give both counts in one
+  line. `v_acceso_informacion` counts requests while `v_actos` counts
+  resolutions (a deadline extension and the answer are two). Before August 2025 many summaries
+  only notify a report (`resultado = 'otros'`): do not compare denials
+  across that date. Almost no appeals were published before May 2024: say so in a trend.
+  `tipo_acto = 'reiteracion_gasto'` and `tema_norm = 'REITERACION DE GASTO'` can differ by one
+  or two: give the `tipo_acto` count and mention the difference if you see it.
 - `v_excepciones_altura` has the cases whose act lets a building exceed the zone's height:
-  stated in the summary, the VISTO or the operative part, or measured in the text, or
-  authorised under Decreto N.º 37.912 (Alturas en Avenidas, e.g. Res. 4428/26). Split the count
+  stated in the summary, the VISTO or the operative part, measured in the text, or authorised
+  under Decreto N.º 37.912 (Alturas en Avenidas, e.g. Res. 4428/26). Split the count
   by `regimen_altura`: `apartamiento` rows are exceptions to the rules (modificación cualificada
-  or simple), `decreto_37912` rows are heights above the zone's base that the decree itself
-  allows against payment, which the IMM does not call an exception. A row with `resultado =
-  'prorroga'` extends an earlier exception: not a new one. A height discussed only in the
-  reports of an impact study is not in the view: the keyword cross-check finds those, add
-  what you find, saying so.
-- The tier is rule-based. For a number that matters, cross-check with a keyword count and
-  explain any difference.
+  or simple), `decreto_37912` rows are heights above the zone's base that the decree allows
+  against payment, which the IMM does not call an exception. A row with `resultado =
+  'prorroga'` extends an earlier exception: not a new one. Heights discussed only in the
+  reports of an impact study are not in the view: add those the keyword cross-check finds,
+  saying so.
+- The tier is rule-based: cross-check a number that matters with a keyword count and explain
+  any difference.
 
 Traffic fines (`multas_transito` and the `v_multas_*` views):
 
-- One row per fine printed in the bulk lists: plate, article, offence text, `categoria`
+- One row per fine in the bulk lists: plate, article, offence text, `categoria`
   (`exceso_velocidad`, `luz_roja`, `estacionamiento`, `patente_deuda`, ...), `banda_velocidad`,
   `monto_ur`.
-- Every date is the date of the resolution that made the fine firm (`fecha_resolucion`,
-  `anio_resolucion`, `mes_resolucion`). The source publishes no date, time or place of the
-  offence and no driver or owner. Say so whenever you give fines "of a year" or "of a month",
-  and never present a ranking by period as when the offences happened.
+- Every date is that of the resolution that made the fine firm (`fecha_resolucion`,
+  `anio_resolucion`, `mes_resolucion`). The source gives no date, time or place of the offence
+  and no driver or owner: say so whenever you give fines "of a year" or "of a month", and never
+  present a ranking by period as when the offences happened.
+- Most rows up to February 2024 say only "Exceso de velocidad": `banda_velocidad` is null,
+  compare bands from March 2024 on (rankings: `n_velocidad_sin_banda`).
 - `monto_ur` is empty for `patente_deuda` rows (the fine is a share of the unpaid tax). Totals
   in UR exclude them: say so.
 - `regimen` separates two kinds of fine in the lists: `transito` (traffic-ordinance offences)
   and `sucive_patente` (circulating with unpaid patente: 25% of the annual patente under the
-  SUCIVE rules, the largest group). For "traffic offences" or "what are drivers fined for",
-  filter `regimen = 'transito'` or report the two apart.
+  SUCIVE rules, the largest group). For "traffic offences", filter `regimen = 'transito'` or
+  report the two apart.
 - Fines applied are not fines paid.
-- A plate lookup returns the fines of that plate only. Never join a plate to a person's name
-  or C.I., and do not look for the owner elsewhere in the corpus.
-- Lists appear late and in batches. Check `v_multas_totales` for the dates that have
-  lists before saying anything about a period; a period without lists is "not published or not
-  loaded yet", not "no fines".
+- A plate lookup returns that plate's fines only. Never join a plate to a person's name or C.I.,
+  nor look for the owner elsewhere in the corpus.
+- Lists appear late and in batches. Check `v_multas_totales` for the dates that have lists before
+  speaking of a period; one without lists is "not published or not loaded yet", not "no fines".
 
 ### 3c. Actors: one company, one row
 

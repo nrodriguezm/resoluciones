@@ -325,6 +325,15 @@ older rule version.
   `accion` = clausura, "se levanta provisoriamente ..." is a levantamiento, and a ground the delegate
   glosses ("por el artículo 33 del TOCAF (Procedimiento)") is read wherever it stands in the text; an
   article cited as the basis of the purchase ("al amparo del artículo 33, literal D") is never a ground.
+- `actos.duplicado_de` (facts-v5): the source publishes some resolutions twice, same numero, date,
+  summary and text under another document id. The copy with the lowest id counts (`duplicado_de` null);
+  every view leaves the others out, so amounts add up once. A numero given to two different resolutions
+  is not a copy: both stay.
+- `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
+  operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
+  an exemption ("con el tope de UI 30.000 anuales") is a condition, not an amount: `monto` stays null.
+- In the case views `numero_promulgacion` is the latest promulgation of the case and `numero_proyecto` the
+  latest project that is not later than it, by date.
 - `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
   `anio = '2026'` both match.
 
@@ -416,6 +425,18 @@ uv run reso sql "select actor_ranking, sum(n_actos) n, sum(total) total from v_a
 per `tipo_acto`, `etapa`, `resultado`, `categoria`, `regimen` ...): compare them literally
 (`motivo = 'ruidos_molestos'`), not through `reso_norm()`.
 
+### How the source changes between periods
+
+A jump in a yearly series may be a change in how the Intendencia writes or publishes, not in what it
+does. The ones found in December 2023 - December 2026:
+
+| Subject | What changes | What to do |
+|---|---|---|
+| Traffic fines | Most rows approved up to February 2024 use the old article numbers (`1/103/2A`, `1/106`) and short wordings. They get the same `categoria` as the new ones. Speeding rows say only "Exceso de velocidad", without the range, so `banda_velocidad` is null | Compare categories freely, bands only from March 2024 on. `n_velocidad_sin_banda` in the rankings counts the rows without one |
+| Access to information | Until July 2025 a request that was not plainly granted often has the summary "Se notifica al/la interesado/a el informe ...". The outcome is then read in the body (reserved, confidential, not held: `no_accede`; granted except for a part: `parcial`). When the text does not say, it is `otros` | Do not chart denials across that date: the earlier ones are undercounted |
+| Appeals | Fewer than 5 a month are published before May 2024, and 13 to 95 a month after | Start a trend in May 2024 |
+| Summaries | The delegated offices write in sentences without a `TEMA -` label, with amounts as `$U 35.000,oo` in 2024 | Nothing: both are read |
+
 ### 12. Facts: what kinds of acts are there
 
 ```bash
@@ -463,7 +484,7 @@ approved. `monto_ur` is null for `patente_deuda` rows (25% of the annual patente
 `sucive_patente` (Art 7007, circulating with unpaid patente: a fine under the SUCIVE tax rules, 38%
 of the rows held on 2026-12-31). Filter `where regimen = 'transito'` for traffic offences proper.
 `categoria` is a closed vocabulary derived from the description; `banda_velocidad` is filled for
-speeding (`hasta_20`, `21_a_30`, `31_a_doble`, `doble_o_mas`). Plates are never joined to people.
+speeding (`hasta_20`, `21_a_30`, `31_a_doble`, `doble_o_mas`) when the row prints the range. Plates are never joined to people.
 `select * from multas_transito_docs where completo = 0` lists any document whose table was not
 parsed in full. `filas_reparadas` / `reparada = 1` is routine, not an error: the row had accented
 letters sent as UTF-8 bytes in a Latin-1 page and they were re-decoded (`mÃ¡ximas` -> `máximas`).

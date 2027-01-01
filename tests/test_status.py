@@ -59,7 +59,7 @@ def test_collect(data):
     assert left["2025-12"]["days_not_listed"] == 31 and len(left) == 14      # failed runs cover nothing
     assert s["pending"] == {"to_download": 1, "to_parse": 3}
     assert s["disk"]["limit_gb"] == 50 and s["disk"]["used_bytes"] > 0
-    assert s["versions"]["facts"]["code"].endswith("+multas-v3")
+    assert s["versions"]["facts"]["code"].endswith("+multas-v4")
     assert s["loop"]["healthy"] is False and s["loop"]["lock_held"] is False
 
 

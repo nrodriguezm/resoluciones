@@ -118,7 +118,7 @@ def test_closure_action_and_motive(resumen, resultando, subtipo, accion, motivo)
 def test_closure_wordings_of_v4_keep_type_and_outcome():
     # typed by the summary alone (no tema): a lifting with an adverb, and the verb swallowed by a false label
     lifted = classify("Se levanta provisoriamente la clausura dispuesta por Resolución Nº 9001/26 del local sito en Pasaje Ficticio 1234.")
-    assert (lifted.tipo_acto, lifted.accion, lifted.resultado, lifted.resolucion_origen) == ("clausura", "levantamiento", "otros", "9001/26")
+    assert (lifted.tipo_acto, lifted.accion, lifted.resultado, lifted.resolucion_origen) == ("clausura", "levantamiento", "deja_sin_efecto", "9001/26")
     closed = classify("Clausurar el establecimiento sito en Bvar. Ficticio 1246 y aplicar una multa de UR 10 a la empresa Ficticia SA.")
     assert (closed.tipo_acto, closed.accion, closed.resultado) == ("clausura", "clausura", "sanciona")
     valid = classify("Convalidar la clausura dispuesta por el Servicio por Resolución Nº 9003/26.", tema="CLAUSURAS")
@@ -126,7 +126,7 @@ def test_closure_wordings_of_v4_keep_type_and_outcome():
     # a lifting that is not about a closure keeps its outcome and gets no closure action
     other = classify("Se levanta provisoriamente la suspensión del permiso de feria otorgado a Ficticia SA.")
     assert other.tipo_acto != "clausura" and other.accion != "levantamiento"
-    assert ac.EXTRACTOR == "facts-v4"
+    assert ac.EXTRACTOR == "facts-v5"
 
 
 def test_closing_a_disciplinary_file_is_not_a_closure():
