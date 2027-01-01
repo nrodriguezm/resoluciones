@@ -93,7 +93,7 @@ About the data:
   several tema names). Always group and filter on the canonical `departamento_norm` and
   `tema_norm` (uppercase, no accents, near-duplicates merged: `tema_norm = 'REITERACION DE
   GASTO'` covers the three spellings). `reso_norm(text)` normalizes any other text the same
-  way. A tema is only where the act was filed: prefer `actos.tipo_acto` or the wording of
+  way. A tema is only where the act was filed: prefer `tipo_acto` or the wording of
   `resumen` when defining what to count.
 - One person or company is written in several ways: the actor layer (section 3c) merges them.
   In your own SQL group on `actor_id` / `actor_ranking`, never on `beneficiario_nombre`, `empresa`, `infractor` or
@@ -419,14 +419,14 @@ disciplinary or health-related files).
   - Of suppliers, beneficiaries or actors in general: the `(personas físicas)` row may go in, without
     a position, as one counted line ("y 205 proveedores que son personas físicas, con 556
     reiteraciones en total").
-  - Keep the query's order and skip no other row, including one named only "RUT ...". One company
+  - Keep the query's order and skip no other row, not even one named only "RUT ...". One company
     under two names takes one place: say so.
   By number:
   `select actor_ranking as quien, count(distinct actor_id) as actores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20`.
   "Por monto" / "más gasto" means `order by total desc`, one query per currency, never a list sorted
   by count:
   `select actor_ranking as quien, sum(n_actos) as n, sum(total) as total from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20`.
-  Companies with most observed spending, with what joins them to other sources (one query):
+  Companies with most observed spending, with what joins them to other sources (skip associations):
   `select nombre, rut, group_concat(distinct licitacion) as licitaciones, count(*) as n, sum(monto) as total, max(monto), numero, source_url from v_actos join actores using (actor_id) where tipo_acto = 'reiteracion_gasto' and moneda = 'UYU' and tipo in ('empresa', 'organizacion') and actores.posible_persona_fisica = 0 group by actor_id order by total desc limit 5`
   (`numero` and `source_url` are those of the largest act). Most fined companies: in
   `v_actor_resumen`, `sum(n_sanciones_aplicadas)` (or `total_...`) where `grupo = 'sanciones' and

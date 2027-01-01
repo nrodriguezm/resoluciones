@@ -131,6 +131,12 @@ def test_what_is_paid_is_a_percentage_of_the_appraisal(resuelve, pct, ui, exoner
     assert (u.a_pagar_pct, u.a_pagar_ui, u.exoneracion_pct) == (pct, ui, exoneracion)
 
 
+def test_the_appraisal_of_a_retorno_de_valorizacion_is_read():
+    u = classify(EXCEPCION, "Aplicación de retorno de valorización por la suma de U.I. 200.000, debiendo realizar el pago correspondiente del 15 % "
+                            "de la suma indicada, equivalente a U.I. 30.000.").urbanismo
+    assert u.precio_compensatorio == 200000
+
+
 def test_the_view_gives_the_net_amount_and_the_new_columns(conn):
     _insert(conn, [("4100/44", "2044-02-01", "2044-9999-98-000001", EXCEPCION, "RESUELVE: 1.- x")])
     job.run_facts(conn)

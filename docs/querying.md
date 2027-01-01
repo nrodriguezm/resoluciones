@@ -437,7 +437,8 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 `v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,
 `actor_ranking` (`actor_ranking` = the canonical name, or `(personas físicas)` for every natural
 person); `v_actos` ends with `actor_rut`. In every view `actor_rut` and `actor_rut_fuente` are null for a possible
-natural person (`posible_persona_fisica = 1`): filter those by `actor_id`. `entity_resolutions(rut = ...)` still finds them. Amounts are per `moneda` and are never added across currencies.
+natural person (`posible_persona_fisica = 1`): filter those by `actor_id`. `entity_resolutions(rut = ...)` finds them in the
+full database, and in the published copy only if their RUT was not masked. Amounts are per `moneda` and are never added across currencies.
 
 ```bash
 uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'
