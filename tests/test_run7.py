@@ -2,6 +2,7 @@
 the hand-reviewed names, RUT-only actors, applied fines and the counted plates. Every name, number, plate, RUT and
 address below is invented."""
 import csv
+import re
 
 import pytest
 
@@ -104,6 +105,61 @@ def test_an_exemption_only_asked_for_is_not_granted():
     acto = classify(EXCEPCION, "Autorízanse los apartamientos.",
                     visto="la solicitud de exonerar el pago del precio compensatorio en el padrón Nº 990002")
     assert acto.urbanismo.exoneracion_pct is None
+
+
+@pytest.mark.parametrize("resuelve, pct, ui, exoneracion", [
+    ("Establécese mayor aprovechamiento por la suma de U.I. 1.000.000 (un millón), debiendo los solicitantes realizar el pago "
+     "correspondiente del 10% de la suma indicada, equivalente a U.I. 100.000,5 (cien mil), por concepto de precio compensatorio.", 10, 100000.5, None),
+    ("Mayor aprovechamiento por la suma de U.I. 1.000.000, debiendo realizar el pago correspondiente al 15 % de la suma indicada, "
+     "equivalente a U.I. 150:000 por concepto de precio compensatorio.", 15, 150000, None),
+    # two concepts: the percentage of the first price, both amounts
+    ("Mayor aprovechamiento por la suma de U.I. 1.000.000, debiendo realizar el pago correspondiente del 10% de la suma indicada, equivalente "
+     "a U.I. 100.000. Retorno de valorización por la suma de U.I. 200.000, debiendo realizar el pago correspondiente del 15% de la suma "
+     "indicada, equivalente a U.I. 30.000.", 10, 130000, None),
+    ("Aplicación de retorno de valorización por la suma de U.I. 200.000 (doscientos mil), debiendo los solicitantes realizar el pago "
+     "correspondiente del 15 % de la suma indicada, equivalente a U.I. 30.000.", 15, 30000, None),
+    # the amount is not readable: computed
+    ("Mayor aprovechamiento por la suma de U.I. 1.000.000, debiendo realizar el pago correspondiente del 8% de la suma indicada.", 8, 80000, None),
+    ("Mayor aprovechamiento, debiendo los solicitantes realizar el pago de U.I. 84.000 (ochenta y cuatro mil), por concepto de precio compensatorio.",
+     None, 84000, None),
+    ("Mayor aprovechamiento por la suma de U.I. 1.000.000, debiendo realizar el pago correspondiente del 10% de la suma indicada, equivalente "
+     "a U.I. 100.000. ARTÍCULO 3. Facúltase a otorgar una reducción del precio compensatorio del 50%.", 10, 100000, 50),
+    ("Mayor aprovechamiento por la suma de U.I. 1.000.000. La multa es equivalente al 150 % del precio compensatorio.", None, None, None),
+])
+def test_what_is_paid_is_a_percentage_of_the_appraisal(resuelve, pct, ui, exoneracion):
+    u = classify(EXCEPCION, resuelve).urbanismo
+    assert (u.a_pagar_pct, u.a_pagar_ui, u.exoneracion_pct) == (pct, ui, exoneracion)
+
+
+def test_the_view_gives_the_net_amount_and_the_new_columns(conn):
+    _insert(conn, [("4100/44", "2044-02-01", "2044-9999-98-000001", EXCEPCION, "RESUELVE: 1.- x")])
+    job.run_facts(conn)
+    conn.execute("insert or replace into acto_urbanismo (resolucion_id, tipo_modificacion, precio_compensatorio, exoneracion_pct, a_pagar_pct, a_pagar_ui) "
+                 "values (1, 'otros', 1000000, 50, 10, 100000)")
+    assert tuple(conn.execute("select precio_compensatorio_ui, a_pagar_pct, a_pagar_ui from v_excepciones_urbanisticas").fetchone()) == (1000000, 10, 50000)
+    assert conn.execute("select resumen from v_casos").fetchone()[0] == EXCEPCION
+    assert [row[1] for row in conn.execute("pragma table_info(v_multas_por_matricula)")][-1] == "fecha"
+
+
+# ------------------------------------------------------------------ the outcome of a fine, in the operative part
+
+@pytest.mark.parametrize("resumen, resuelve, resultado", [
+    ("Aplicar al permiso de taxímetro matrícula Nº STX 0000, una multa de 35 UR por la cesión.", "1.- Aplicar al permiso, una multa de 35 UR.", "sanciona"),
+    ("Aplicar tres multas de UR 50 cada una a la empresa Hilados Ficticios SA.", "1.- Aplicar tres multas de UR 50 cada una.", "sanciona"),
+    ("Se aplica unta multa de UR 20 a la empresa Hilados Ficticios SA.", "1.- Aplicar una multa de UR 20.", "sanciona"),
+    ("Se deja sin efeto la Resolución No. 1/44/1200, por la cual se aplicó una multa de UR 20.", "1.- Dejar sin efecto la Resolución Nº 1/44/1200.", "deja_sin_efecto"),
+    ("MULTA. Se incorpora a la Resolución Nº 1/44 el domicilio.", "1.- Incorporar a la Resolución Nº 1/44, el domicilio.", "modifica"),
+    ("Se aplica una multa de UR 20 a la empresa Hilados Ficticios SA.", "1.- Dejar sin efecto otra cosa.", "sanciona"),      # the summary rules
+])
+def test_outcome_of_a_fine(resumen, resuelve, resultado):
+    acto = classify(resumen, resuelve, numero="10/44/1500")
+    assert (acto.tipo_acto, acto.resultado) == ("multa", resultado)
+
+
+def test_a_draft_fine_is_not_an_applied_one():
+    acto = classify("MULTA - SE REMITE A LA JUNTA DEPARTAMENTAL UN PROYECTO DE DECRETO PARA APLICAR A LA EMPRESA HILADOS FICTICIOS SA UNA MULTA DE UR 100.",
+                    "Remitir el proyecto: Facúltase a aplicar una multa de UR 100.")
+    assert acto.etapa == "proyecto_decreto" and acto.resultado != "sanciona"
 
 
 # ------------------------------------------------------------------ expropriations
@@ -266,7 +322,8 @@ def test_the_shipped_list():
     assert lines and len({v for _, v in lines}) == len(lines)
     assert all(rr.rut_valido(c) for c, _ in lines)                   # a RUT, so nobody has to guess the canonical name
     with open(path, encoding="utf-8") as handle:
-        assert not any(" Y " in row["variante"] or " - " in row["variante"] for row in csv.DictReader(handle))      # no consortium
+        names = [re.sub(r"CONSTRUC\w+ Y MONTE?AJES", "", row["variante"]) for row in csv.DictReader(handle)]      # a trade, not two parties
+    assert not any(" Y " in name or " - " in name or "CONSORCIO" in name for name in names)
 
 
 def test_an_actor_known_only_by_rut_shows_the_name_of_the_register(actores):
@@ -276,6 +333,46 @@ def test_an_actor_known_only_by_rut_shows_the_name_of_the_register(actores):
     aliases_job.run_aliases(actores)
     row = _actor(actores, 17)
     assert (row["nombre"], row["tipo"], row["name_entity"]) == ("MINISTERIO DE BORDADO", "organismo_publico", None)
+
+
+COOP_CORTADA, COOP = 21, 22
+
+
+def _cooperativa(c, nombre="COOPERATIVA DE TRABAJO", printed=False):
+    """An appeal of a cooperative, whose name the summary cuts, with one RUT in its text, and the register's name of it."""
+    c.executemany("insert into entities (id, tipo, valor_norm, nombre) values (?, 'organizacion', ?, ?)",
+                  [(COOP_CORTADA, nombre, nombre.title()), (COOP, "COOPERATIVA BORDADO FICTICIO", "Cooperativa Bordado Ficticio")])
+    c.executemany("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) values (?, ?, '', ?, 't')",
+                  [(7, COOP_CORTADA, "inscripta en el RUT" if printed else "recurso de la cooperativa"), (6, COOP, "la Cooperativa Bordado Ficticio")])
+    c.execute("insert into actos (resolucion_id, organo_emisor, tipo_acto, etapa, resultado, beneficiario_entity_id, caso_clave, confianza, "
+              "reglas, extractor) values (7, '1500', 'recurso', 'directa', 'no_hace_lugar', ?, 'EXP:7', 'alta', 't', 't')", (COOP_CORTADA,))
+    c.commit()
+    settings.RUT_REGISTER_PATH.write_text(
+        f'rut,nombre,estado,nombre_norm\n{R_SOLO},"COOPERATIVA BORDADO FICTICIO",ACTIVO,X\n', encoding="utf-8")
+    return aliases_job.run_aliases(c)
+
+
+def test_a_cut_name_does_not_keep_the_rut_that_the_register_gives_to_another_actor(actores):
+    m = _cooperativa(actores)
+    assert (_actor(actores, COOP)["rut"], _actor(actores, COOP_CORTADA)["rut"]) == (R_SOLO, None)
+    assert _actor(actores, 17)["actor_id"] == _actor(actores, COOP)["actor_id"]                  # the number follows
+    assert m["actores_detalle"]["rut_unico_cedido"] == 1
+    assert [tuple(r) for r in actores.execute("select actor_id, motivo, rut_registro, otro_actor_id from rut_revision")] == [
+        (COOP_CORTADA, "rut_de_otro_actor", R_SOLO, COOP)]
+    assert aliases_job.run_aliases(actores)["actores_written"] == 0
+
+
+def test_a_rut_printed_next_to_the_name_is_not_taken_away(actores):
+    _cooperativa(actores, printed=True)
+    assert (_actor(actores, COOP)["rut"], _actor(actores, COOP_CORTADA)["rut"]) == (None, R_SOLO)
+    assert actores.execute("select count(*) from rut_revision where motivo = 'rut_de_otro_actor'").fetchone()[0] == 1
+
+
+def test_a_trade_name_of_the_list_joins_the_actor_that_got_its_rut(actores):
+    _manual(f"{R_SOLO},BORDADITOS,the trade name of the cooperative")
+    _cooperativa(actores, nombre="BORDADITOS")
+    assert _actor(actores, COOP_CORTADA)["actor_id"] == _actor(actores, COOP)["actor_id"] and _actor(actores, COOP)["rut"] == R_SOLO
+    assert not actores.execute("select 1 from rut_revision where motivo = 'rut_de_otro_actor'").fetchone()
 
 
 # ------------------------------------------------------------------ rankings: no person's RUT, applied fines apart
@@ -314,6 +411,21 @@ def test_the_persons_line_has_no_rut_and_drafts_are_not_applied_fines(actores):
         assert not c.execute(f"select 1 from {view} where posible_persona_fisica = 1 and actor_rut_fuente is not null").fetchone()
         columns = [r[1] for r in c.execute(f"pragma table_info({view})")]
         assert columns[-2:] == ["n_sanciones_aplicadas", "total_sanciones_aplicadas"]
+    # the views by act neither: the act is there, without the number
+    c.execute("update actos set licitacion = 'P990001' where resolucion_id in (3, 4)")
+    c.execute("update actos set tipo_acto = 'designacion' where resolucion_id = 5")
+    c.execute("insert into acto_partes (resolucion_id, entity_id, rol, fuente) values (5, 4, 'funcionario', 't')")
+    c.commit()
+    persona = _actor(c, 4)["actor_id"]
+    for view in ("v_actos", "v_actor_actos", "v_actor_actos_personal"):
+        assert c.execute(f"select count(*) from {view} where actor_id = ?", (persona,)).fetchone()[0] == 1, view
+        rows = c.execute(f"select * from {view} where posible_persona_fisica = 1").fetchall()
+        assert rows and all(r["actor_rut"] is None for r in rows), view
+        if view != "v_actos":
+            assert all(r[k] is None for r in rows for k in ("actor_rut_fuente", "actor_rut_estado", "actor_rut_nombre")), view
+            assert [r[1] for r in c.execute(f"pragma table_info({view})")][-1] == "licitacion"
+    assert c.execute("select count(*) from v_actos where actor_rut = ?", (R_HILOS,)).fetchone()[0] >= 3
+    assert {r[0] for r in c.execute("select licitacion from v_actor_actos where licitacion is not null")} == {"P990001"}
 
 
 def test_the_summary_of_an_actor_tells_the_applied_fines(actores):

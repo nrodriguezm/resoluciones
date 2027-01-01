@@ -136,10 +136,22 @@ def mask_numbers(text: str, known: frozenset, short: frozenset = frozenset()) ->
 _CANDIDATE = re.compile(r"\d(?:[.,:\s-]{0,3}\d){4}")
 
 
-def sanitize(text: str, known: frozenset, short: frozenset = frozenset()) -> str:
-    """Masking of the sanitized copy. `short`: the C.I. numbers of 6 digits of the resolution the text belongs to."""
+_RUT_FORMS = (re.compile(r"(?<!\d)\d{12}(?!\d)"), re.compile(r"(?<!\d)\d(?:[ .-]?\d){11}(?!\d)"))
+
+
+def mask_ruts(text: str, ruts: frozenset) -> str:
+    """Mask the 12-digit RUTs that are in `ruts`, with or without separators. The others stay: companies are public."""
+    for pattern in _RUT_FORMS if ruts else ():
+        text = pattern.sub(lambda m: MASK if re.sub(r"\D", "", m.group()) in ruts else m.group(), text)
+    return text
+
+
+def sanitize(text: str, known: frozenset, short: frozenset = frozenset(), ruts: frozenset = frozenset()) -> str:
+    """Masking of the sanitized copy. `short`: the C.I. numbers of 6 digits of the resolution the text belongs to.
+    `ruts`: the RUTs of natural persons (publish.ruts_de_personas)."""
     if not _CANDIDATE.search(text):
         return text
+    text = mask_ruts(text, ruts)
     return mask_ci(mask_numbers(text, known, short))
 
 

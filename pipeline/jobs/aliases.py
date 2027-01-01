@@ -597,6 +597,8 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
     asignado: dict[int, str] = {}                       # group root -> RUT taken from the register
     dudas: list[tuple[int, str, str, int | None]] = []  # (root, motivo, RUT of the register, root of another actor)
     if registro:
+        # Groups with a RUT printed next to one of their names. Every other claim is the single RUT of an act: weaker.
+        impresos = {find(root) for root in ruts if rut_method[root] == "rut"}
         duenos: dict[str, list[int]] = defaultdict(list)
         for root, counter in final_ruts.items():
             if rut := _rut_de(counter):
@@ -614,10 +616,20 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
             dudas.extend((root, "varios_rut", rut, None) for rut in sorted(seguros))
             dudas.extend((root, motivo, rut, None) for rut, motivo in sorted(dudosos.items()))
         for rut, roots in sorted(por_nombre.items()):
-            dueno = sorted(duenos.get(rut, []))
+            oficial = registro.por_rut[rut][0]
+            dueno = []
+            for root in sorted(duenos.get(rut, [])):
+                if root in impresos or any(rr.compatible(n, oficial, e) for n, e in zip(
+                        org_names(groups[root]), escritos(groups[root]))):
+                    dueno.append(root)
+                    continue
+                # A cut name ('Cooperativa de Trabajo') took the single RUT of an act that the register gives to another
+                # actor of this database, by its exact name: that one keeps it.
+                del final_ruts[root]
+                stats["rut_unico_cedido"] += 1
+                dudas.append((root, "rut_de_otro_actor", rut, roots[0]))
             names = org_names(groups[dueno[0]]) if dueno else []
             escrito = escritos(groups[dueno[0]]) if dueno else []
-            oficial = registro.por_rut[rut][0]
             if dueno and (len(dueno) > 1 or es_persona(groups[dueno[0]]) or any(act.is_public_body(n) for n in names)
                           or any(rr.apellido_sa(n) for n in escrito)
                           or not all(rr.compatible(n, oficial, e) for n, e in zip(names, escrito))):
@@ -763,6 +775,8 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
                 rr.parecido(n, oficial) for n in [*names, actor["nombre"]]):
             revisar(actor, "otro_nombre", rut, None)
     for root, motivo, rut, otro in dudas:
+        if otro is not None and find(root) == find(otro):        # joined afterwards by the hand-reviewed list
+            continue
         revisar(actores[find(root)], motivo, None, rut, None if otro is None else find(otro))
     by_tipo = Counter(actor["tipo"] for actor in actores.values())
     out_stats = {

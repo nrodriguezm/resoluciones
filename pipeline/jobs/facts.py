@@ -27,6 +27,8 @@ _VIEW_RE = re.compile(r"create view if not exists (\w+)", re.I)
 # Columns added to this tier's tables after their first release (additive; facts.sql has them for a new file).
 _ADDED_COLUMNS = [
     ("acto_urbanismo", "regimen_altura", "text"),
+    ("acto_urbanismo", "a_pagar_pct", "real"),
+    ("acto_urbanismo", "a_pagar_ui", "real"),
     ("multas_transito", "regimen", "text"),
     ("multas_transito", "dudosa", "integer not null default 0"),
     ("actos", "accion", "text"),
@@ -115,10 +117,11 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     if u is not None:
         conn.execute(
             "insert into acto_urbanismo (resolucion_id, tipo_modificacion, altura_reglamentaria_m, altura_propuesta_m, "
-            "niveles, supera_altura, padrones, precio_compensatorio, exoneracion_pct, notes, regimen_altura) "
-            "values (?,?,?,?,?,?,?,?,?,?,?)",
+            "niveles, supera_altura, padrones, precio_compensatorio, exoneracion_pct, notes, regimen_altura, "
+            "a_pagar_pct, a_pagar_ui) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rid, u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
-             int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura),
+             int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
+             u.a_pagar_pct, u.a_pagar_ui),
         )
     e = acto.expropiacion
     if e is not None:

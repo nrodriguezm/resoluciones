@@ -629,6 +629,11 @@ def test_get_resolucion(dbfile):
     assert r["texto_truncated"] is True and r["texto_chars"] == len(LONG_BODY) and len(r["texto"]) < 400
     assert "_meta" not in ok(call_tool("get_resolucion", {"numero_or_id": "203/41"}))["entities"]
     err(call_tool("get_resolucion", {"numero_or_id": "9999/99"}), "not_found")
+    c = sqlite3.connect(dbfile)
+    c.execute("update resoluciones set numero = '0201/41' where numero = '201/41'")
+    c.commit()
+    c.close()
+    assert ok(call_tool("get_resolucion", {"numero_or_id": "201/41"}))["numero"] == "0201/41"
 
 
 def test_entity_tools(dbfile):
