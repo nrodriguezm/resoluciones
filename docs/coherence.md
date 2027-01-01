@@ -6,9 +6,9 @@ two databases are separate; what lets a question cross them is the RUT and the r
 ## The key
 
 - A RUT is **text of 12 digits**, no dots or spaces, leading zeros kept. Never a number.
-- The last digit is a check digit: module 11 over the first 11 with the weights 4 3 2 9 8 7 6 5 4 3 2.
-  A RUT that fails it is a typo of its source. It is flagged (`actores.rut_valido = 0`), not corrected
-  and not deleted, and it joins with nothing.
+- The last digit is a check digit: module 11 over the first 11 with the weights 4 3 2 9 8 7 6 5 4 3 2. A
+  RUT that fails it, or that has no office (`00`) or no sequence, is a typo of its source. It is flagged
+  (`actores.rut_valido = 0`), not corrected and not deleted.
 - C.I. numbers are never exchanged. Natural persons are out of scope, sole proprietors included.
 - Two amounts of the two databases are never added: one purchase can be in both.
 
@@ -23,7 +23,7 @@ organizations only. The sister project writes it; `reso aliases` reads it from `
 - A file with a bad header, or with less than half of the rows loaded before, is rejected and the
   previous rows stay (`registro_error` in `pipeline_runs.metrics`).
 - Rows whose name does not say it is an organization are skipped on load, whatever the file promises:
-  the first export had 107,459 rows, and 68,947 of them were left out, nearly all names of individuals.
+  the first export had 107,458 rows, and 69,033 of them were left out, nearly all names of individuals.
 - `nombre_norm` of the file is not used. Each project normalizes with its own code.
 
 ## Normalization of a name
@@ -48,7 +48,9 @@ An actor gets a RUT from the register when all of this holds:
 
 If another actor already has that RUT from the texts, the two become one actor when every name of
 that actor is compatible with the official name: equal, its acronym, or with a distinctive word in common
-(`COOPERATIVA` or `CONSTRUCCIONES` are not distinctive). If not, they stay apart.
+(`COOPERATIVA` or `CONSTRUCCIONES` are not distinctive). Joint names must be equal. An actor that is a
+public body or a possible natural person never takes part. If the names are not compatible, the actors
+stay apart.
 
 A joint name (`A Y B SA`, `CONSORCIO A - B`) has no special treatment because names are compared whole: it
 matches only if the consortium itself is registered, never one of its members.

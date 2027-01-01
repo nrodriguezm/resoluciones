@@ -585,9 +585,11 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
             dudas.extend((root, "varios_rut", rut, None) for rut in sorted(seguros))
             dudas.extend((root, motivo, rut, None) for rut, motivo in sorted(dudosos.items()))
         for rut, roots in sorted(por_nombre.items()):
-            dueno = duenos.get(rut, [])
-            if dueno and (len(dueno) > 1 or es_persona(groups[dueno[0]]) or not all(
-                    rr.nombres_compatibles([name], registro.por_rut[rut][0]) for name in org_names(groups[dueno[0]]))):
+            dueno = sorted(duenos.get(rut, []))
+            names = org_names(groups[dueno[0]]) if dueno else []
+            oficial = registro.por_rut[rut][0]
+            if dueno and (len(dueno) > 1 or es_persona(groups[dueno[0]]) or any(act.is_public_body(n) for n in names)
+                          or not all(rr.compatible(n, oficial) for n in names)):
                 dudas.extend((root, "rut_de_otro_actor", rut, dueno[0]) for root in roots)
                 continue
             for root in [*dueno, *roots][1:]:
@@ -681,8 +683,8 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
         elif seguros and rut not in seguros:
             for sugerido in seguros:
                 revisar(actor, "otro_rut", rut, sugerido)
-        elif names and oficial and not actor["posible_persona_fisica"] and not rr.nombres_compatibles(
-                [*names, actor["nombre"]], oficial):
+        elif names and oficial and not actor["posible_persona_fisica"] and not any(
+                rr.parecido(n, oficial) for n in [*names, actor["nombre"]]):
             revisar(actor, "otro_nombre", rut, None)
     for root, motivo, rut, otro in dudas:
         revisar(actores[find(root)], motivo, None, rut, None if otro is None else find(otro))

@@ -15,6 +15,7 @@ nombre_norm is computed here (transforms/registro_rut.palabras); the column of t
 from __future__ import annotations
 
 import csv
+import os
 from pathlib import Path
 
 from pipeline.config import settings
@@ -48,7 +49,7 @@ def load_register(conn, path: Path | None = None) -> dict:
     path = Path(path or settings.RUT_REGISTER_PATH)
     current = {row[0]: tuple(row)[1:] for row in conn.execute("select rut, nombre, estado, nombre_norm from rut_registro")}
     stats: dict = {}
-    if path.is_file():
+    if os.path.lexists(path):        # a broken link or a folder is an error, not 'no file'
         try:
             wanted, stats = read_register(path)
         except (ValueError, OSError, csv.Error) as exc:

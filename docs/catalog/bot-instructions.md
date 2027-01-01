@@ -265,9 +265,9 @@ organization (`organizacion`) or a natural person (`persona_fisica`). Every spel
 name and its RUT give one `actor_id`; `actores.nombre` is the canonical name.
 
 - All about one party: `entity_resolutions(rut='216605180015')` or
-  `entity_resolutions(name='Giberol SA')`. It returns the resolutions mentioning it and
+  `entity_resolutions(name='Giberol SA')`. Returns the resolutions mentioning it and
   `actor`: name, tipo, rut, `resumen` (one row per `grupo`, `rol` and `moneda` with `n_actos`,
-  `total`, first and last date), `por_anio` and `actos` (with numero, fecha, monto,
+  `total`, first/last date), `por_anio` and `actos` (with numero, fecha, monto,
   `source_url`). `find_entities` rows have `actor_id`, `actor_nombre`, `actor_tipo`, `rut`.
 - `grupo`: `compras` (awards, direct purchases, extensions), `pagos` (payments, including
   `subtipo = 'convalidacion'`), `gasto_observado` (reiterations), `sanciones` (administrative
@@ -281,10 +281,10 @@ name and its RUT give one `actor_id`; `actores.nombre` is the canonical name.
 - Money: `total` is per `moneda` (UYU, USD, EUR, UR, UI): report each currency apart. One
   purchase is resolved several times (award, extension, payment, reiteration): never add
   `compras`, `pagos` and `gasto_observado` together as "what the company received".
-- Limits to state: links are rule-based. An act counts for an actor only when its summary
+- Limits to state: links are rule-based. An act counts for an actor only if its summary
   names it or gives its RUT; `actor_id is null` in `v_actos` means no linked party (say how
-  many a ranking leaves out). A consortium is its own actor. About half the organizations have
-  a RUT; if `rut_fuente = 'registro'`, say it comes from the national supplier register, not
+  many a ranking leaves out). A consortium is its own actor. About half the organizations
+  have a RUT; if `rut_fuente = 'registro'`, say it is from the national supplier register, not
   a resolution. Plate fines are never linked to actors.
 
 ### 4. Counting honestly

@@ -18,7 +18,7 @@ from pipeline.transforms import registro_rut as rr
 
 def rut(n: int, serie: str = "21") -> str:
     """The n-th invented RUT of a series, with its check digit."""
-    for base in range(n * 100, n * 100 + 100):
+    for base in range(n * 100_000, n * 100_000 + 100):
         for digit in "0123456789":
             if rr.rut_valido(candidate := f"{serie}{base:09d}{digit}"):
                 return candidate
@@ -32,7 +32,8 @@ def test_check_digit():
     assert not rr.rut_valido("211763350019") and not rr.rut_valido("217163350018")
     assert not any(rr.rut_valido(bad) for bad in (None, "", "21176335001", "2117633500180", "21176335001X", "٢١١٧٦٣٣٥٠٠١٨"))
     # a remainder that has no check digit (10) is never valid
-    assert any(not any(rr.rut_valido(f"21{n:09d}{d}") for d in "0123456789") for n in range(30))
+    assert any(not any(rr.rut_valido(f"21{n:09d}{d}") for d in "0123456789") for n in range(5_000_000, 5_000_030))
+    assert not any(rr.rut_valido(placeholder) for placeholder in ("000000000000", "210000000000", "990000000011"))
 
 
 @pytest.mark.parametrize("a, b", [
@@ -88,11 +89,35 @@ def test_only_safe_matches():
     assert registro.buscar("KARAMBOLA") == (None, None)                               # one word, no legal form
 
 
-def test_compatible_names():
-    assert rr.nombres_compatibles(["TALLER QUIMERA"], "BORDADOS QUIMERA SRL")
-    assert rr.nombres_compatibles(["BQF SA"], "BORDADOS QUIMERA FICTICIA SRL")
-    assert not rr.nombres_compatibles(["COOPERATIVA DE BORDADORAS"], "COOPERATIVA DE TEJEDORES")
-    assert not rr.nombres_compatibles(["CONSTRUCCIONES QUIMERA SA"], "CONSTRUCCIONES FICTICIAS SA")
+@pytest.mark.parametrize("nombre, oficial, esperado", [
+    ("TALLER QUIMERA", "BORDADOS QUIMERA SRL", True),
+    ("BQF SA", "BORDADOS QUIMERA FICTICIA SRL", True),                       # its acronym
+    ("HILOS Y AGUJAS SA", "HILOS & AGUJAS S.A.", True),
+    ("COOPERATIVA DE BORDADORAS", "COOPERATIVA DE TEJEDORES", False),
+    ("CONSTRUCCION ALFA SA", "CONSTRUCCIONES BETA SRL", False),
+    ("INGENIEROS ALFA SA", "INGENIEROS BETA SA", False),
+    ("BQ SA", "BORDADOS QUIMERA FICTICIA SRL", False),                       # two letters are no evidence
+    ("CONSORCIO HILADOS FICTICIOS Y TELAS SUELTAS", "HILADOS FICTICIOS SA", False),
+    ("HILADOS FICTICIOS SA", "HILADOS FICTICIOS S A Y TELAS SUELTAS S A", False),
+    ("HILADOS Y TELAS SA", "HILADOS Y LANAS SA", False),
+])
+def test_compatible_names(nombre, oficial, esperado):
+    assert rr.compatible(nombre, oficial) is esperado
+
+
+def test_reported_as_another_name_only_when_nothing_is_shared():
+    assert rr.parecido("HILADOS FICTICIOS SA", "HILADOS FICTICIOS S A Y TELAS SUELTAS S A")
+    assert not rr.parecido("HILADOS FICTICIOS SA", "TELAS SUELTAS S A")
+    assert not rr.parecido("COOPERATIVA DE BORDADORAS", "COOPERATIVA DE TEJEDORES")
+
+
+@pytest.mark.parametrize("nombre, esperado", [
+    ("HILADOS FICTICIOS S.A.", True), ("CLUB DE BORDADO", True), ("QUIMERA INC (SUCURSAL)", True),
+    ("FULANO INEXISTENTE", False), ("MENGANA S. A. FICTICIO", False), ("FICTICIO MENGANA S", False),
+    ("SOCIEDAD DE HECHO FULANO INEXISTENTE Y MENGANA FICTICIO", False), ("KARAMBOLA", False), ("", False),
+])
+def test_only_names_that_say_they_are_organizations(nombre, esperado):
+    assert rr.es_organizacion(nombre) is esperado
 
 
 # ------------------------------------------------------------------ the job
@@ -271,3 +296,115 @@ def test_a_database_without_the_new_columns_still_answers(conn):
         conn.execute(f"alter table actores drop column {column}")
     assert q.actors_by_rut(conn, R_QUIMERA)[0]["rut"] == R_QUIMERA
     assert q.find_entities(conn, "bordados quimera")[0]["rut"]
+
+
+def add(c, entity_id, nombre, numero=None, resolucion=16):
+    """One more organization, with a RUT printed next to it when `numero` is given."""
+    c.execute("insert into entities (id, tipo, valor_norm, nombre) values (?, 'organizacion', ?, ?)", (entity_id, nombre, nombre))
+    mentions = [(resolucion, entity_id, "proveedor", nombre)]
+    if numero:
+        c.execute("insert or ignore into entities (tipo, valor_norm, nombre) values ('rut', ?, ?)", (numero, numero))
+        rut_id = c.execute("select id from entities where tipo = 'rut' and valor_norm = ?", (numero,)).fetchone()[0]
+        mentions.append((resolucion, rut_id, "", nombre))
+    c.executemany("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) "
+                  "values (?, ?, ?, ?, 't')", mentions)
+    c.commit()
+
+
+@pytest.mark.parametrize("dueno, persona", [
+    ("CONSORCIO ZAFIRO LARGO Y LANAS SA", 0),          # a consortium printed with the number of a member
+    ("DIRECCION NACIONAL DE ZAFIRO", 0),               # a public body
+    ("ZAFIRO PERENGANO", 1),                           # a possible natural person
+])
+def test_an_actor_that_may_not_be_the_company_is_not_merged(conn, dueno, persona):
+    add(conn, 49, "ZAFIRO LARGO SA", resolucion=17)
+    add(conn, 50, dueno, rut(60))
+    write_csv(settings.RUT_REGISTER_PATH, [*CSV, (rut(60), "ZAFIRO LARGO S.A.", "ACTIVO")])
+    aliases_job.run_aliases(conn)
+    a = actors(conn)
+    assert a[50]["rut"] == rut(60) and a[50]["posible_persona_fisica"] == persona
+    assert a[49]["actor_id"] != a[50]["actor_id"] and a[49]["rut"] is None
+    assert conn.execute("select motivo, otro_actor_id from rut_revision where actor_id = 49").fetchone()[:] == ("rut_de_otro_actor", 50)
+
+
+def test_every_name_of_the_other_actor_must_be_compatible(conn):
+    add(conn, 50, "HILADOS DEL SUR SA", R_HILADOS, 16)
+    add(conn, 51, "UNIDAD INVENTADA", R_HILADOS, 17)           # the texts already put both under one RUT
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    a = actors(conn)
+    assert a[50]["actor_id"] == a[51]["actor_id"] != a[1]["actor_id"]
+
+
+def test_near_misses_are_listed_and_not_used(conn):
+    add(conn, 50, "AGUJAS LARGAS SRL", resolucion=16)
+    add(conn, 51, "CLUB DE BORDADO", resolucion=17)
+    conn.execute("insert into entities (id, tipo, valor_norm, nombre) values (52, 'organizacion', 'LANA PURA', 'x'), "
+                 "(53, 'organizacion', 'LANA PURA SA', 'x')")       # one actor ('sufijo'), two registered names
+    conn.commit()
+    write_csv(settings.RUT_REGISTER_PATH, [
+        *CSV, (rut(60), "AGUJAS LARGAS LTDA", None), (rut(61, "15"), "CLUB DE BORDADO", None),
+        (rut(62), "LANA PURA S A", None), (rut(63), "RED LANA PURA", None)])
+    aliases_job.run_aliases(conn)
+    a = actors(conn)
+    assert a[50]["rut"] is None and a[51]["rut"] is None and a[52]["rut"] == a[53]["rut"] == rut(62)
+    assert {tuple(row) for row in conn.execute("select actor_id, motivo, rut_registro from rut_revision where actor_id in (50, 51)")} == {
+        (50, "otra_forma_legal", rut(60)), (51, "otro_departamento", rut(61, "15"))}
+    registro = rr.Registro([(rut(62), "LANA PURA S A", None), (rut(63), "LANAS PURAS S A", None)])
+    assert registro.candidatos(["LANA PURA SA", "LANAS PURAS SA"])[0] == {rut(62), rut(63)}       # -> varios_rut
+
+
+def test_natural_persons_get_nothing_from_the_register(conn):
+    add(conn, 50, "PERENGANO APARENTE", R_TELAS)
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    a = actors(conn)[50]
+    assert a["posible_persona_fisica"] == 1 and (a["rut_fuente"], a["rut_valido"]) == ("texto", 1)
+    assert a["rut_nombre"] is None and a["rut_estado"] is None
+    conn.execute("update entities set valor_norm = ? where tipo = 'rut' and valor_norm = ?", (rut(70)[:-1] + "x", R_TELAS))
+    conn.execute("update entities set valor_norm = '210000000000' where valor_norm like '%x'")
+    conn.commit()
+    aliases_job.run_aliases(conn)
+    assert conn.execute("select nombre from rut_revision where actor_id = 50").fetchone()[0] == "(personas físicas)"
+
+
+def test_a_link_to_nowhere_is_not_an_absent_file(conn, tmp_path):
+    write_csv(settings.RUT_REGISTER_PATH)
+    registro_job.load_register(conn)
+    settings.RUT_REGISTER_PATH.unlink()
+    settings.RUT_REGISTER_PATH.symlink_to(tmp_path / "gone.csv")
+    m = registro_job.load_register(conn)
+    assert m["registro_error"] and m["registro_filas"] == conn.execute("select count(*) from rut_registro").fetchone()[0] > 0
+
+
+def test_an_existing_database_is_upgraded_in_place(conn):
+    aliases_job.run_aliases(conn)
+    before = [tuple(row) for row in conn.execute("select actor_id, nombre, rut from actores order by 1")]
+    for view in ("v_actor_resumen_anual", "v_actor_resumen", "v_actor_actos_personal", "v_actor_actos"):
+        conn.execute(f"drop view {view}")
+    for column in q.RUT_COLUMNS:
+        conn.execute(f"alter table actores drop column {column}")
+    conn.execute("drop table rut_registro")
+    conn.execute("drop table rut_revision")
+    conn.commit()
+    c = db.connect()
+    try:
+        assert [row[1] for row in c.execute("pragma table_info(actores)")][-4:] == list(q.RUT_COLUMNS)
+        assert q.actors_by_rut(c, R_QUIMERA)[0]["rut"] == R_QUIMERA             # migrated, `reso aliases` not run yet
+        aliases_job.run_aliases(c)
+        assert [tuple(row) for row in c.execute("select actor_id, nombre, rut from actores order by 1")] == before
+    finally:
+        c.close()
+
+
+def test_the_web_page_says_when_no_resolution_prints_the_rut(conn):
+    from fastapi.testclient import TestClient
+
+    from pipeline.web import app as web
+
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    facts_job.link_partes(conn)
+    client = TestClient(web.create_app())
+    assert "según el registro de proveedores" in client.get("/entidad/1").text
+    assert "según el registro de proveedores" not in client.get("/entidad/3").text

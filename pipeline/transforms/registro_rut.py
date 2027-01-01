@@ -30,8 +30,9 @@ _WEIGHTS = (4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)
 
 
 def rut_valido(rut: str | None) -> bool:
-    """12 digits, the last one being the check digit of the first 11 (module 11)."""
-    if not rut or len(rut) != 12 or not (rut.isascii() and rut.isdigit()):
+    """12 digits, the last one being the check digit of the first 11 (module 11). A number without an
+    office (00) or without a sequence (000000) is a placeholder, whatever its check digit."""
+    if not rut or len(rut) != 12 or not (rut.isascii() and rut.isdigit()) or rut[:2] == "00" or rut[2:8] == "000000":
         return False
     digit = -sum(w * int(d) for w, d in zip(_WEIGHTS, rut)) % 11
     return digit == int(rut[11])           # a remainder of 10 has no check digit: never equal
@@ -58,11 +59,14 @@ MIN_SIN_FORMA = 8       # ... and in one without it, which also needs two words 
 # First digits of a RUT: the office of the DGI that gave it. 21 and 22 are Montevideo and the new national
 # series. A same-named company or club of another departamento is the main cause of a wrong match.
 SERIES = ("21", "22")
-# Words that say what kind of organization it is, not which one.
+# Words that say what kind of organization it is, not which one. Compared by their first letters, like
+# names_related does: CONSTRUCCION, CONSTRUCTORA and CONSTRUCCIONES are one.
 _COMUNES = (act._NONPROFIT_WORDS | pf.ORG_MARKERS) - {"URUGUAY"} | frozenset(
-    "SOCIEDAD SOCIAL DEPORTIVO ATLETICO TRABAJO VIVIENDA VIVIENDAS MONTEVIDEO URUGUAYA URUGUAYO CIA".split())
-
-_ORGANIZACION = FORMS | pf.LEGAL_SUFFIXES | pf.ORG_MARKERS | act._NONPROFIT_WORDS
+    "SOCIAL DEPORTIVO ATLETICO TRABAJO VIVIENDA MONTEVIDEO SEGURIDAD SEGUROS AUTOMOTORES".split())
+_RAICES_COMUNES = frozenset(word[:act.STEM_CHARS] for word in _COMUNES if len(word) >= act.STEM_CHARS)
+# Words that only an organization has in its name, anywhere in it. The two-letter forms (SA, SC, SL ...)
+# count only at the end: in the middle they are somebody's initials.
+_ORGANIZACION = pf.ORG_MARKERS | act._NONPROFIT_WORDS | {w for w in pf.LEGAL_SUFFIXES - FORMS if len(w) > 2}
 
 
 def palabras(nombre: str | None) -> list[str]:
@@ -84,18 +88,37 @@ def clave(nombre: str | None) -> tuple[str, str, int]:
 
 def es_organizacion(nombre: str) -> bool:
     """Does the name itself say it is not a natural person's: a legal form, an organization word, a public body?
-    Stricter than persona_fisica.looks_like_person, which needs the names of the corpus to decide."""
-    tokens = palabras(nombre)
-    return bool(_ORGANIZACION.intersection(tokens)) or act.is_public_body(" ".join(tokens))
+    Stricter than persona_fisica.looks_like_person, which needs the names of the corpus to decide. A 'sociedad
+    de hecho' is a partnership named after its members."""
+    text = " ".join(palabras(nombre)).replace("SOCIEDAD DE HECHO", " ")
+    tokens = text.split()
+    return bool(tokens) and (tokens[-1] in FORMS | pf.LEGAL_SUFFIXES or bool(_ORGANIZACION.intersection(tokens))
+                             or act.is_public_body(text))
 
 
-def nombres_compatibles(names, oficial: str) -> bool:
-    """Does one of `names` look like the official name: the same key, or a distinctive word in common
-    (words such as 'COOPERATIVA' or 'CONSTRUCCIONES' do not count), or its acronym?"""
-    def distintivas(nombre: str) -> str:
-        return " ".join(w for w in palabras(nombre) if w not in _COMUNES and w not in FORMS)
-    return any(clave(name)[:2] == clave(oficial)[:2] or act.names_related(distintivas(name), distintivas(oficial))
-               for name in names)
+def es_conjunto(nombre: str) -> bool:
+    """A name that may join several parties: 'CONSORCIO A - B', 'A Y B SA'."""
+    return not {"CONSORCIO", "Y", "E"}.isdisjoint(palabras(nombre))
+
+
+def compatible(nombre: str, oficial: str) -> bool:
+    """May `nombre`, printed with a RUT, be the company the register calls `oficial`? The same key, a
+    distinctive word in common ('COOPERATIVA' or 'CONSTRUCCIONES' do not count) or its acronym. A joint name
+    only when it is the same: it has a word in common with each of its members."""
+    if clave(nombre)[:2] == clave(oficial)[:2]:
+        return True
+    if es_conjunto(nombre) or es_conjunto(oficial):
+        return False
+    a, b = (" ".join(w for w in palabras(n) if len(w) > 2 and w not in FORMS and w not in _COMUNES
+                     and w[:act.STEM_CHARS] not in _RAICES_COMUNES) for n in (nombre, oficial))
+    return act.names_related(a, b)
+
+
+def parecido(nombre: str, oficial: str) -> bool:
+    """Looser than `compatible`, to report a RUT registered to somebody else without listing every joint,
+    cut or longer name: any word in common but the plainest ones. Never used to merge."""
+    a, b = (" ".join(w for w in palabras(n) if w not in _COMUNES) for n in (nombre, oficial))
+    return compatible(nombre, oficial) or act.names_related(a, b)
 
 
 class Registro:
