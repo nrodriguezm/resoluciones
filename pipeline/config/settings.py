@@ -19,7 +19,12 @@ DOC_URL_TEMPLATE = SITE_BASE + GESTAR_DB + "/0/{unid}?OpenDocument"
 SOURCE_ENCODING = "iso-8859-1"
 
 USER_AGENT = os.getenv("RESO_USER_AGENT", "Mozilla/5.0 (X11; Linux x86_64) resoluciones-research")
-REQUEST_DELAY_SECONDS = float(os.getenv("RESO_REQUEST_DELAY", "1.0"))
+# A faster crawl got the client challenged by the site's bot protection, so 2.5 s is a floor: the
+# variable can slow the crawler down, never speed it up.
+MIN_REQUEST_DELAY_SECONDS = 2.5
+REQUEST_DELAY_SECONDS = max(
+    MIN_REQUEST_DELAY_SECONDS, float(os.getenv("RESO_REQUEST_DELAY", str(MIN_REQUEST_DELAY_SECONDS)))
+)
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("RESO_REQUEST_TIMEOUT", "40"))
 
 # Local embeddings (fastembed, ONNX on CPU). Changing the model means re-embedding.

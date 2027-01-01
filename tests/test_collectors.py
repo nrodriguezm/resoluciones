@@ -38,6 +38,7 @@ def index_bytes() -> bytes:
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "RAW_DATA_DIR", tmp_path / "raw")
     monkeypatch.setattr(settings, "DB_PATH", tmp_path / "reso.db")
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)          # the crawl lock lives here
     return tmp_path
 
 
@@ -326,3 +327,43 @@ def test_index_page_without_rows_or_empty_notice_is_an_error():
     )
     with pytest.raises(FetchError):
         fetch_index(client, dt.date(2026, 1, 5))
+
+
+def test_crawl_stops_asking_after_consecutive_listing_failures(workspace):
+    """A site that is down must not be asked for the other 115 days of a late check."""
+    asked = []
+
+    def handler(request):
+        asked.append(str(request.url))
+        return httpx.Response(404)
+
+    client = PoliteClient(transport=httpx.MockTransport(handler), delay=0)
+    metrics = crawl.run_crawl(db.connect(), dt.date(2026, 12, 1), dt.date(2026, 12, 30), client=client,
+                              log=lambda *a, **k: None)
+    assert len(asked) == crawl.MAX_CONSECUTIVE_FAILURES
+    assert len(metrics["failed_dates"]) == 30 and "listing" in metrics["aborted"]
+    assert "failed_dates=2026-12-01," in crawl.summary_line(metrics)      # what the loop retries on
+
+
+def test_report_new_says_which_months_and_offices_were_late(workspace, index_bytes, monkeypatch, capsys):
+    site = FakeSite(index_bytes)
+    monkeypatch.setattr(crawl, "PoliteClient", site.client)
+    argv = ["crawl", "--from", "2026-12-29", "--to", "2026-12-29", "--index-only", "--report-new"]
+    assert cli.main(argv) == 0
+    first, summary = capsys.readouterr().out.strip().splitlines()
+    assert first.startswith("crawl new: 8 newly listed in 2026-12-29..2026-12-29 by month [2026-12=8] by office [")
+    assert summary.startswith("crawl 2026-12-29")
+    cli.main(argv)
+    assert capsys.readouterr().out.startswith("crawl new: 0 newly listed in 2026-12-29..2026-12-29 by month [-] by office [-]")
+    assert (crawl._office("925/26/5110"), crawl._office("5678/26"), crawl._office(None)) == ("/5110", "central", "central")
+
+
+def test_request_delay_has_a_floor():
+    import subprocess
+    import sys
+
+    def delay(value):
+        code = "from pipeline.config import settings; print(settings.REQUEST_DELAY_SECONDS)"
+        env = {"PATH": "", "RESO_REQUEST_DELAY": value} if value else {"PATH": ""}
+        return float(subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout)
+    assert (delay("0.1"), delay(""), delay("4")) == (2.5, 2.5, 4.0)
