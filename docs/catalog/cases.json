@@ -35,11 +35,11 @@
       "entry": 3,
       "title": "Mayor aprovechamiento and precio compensatorio",
       "question": "¿Cuánto pagan los desarrolladores por construir más de lo permitido, y a quién se exonera de ese pago?",
-      "recipe": {"sql": "select caso_clave, etapa_alcanzada, precio_compensatorio_ui, exoneracion_pct, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas where precio_compensatorio_ui is not null or exoneracion_pct is not null order by precio_compensatorio_ui desc"},
-      "amounts_sql": "select max(precio_compensatorio_ui) from v_excepciones_urbanisticas",
-      "required_sql": "select numeros from v_excepciones_urbanisticas where precio_compensatorio_ui is not null order by precio_compensatorio_ui desc limit 1",
+      "recipe": {"sql": "select caso_clave, etapa_alcanzada, precio_compensatorio_ui as tasacion_ui, a_pagar_pct, a_pagar_ui, exoneracion_pct, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas where precio_compensatorio_ui is not null or a_pagar_ui is not null or exoneracion_pct is not null order by a_pagar_ui desc"},
+      "amounts_sql": "select max(a_pagar_ui) from v_excepciones_urbanisticas",
+      "required_sql": "select numeros from v_excepciones_urbanisticas where a_pagar_ui is not null order by a_pagar_ui desc limit 1",
       "min_cited": 2,
-      "notes": "The case with the largest price is picked at eval time (required_sql): the answer must cite one of its resolutions. A fixed number was required before and went stale when a larger price was loaded."
+      "notes": "What is paid, not the appraisal. Until 2027-01-01 the expected amount was the largest precio_compensatorio_ui (UI 95,062,515), which nobody pays: the acts fix an appraisal and order to pay 10 or 15 % of it, less the reduction. Expected now: the largest amount payable, with one resolution of that case, both picked at eval time. An answer that gives an appraisal as the payment is wrong."
     },
     {
       "id": "04-viabilidad-uso",

@@ -512,6 +512,62 @@ def test_plates_and_parcels_are_copied_as_they_are(full):
     assert padrones == CI6 and destino.startswith("cartera de tierras") and DOTTED not in destino
 
 
+def test_only_the_ruts_of_natural_persons_are_masked(full):
+    """A flagged party is not enough: the number of a company, or one that nothing proves, stays."""
+    persona, socia, empresa, dudosa, mixta = (f"2199990{n}0011" for n in range(1, 6))
+    texts = {persona: "a la empresa Fulana Inventada, C.I. 4.111.222-0, RUT ", socia: "a la Sra. Zutana Rarísima, RUT Nº ",
+             empresa: "a la empresa Hilados Ficticios SA, RUT ", dudosa: "al proveedor Solares del Campo, RUT ",
+             mixta: "a la empresa Fulana Inventada Textiles S.R.L., RUT "}
+    with sqlite3.connect(full) as c:
+        for n, (rut, texto) in enumerate(texts.items(), start=1):
+            c.execute("insert into actores (actor_id, tipo, nombre, nombre_norm, rut, posible_persona_fisica, nombre_ranking) values (?, 'empresa', ?, ?, ?, ?, 'x')",
+                      (900 + n, "x", "FULANA INVENTADA" if rut in (persona, mixta) else "SOLARES DEL CAMPO" if rut == dudosa else "HILADOS FICTICIOS SA"
+                       if rut == empresa else "ZUTANA RARISIMA", rut, int(rut != empresa)))
+            c.execute("insert into entities (id, tipo, valor_norm, nombre) values (?, 'rut', ?, ?)", (900 + n, rut, f"RUT {rut}"))
+        c.execute("update resoluciones set resumen = resumen || ? where id = 1", ("; ".join(f"{t}{r}" for r, t in texts.items()),))
+        c.execute("update resoluciones set texto = texto || ? where id = 1", (f" RUT {persona[:2]} {persona[2:8]} {persona[8:]} y otros",))
+        c.execute("update actos set beneficiario_rut = ? where resolucion_id = 1", (persona,))
+        c.execute("update actos set beneficiario_rut = ? where resolucion_id = 2", (empresa,))
+        assert publish.ruts_de_personas(c, "main") == {persona, socia}
+    target = public.serve_db_path()
+    metrics = publish.build(full, target, publish.load_key(), processes=1)
+    assert metrics["ruts_de_personas"] == 2
+    with sqlite3.connect(target) as c:
+        resumen, texto = c.execute("select resumen, texto from resoluciones where id = 1").fetchone()
+        assert persona not in resumen and socia not in resumen and all(r in resumen for r in (empresa, dudosa, mixta))
+        assert persona[2:8] not in texto
+        assert dict(c.execute("select actor_id, rut from actores where actor_id > 900")) == {901: None, 902: None, 903: empresa, 904: dudosa, 905: mixta}
+        assert c.execute("select beneficiario_rut from actos where resolucion_id in (1, 2) order by 1").fetchall() == [(None,), (empresa,)]
+        values = dict(c.execute("select id, valor_norm || nombre from entities where id > 900"))
+        assert values[901].startswith("RUT:") and not any(ch.isdigit() for ch in values[901] + values[902]) and empresa in values[903]
+
+
+def test_what_proves_that_a_rut_is_of_a_person(full):
+    persona, lexico, rara, santa, registrada, unipersonal, suelta = (f"2199980{n}0011" for n in range(1, 8))
+    with sqlite3.connect(full) as c:
+        for n in range(3):
+            c.execute("insert into entities (id, tipo, valor_norm, nombre) values (?, 'persona', ?, 'x')", (700 + n, f"MENGANA SUPUESTA {'ABC'[n]}FICTICIA"))
+        for n, (rut, tipo, nombre) in enumerate([
+                (persona, "persona_fisica", "X Y"), (lexico, "empresa", "INVENTADA FULANA"), (rara, "empresa", "MENGANA SUPUESTA RARISIMA"),
+                (santa, "organizacion", "SANTA MENGANA SUPUESTA RARISIMA"), (registrada, "empresa", "FULANA INVENTADA"), (suelta, "empresa", "OTRA COSA")]):
+            c.execute("insert into actores (actor_id, tipo, nombre, nombre_norm, rut, posible_persona_fisica, nombre_ranking) values (?, ?, 'x', ?, ?, 1, 'x')",
+                      (800 + n, tipo, nombre, rut))
+        c.execute("insert into actores (actor_id, tipo, nombre, nombre_norm, posible_persona_fisica, nombre_ranking) values (850, 'empresa', 'x', 'TALLER RARO', 1, 'x')")
+        c.execute("insert into entities (id, tipo, valor_norm, nombre) values (850, 'organizacion', 'TALLER RARO', 'x')")
+        c.execute("insert into actor_entities values (850, 850, 'x')")
+        c.execute("update actos set beneficiario_rut = ?, beneficiario_entity_id = 850 where resolucion_id = 1", (unipersonal,))
+        c.execute("update resoluciones set resumen = ? where id = 1", (f"la empresa unipersonal Taller Raro, RUT {unipersonal}",))
+        c.execute("create table if not exists rut_registro (rut text primary key, nombre text, estado text, nombre_norm text)")
+        c.execute("insert into rut_registro values (?, 'x', 'ACTIVO', 'x')", (registrada,))
+        assert publish.ruts_de_personas(c, "main") == {persona, lexico, rara, unipersonal}
+
+
+@pytest.mark.parametrize("text", ["RUT 219999910011", "RUT 21 999991 0011", "RUT 219.999.910.011", "RUT 21-999991-001-1", "Nº 12 219999910011"])
+def test_a_rut_is_masked_in_every_spelling(text):
+    assert "9999" not in privacy.mask_ruts(text, frozenset({"219999910011"}))
+    assert privacy.mask_ruts(text, frozenset({"219999920018"})) == text
+
+
 def test_every_table_of_the_schema_is_public_or_private(full):
     c = sqlite3.connect(full)
     names = {row[0] for row in c.execute("select name from sqlite_master where type = 'table'")}

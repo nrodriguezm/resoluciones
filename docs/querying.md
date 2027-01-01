@@ -337,6 +337,14 @@ older rule version.
   `exoneracion_pct` is also 100 when the act exempts in words ("le corresponde la exoneración del pago de precio
   compensatorio", "le alcanza lo establecido en el Art. D.223.40.7 ... no le corresponde el pago"), as every act did
   before 2026; null where no price was due because nothing extra is built, and where the act also fixes a price.
+- facts-v7. `precio_compensatorio` is an appraisal ("... debiendo los solicitantes realizar el pago correspondiente del 10% de la
+  suma indicada, equivalente a U.I. ..."). `acto_urbanismo.a_pagar_pct` and `a_pagar_ui` have the percentage and the amount as
+  printed; when an act orders two (mayor aprovechamiento at 10 %, retorno de valorización at 15 %) the percentage is that of
+  `precio_compensatorio` and the amount adds both. In `v_excepciones_urbanisticas`, `a_pagar_ui` is already less `exoneracion_pct`,
+  which now also reads "una reducción del precio compensatorio del 50%". Null when the act states no percentage.
+  The outcome of a fine that its summary does not settle ("Aplicar al permiso ..., una multa de 35 UR", "Aplicar tres multas") is
+  read in the operative part (`res:cuerpo:...`): before, some 70 applied fines were `autoriza` or `otros`. `monto` of "tres multas de
+  UR 50 cada una" is still the amount of one.
 - `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
   operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
   an exemption ("con el tope de UI 30.000 anuales") is a condition, not an amount: `monto` stays null.
@@ -385,7 +393,8 @@ An actor is one real-world party: `empresa`, `organismo_publico`, `organizacion`
   rule where both exist: 1,393 of 1,397 agree; agreements are excluded (8 of 43 disagree);
 - `registro`: the name is the name of exactly one RUT in the national supplier register (RUPE), for
   actors whose texts print no RUT. Only when the optional register file was loaded; rules, precision
-  and limits in `docs/coherence.md`;
+  and limits in `docs/coherence.md`. It wins over a `rut_unico` of an actor whose name is not that of the RUT: a cut
+  name ('Cooperativa de Trabajo') does not keep the RUT of the cooperative that the register names;
 - `manual`: the lines of `pipeline/config/actor_aliases.csv` (`canonico`, a RUT or a name; `variante`; `nota`, the
   evidence), applied after every rule. Only companies and public bodies, one line per variant, each reviewed in a
   pull request. A line never joins a natural person or two actors with different RUTs (counted as
@@ -420,14 +429,16 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 
 | View | One row per | Columns |
 |---|---|---|
-| `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre` |
+| `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`, `licitacion` |
 | `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive |
-| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`, `n_sanciones_aplicadas`, `total_sanciones_aplicadas` (only the acts that impose a sanction: `n_actos` also counts the drafts sent to the Junta). `actor_rut` is null for natural persons, so that no RUT of one of them lands on the `(personas físicas)` line |
+| `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`, `n_sanciones_aplicadas`, `total_sanciones_aplicadas` (only the acts that impose a sanction: `n_actos` also counts the drafts sent to the Junta). The fines of a company are those, never `n_actos` or `total` |
 | `v_actor_resumen_anual` | the same and `anio` | the same |
 
 `v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,
 `actor_ranking` (`actor_ranking` = the canonical name, or `(personas físicas)` for every natural
-person). Amounts are per `moneda` and are never added across currencies.
+person); `v_actos` ends with `actor_rut`. In every view `actor_rut` and `actor_rut_fuente` are null for a possible
+natural person (`posible_persona_fisica = 1`): filter those by `actor_id`. `entity_resolutions(rut = ...)` finds them in the
+full database, and in the published copy only if their RUT was not masked. Amounts are per `moneda` and are never added across currencies.
 
 ```bash
 uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'
@@ -449,7 +460,7 @@ does. The ones found in December 2023 - December 2026:
 |---|---|---|
 | Traffic fines | Most rows approved up to February 2024 use the old article numbers (`1/103/2A`, `1/106`) and short wordings. They get the same `categoria` as the new ones. Speeding rows say only "Exceso de velocidad", without the range, so `banda_velocidad` is null | Compare categories freely, bands only from March 2024 on. `n_velocidad_sin_banda` in the rankings counts the rows without one |
 | Access to information | Until July 2025 a request that was not plainly granted often has the summary "Se notifica al/la interesado/a el informe ...". The outcome is then read in the body (reserved, confidential, not held: `no_accede`; granted except for a part: `parcial`). When the text does not say, it is `otros` | Do not chart denials across that date: the earlier ones are undercounted |
-| Appeals | Fewer than 5 a month are published before May 2024, and 13 to 95 a month after | Start a trend in May 2024 |
+| Appeals | 13 to 28 a month in September to November 2023, none in December, 1 to 4 a month in January to April 2024, and 10 to 95 a month after | Start a trend in May 2024; the gap is in the source |
 | Summaries | The delegated offices write in sentences without a `TEMA -` label, with amounts as `$U 35.000,oo` in 2024 | Nothing: both are read |
 
 ### 12. Facts: what kinds of acts are there
@@ -515,6 +526,11 @@ the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the
 
 - C.I. entities keep their id, so joins and counts do not change, but `valor_norm` is an opaque token
   (`CI:` and 16 letters, a keyed hash, the same in every build) and `nombre` is `C.I. •••`;
+- the RUT of a natural person (a sole proprietor) is masked in the texts, and null in `actores.rut` and
+  `beneficiario_rut`. Which ones: `publish.ruts_de_personas`. It needs proof on both sides: nothing says the RUT is of a
+  company (a party that is not flagged, the supplier register, a company form printed before it) and something says it is of a person (the
+  name, a C.I., "Sr.", "unipersonal"). A flagged party without that proof keeps its RUT in the texts, and
+  `actor_rut` is null for it all the same;
 - C.I. numbers are masked in every text column, and the full-text and trigram indexes are built from that text;
 - the passages that changed get a new vector, computed from the masked text (cached in `.serve-vectors.db`);
 - bookkeeping tables, page hashes and `multas_transito.raw_line` are left out. Plates stay.

@@ -123,9 +123,12 @@ docker compose -f deploy/spider1/docker-compose.yml up -d reso-mcp
 docker logs --tail 5 resoluciones-mcp       # "serving 10 tools ... bearer token, sanitized copy"
 ```
 
+`reso aliases` reads the acts that the last `reso facts` wrote (the single RUT of an act), so after a new version of the
+facts run `reso aliases` again after `reso facts`; otherwise its effect on the actors shows up only in the next cycle.
+
 Later updates need nothing special, except when `SANITIZER_VERSION` changes: run `reso publish` with the new
 image before starting the new `reso-mcp`, which refuses the old copy. To go back, check out the previous commit,
-build, and start `reso-mcp`; `serve/` can stay. Rotating `RESO_MCP_TOKEN` is an edit of `.env` and `up -d reso-mcp`.
+build, and start `reso-mcp`; `serve/` can stay, unless `SANITIZER_VERSION` changed: then run `reso publish` with that image first. Rotating `RESO_MCP_TOKEN` is an edit of `.env` and `up -d reso-mcp`.
 
 ### Supplier register (optional)
 

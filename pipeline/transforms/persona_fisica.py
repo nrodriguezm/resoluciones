@@ -65,6 +65,11 @@ def _words(valor_norm: str) -> list[str]:
     return [word for word in valor_norm.split() if word not in _PARTICLES]
 
 
+def name_words(name: str) -> list[str]:
+    """The words of a name that count: no particles, no '... y otros'."""
+    return [word for word in _words(_sin_de_hecho(name)) if word not in _TAILS and len(word) > 1]
+
+
 def has_legal_suffix(valor_norm: str) -> bool:
     words = valor_norm.split()
     # 'X S' is what is left of 'X S.A.' / 'X S A' when the source breaks the suffix

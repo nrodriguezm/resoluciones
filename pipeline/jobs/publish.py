@@ -5,6 +5,8 @@ can read them whatever is done to the results. So the HTTP server gets another f
 
 - a C.I. entity keeps its id, so joins and counts give the same, but its value is an opaque token: a keyed hash,
   the same in every build. The key is RESO_CI_KEY or a random one kept in the data directory (.ci-key);
+- the RUT of a natural person (a sole proprietor: ruts_de_personas) is masked in the texts and empty in the columns;
+  those of companies and bodies stay, and so does a RUT that nothing proves to be of a person;
 - every text column goes through privacy.sanitize, except the identifiers in _VERBATIM. The full-text indexes are
   built from the masked text;
 - a passage that changed gets a new vector, computed from the masked text: a vector of the original can be compared
@@ -20,6 +22,7 @@ import hashlib
 import hmac
 import multiprocessing
 import os
+import re
 import secrets
 import sqlite3
 import sys
@@ -36,6 +39,8 @@ from pipeline.config import settings
 from pipeline.jobs.embed import embedding_input
 from pipeline.tools import privacy, public
 from pipeline.transforms import embedder as embedder_mod
+from pipeline.transforms import persona_fisica as pf
+from pipeline.transforms.normalize import norm
 
 # Columns that are identifiers of something else; digits in them are never a C.I.
 _VERBATIM = {
@@ -54,6 +59,9 @@ _REPETITIVE = {"multas_transito", "multas_matriculas"}
 _NAMES = {"actores"}
 # Entities whose value is a number of another kind.
 _VERBATIM_TIPOS = ("expediente", "resolucion", "norma", "padron", "matricula", "monto", "licitacion")
+# Columns that hold a RUT and nothing else: empty, not masked, when it is of a natural person. A mask would be one value
+# for all of them.
+_RUT_COLUMNS = {"rut", "beneficiario_rut"}
 EMBED_BATCH = 256
 COPY_BATCH = 500
 
@@ -93,23 +101,83 @@ def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+_RUT_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
+_SAINT = frozenset("SAN SANTA SANTO SAINT PADRE OBRA".split())        # a school, a parish
+_CI_BEFORE = re.compile(r"(?:\bC ?I\b|\bCEDULA)[^|;]{0,45}$|\bUNIPERSONAL\b[^|;]{0,60}$|\b(?:SR|SRA|SENOR|SENORA) [^|;,]{5,60},? [^,;|]{0,20}$")
+_ORG_BEFORE = re.compile(r"\b(?:S ?A ?S?|S ?R ?L|COOPERATIVA|ASOCIACION|FUNDACION|CLUB|FEDERACION|SINDICATO|IGLESIA|PARROQUIA"
+                         r"|FIDEICOMISO|CONSORCIO|COLEGIO|ESCUELA|LICEO|INSTITUTO|BANCO|OBRA SOCIAL|%s)\b" % "|".join(sorted(pf.LEGAL_SUFFIXES)))
+
+
+def ruts_de_personas(conn, schema: str = "src") -> frozenset:
+    """The RUTs that are of a natural person, to be masked in the copy.
+
+    Over-flagging is the safe side for a name in a ranking (pipeline/transforms/persona_fisica.py), not here: the RUT of
+    a company is how it is found. So a RUT of a party flagged as a possible natural person is taken only when
+    - nothing says it is a company: no party that is not flagged has it, it is not in the supplier register (which has no
+      natural persons) and no text prints it after a name with a company form or an organization word, and
+    - something says it is a person: the party is a `persona`, its name is made of words of persons' names, or a
+      text prints a C.I., 'Sr.' or 'unipersonal' right before it."""
+    flagged: dict[str, set] = {}
+    companies: set[str] = set()
+    for rut, nombre, tipo, flag in conn.execute(
+            f"select rut, nombre_norm, tipo, posible_persona_fisica from {schema}.actores where rut is not null union all "
+            f"select a.beneficiario_rut, coalesce(c.nombre_norm, ''), c.tipo, c.posible_persona_fisica from {schema}.actos a "
+            f"join {schema}.actor_entities ae on ae.entity_id = a.beneficiario_entity_id "
+            f"join {schema}.actores c on c.actor_id = ae.actor_id where a.beneficiario_rut is not null"):
+        if flag:
+            flagged.setdefault(rut, set()).add((norm(nombre), tipo))
+        elif not nombre.startswith("RUT "):          # an actor known only by its number says nothing
+            companies.add(rut)
+    if ("rut_registro",) in conn.execute(f"select name from {schema}.sqlite_master where type = 'table'").fetchall():
+        companies.update(row[0] for row in conn.execute(f"select rut from {schema}.rut_registro"))
+    candidates = flagged.keys() - companies
+    if not candidates:
+        return frozenset()
+    lexicon = pf.build_lexicon((row[0] for row in conn.execute(
+        f"select valor_norm from {schema}.entities where tipo = 'persona'")), ())
+
+    def person_name(name: str) -> bool:
+        words = pf.name_words(name)
+        known = sum(word in lexicon.names for word in words)
+        return len(words) > 1 and known == len(words) or (       # or a given name with surnames, one or two of them rare
+            len(words) > 2 and known * 2 > len(words) and words[0] not in _SAINT
+            and any(word in lexicon.given for word in words))
+
+    persons = {rut for rut in candidates
+               if any(tipo == "persona_fisica" or person_name(name) for name, tipo in flagged[rut])}
+    organizations: set[str] = set()
+    for row in conn.execute(f"select resumen, texto from {schema}.resoluciones"):
+        for text in filter(None, row):
+            for match in _RUT_RE.finditer(text):
+                rut = match.group()
+                if rut in candidates and rut not in organizations:
+                    before = norm(re.split(r"\d{12}", text[max(0, match.start() - 90):match.start()])[-1]).replace(".", " ")
+                    if _ORG_BEFORE.search(before):
+                        organizations.add(rut)
+                    elif _CI_BEFORE.search(before):
+                        persons.add(rut)
+    return frozenset(persons - organizations)
+
+
 _pool_known: frozenset = frozenset()
+_pool_ruts: frozenset = frozenset()
 
 
-def _pool_init(known: frozenset) -> None:
-    global _pool_known
-    _pool_known = known
+def _pool_init(known: frozenset, ruts: frozenset = frozenset()) -> None:
+    global _pool_known, _pool_ruts
+    _pool_known, _pool_ruts = known, ruts
 
 
 def _mask_rows(rows: list[tuple], masked: list[bool], resolucion: int | None, short: dict,
-               names: bool) -> list[tuple]:
+               names: bool, ruts: frozenset = frozenset()) -> list[tuple]:
+    """`ruts`: positions of the columns that hold a RUT."""
     out = []
     for row in rows:
         mine = _pool_known if names else short.get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
         out.append(tuple(
-            None if isinstance(value, bytes) else
-            privacy.sanitize(value, _pool_known, mine) if mask and isinstance(value, str) else value
-            for value, mask in zip(row, masked)))
+            None if isinstance(value, bytes) or i in ruts and value in _pool_ruts else
+            privacy.sanitize(value, _pool_known, mine, _pool_ruts) if mask and isinstance(value, str) else value
+            for i, (value, mask) in enumerate(zip(row, masked))))
     return out
 
 
@@ -125,11 +193,14 @@ class _Builder:
                 "select re.resolucion_id, e.valor_norm from src.entities e join src.resolucion_entities re "
                 "on re.entity_id = e.id where e.tipo = 'ci' and length(e.valor_norm) = 6"):
             self.short[resolucion_id] = self.short.get(resolucion_id, frozenset()) | {value}
-        cached = lru_cache(200_000)(lambda text: privacy.sanitize(text, self.known))
+        self.ruts = ruts_de_personas(conn)
+        cached = lru_cache(200_000)(lambda text: privacy.sanitize(text, self.known, ruts=self.ruts))
         conn.create_function("ci_mask", 1, cached)
         # In a name there are no parcels: a known number of 6 digits is a C.I. there.
-        conn.create_function("ci_mask_name", 1, lambda text: privacy.sanitize(text, self.known, self.known))
+        conn.create_function("ci_mask_name", 1, lambda text: privacy.sanitize(text, self.known, self.known, self.ruts))
         conn.create_function("ci_token", 1, lambda value: ci_token(key, value))
+        conn.create_function("rut_persona", 1, lambda value: value in self.ruts)
+        conn.create_function("rut_token", 1, lambda value: "RUT:" + ci_token(key, value)[3:])
 
     def columns(self, table: str) -> list[str]:
         return [row[1] for row in self.conn.execute(f"pragma src.table_info({_quoted(table)})")]
@@ -149,6 +220,7 @@ class _Builder:
                                      f"select {', '.join(sources)} from src.{_quoted(table)}{where}").rowcount
         resolucion = columns.index("id") if table == "resoluciones" else (
             columns.index("resolucion_id") if "resolucion_id" in columns else None)
+        ruts = frozenset(i for i, c in enumerate(columns) if c in _RUT_COLUMNS)
         rows = self.conn.execute(f"select {', '.join(sources)} from src.{_quoted(table)}{where}")
         insert = f"insert into main.{_quoted(table)} ({names}) values ({', '.join('?' * len(columns))})"
         done = 0
@@ -159,7 +231,7 @@ class _Builder:
             if batch:
                 short = {row[resolucion]: self.short[row[resolucion]] for row in batch
                          if row[resolucion] in self.short} if resolucion is not None else {}
-                waiting.append(pool.apply_async(_mask_rows, (batch, masked, resolucion, short, table in _NAMES)))
+                waiting.append(pool.apply_async(_mask_rows, (batch, masked, resolucion, short, table in _NAMES, ruts)))
             while waiting and (not batch or len(waiting) >= 32):
                 result = waiting.popleft().get()
                 self.conn.executemany(insert, result)
@@ -170,7 +242,8 @@ class _Builder:
     def copy_entities(self) -> int:
         columns = self.columns("entities")
         special = {
-            "valor_norm": "case when tipo = 'ci' then ci_token(valor_norm) when {v} then valor_norm "
+            "valor_norm": "case when tipo = 'ci' then ci_token(valor_norm) "
+                          "when tipo = 'rut' and rut_persona(valor_norm) then rut_token(valor_norm) when {v} then valor_norm "
                           "else ci_mask_name(valor_norm) end",
             "nombre": f"case when tipo = 'ci' then 'C.I. {privacy.MASK}' when {{v}} then nombre "
                       "else ci_mask_name(nombre) end",
@@ -245,6 +318,10 @@ class _Builder:
 
     def check(self) -> None:
         """What must hold in the copy, whatever the code above does."""
+        for source in ("entities where tipo = 'rut' and rut_persona(valor_norm)", "actores where rut_persona(rut)",
+                       "actos where rut_persona(beneficiario_rut)"):
+            if self.conn.execute(f"select count(*) from main.{source}").fetchone()[0]:
+                raise PublishError(f"the RUT of a natural person is in {source.split()[0]}")
         bad = self.conn.execute("select count(*) from main.entities where tipo = 'ci' and (valor_norm not glob "
                                 "'CI:[A-P]*' or valor_norm glob '*[0-9]*' or nombre glob '*[0-9]*' "
                                 "or nombre_norm glob '*[0-9]*')").fetchone()[0]
@@ -287,9 +364,9 @@ def build(source: Path, target: Path, key: bytes, embedder=None, cache_path: Pat
             conn.execute("attach database ? as src", (f"{source.resolve().as_uri()}?mode=ro",))
             conn.execute("begin")                            # one snapshot of the source for everything
             builder = _Builder(conn, key)
-            metrics = {"rows": {}, "not_copied": []}
+            metrics = {"rows": {}, "not_copied": [], "ruts_de_personas": len(builder.ruts)}
             pool_of = multiprocessing.get_context("spawn").Pool if processes > 1 else ThreadPool
-            with pool_of(processes, _pool_init, (builder.known,)) as pool:
+            with pool_of(processes, _pool_init, (builder.known, builder.ruts)) as pool:
                 for table in public.PUBLIC_TABLES:
                     if ("table", table) in builder.objects:
                         metrics["rows"][table] = (
