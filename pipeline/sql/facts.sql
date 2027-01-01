@@ -290,6 +290,7 @@ with d as (
   left join acto_expropiacion x on x.resolucion_id = a.resolucion_id
   where a.caso_clave in (select c.caso_clave from acto_expropiacion y join actos c on c.resolucion_id = y.resolucion_id
                          where y.tramite <> 'otros' or y.padrones is not null)
+    and a.tipo_acto in ('expropiacion', 'promulgacion', 'proyecto_decreto')
     and a.duplicado_de is null
 ), x as (
   select d.*,
@@ -306,15 +307,18 @@ with d as (
 select caso_clave,
        max(case when rn_last = 1 then expediente end) as expediente,
        cast(substr(max(fecha), 1, 4) as integer) as anio,
-       max(case when rn_acto = 1 then tramite end) as tramite,
-       case max(case etapa when 'promulgacion' then 3 when 'directa' then 2 when 'delegada' then 2
-                           when 'proyecto_decreto' then 1 else 0 end)
+       case when max(etapa in ('promulgacion', 'proyecto_decreto') and tramite = 'designacion') = 1 then 'designacion'
+            else max(case when rn_acto = 1 then tramite end) end as tramite,
+       -- a direct act does not enact a designation: with a request at the Junta the case is still pending
+       case max(case etapa when 'promulgacion' then 3 when 'proyecto_decreto' then 2 else 1 end)
          when 3 then 'promulgacion'
-         when 2 then max(case when etapa in ('directa', 'delegada') then etapa end)
-         when 1 then 'proyecto_decreto' end as etapa_alcanzada,
+         when 2 then 'proyecto_decreto'
+         else max(etapa) end as etapa_alcanzada,
        max(case when rn_last = 1 then resultado end) as resultado,
-       max(case when rn_acto = 1 then padrones end) as padrones,
-       max(case when rn_acto = 1 then destino end) as destino,
+       coalesce(max(case when rn_acto = 1 then padrones end),
+                max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 then padrones end)) as padrones,
+       coalesce(max(case when rn_acto = 1 then destino end),
+                max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 then destino end)) as destino,
        max(case when etapa = 'promulgacion' and rn_etapa = 1 then decreto_numero end) as decreto_numero,
        max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then numero end) as numero_proyecto,
        max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then fecha end) as fecha_proyecto,
@@ -650,7 +654,8 @@ create view if not exists v_actor_resumen as
 select actor_id, actor_nombre, actor_tipo, case when posible_persona_fisica = 0 then actor_rut end as actor_rut,
        posible_persona_fisica, actor_ranking, grupo, rol, moneda,
        count(*) as n_actos, count(monto) as n_con_monto, round(sum(monto), 2) as total,
-       min(fecha) as primera_fecha, max(fecha) as ultima_fecha, actor_rut_fuente, actor_rut_estado, actor_rut_nombre,
+       min(fecha) as primera_fecha, max(fecha) as ultima_fecha,
+       case when posible_persona_fisica = 0 then actor_rut_fuente end as actor_rut_fuente, actor_rut_estado, actor_rut_nombre,
        sum(case when grupo = 'sanciones' then resultado = 'sanciona' end) as n_sanciones_aplicadas,
        round(sum(case when grupo = 'sanciones' and resultado = 'sanciona' then monto end), 2) as total_sanciones_aplicadas
 from v_actor_actos
@@ -661,7 +666,8 @@ create view if not exists v_actor_resumen_anual as
 select actor_id, actor_nombre, actor_tipo, case when posible_persona_fisica = 0 then actor_rut end as actor_rut,
        posible_persona_fisica, actor_ranking, anio, grupo, rol, moneda,
        count(*) as n_actos, count(monto) as n_con_monto, round(sum(monto), 2) as total,
-       min(fecha) as primera_fecha, max(fecha) as ultima_fecha, actor_rut_fuente, actor_rut_estado, actor_rut_nombre,
+       min(fecha) as primera_fecha, max(fecha) as ultima_fecha,
+       case when posible_persona_fisica = 0 then actor_rut_fuente end as actor_rut_fuente, actor_rut_estado, actor_rut_nombre,
        sum(case when grupo = 'sanciones' then resultado = 'sanciona' end) as n_sanciones_aplicadas,
        round(sum(case when grupo = 'sanciones' and resultado = 'sanciona' then monto end), 2) as total_sanciones_aplicadas
 from v_actor_actos

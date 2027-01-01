@@ -9,6 +9,7 @@ from pipeline import db
 from pipeline.config import settings
 from pipeline.jobs import aliases as aliases_job
 from pipeline.jobs import facts as job
+from pipeline.search import query as q
 from pipeline.tools import public
 from pipeline.transforms import acto_classifier as ac
 from pipeline.transforms import registro_rut as rr
@@ -41,6 +42,14 @@ PRESCRIPCION = "Se declara la prescripción de los adeudos del tributo de Patent
      ("organizacion", "HILADOS FICTICIOS SA")),
     ("la gestión del Sr. Fulano Ficticio Inventado en representación de la empresa Hilados Ficticios S.A. por la que solicita",
      ("organizacion", "HILADOS FICTICIOS SA")),
+    ("la gestión de la Dra. Mengana Ficticia Pérez, representando a la empresa Hilados Ficticios S.A., por la que solicita",
+     ("organizacion", "HILADOS FICTICIOS SA")),
+    ("la gestión del Sr. Fulano Ficticio Inventado en calidad de presidente de la empresa Hilados Ficticios S.A. por la que solicita",
+     ("organizacion", "HILADOS FICTICIOS SA")),
+    ("la gestión de la empresa Hilados Ficticios S.A. y del Sr. Fulano Ficticio Inventado por la que solicitan",
+     ("organizacion", "HILADOS FICTICIOS SA")),
+    ("la gestión de la Sra. Mengana Ficticia Pérez, en su calidad de heredera del Sr. Fulano Ficticio Inventado, por la que solicita",
+     ("persona", "MENGANA FICTICIA PEREZ")),
     ("la gestión del Sr. Fulano Ficticio Inventado, apoderado de la Sra. Mengana Ficticia Pérez, por la que solicita",
      ("persona", "MENGANA FICTICIA PEREZ")),
 ])
@@ -52,6 +61,8 @@ def test_petitioner_of_a_prescription(visto, key):
 @pytest.mark.parametrize("visto", [
     "la gestión del Sr. Fulano Ficticio Inventado en representación de su tía por la que solicita la prescripción",
     "la solicitud de prescripción de multas presentada en relación a las contravenciones de los vehículos que se detallan",
+    "la solicitud de prescripción de los adeudos de la cuenta que fue del Sr. Fulano Ficticio Inventado",
+    "las actuaciones promovidas por la funcionaria Mengana Ficticia Pérez, relacionadas con la prescripción",
     "el informe del Dr. Fulano Ficticio Inventado sobre la prescripción de adeudos",
 ])
 def test_no_petitioner_is_guessed(visto):
@@ -77,6 +88,8 @@ EXCEPCION = ("PROYECTO DE DECRETO - SE REMITE A LA JUNTA DEPARTAMENTAL UN PROYEC
     ("Establécese que le corresponde la exoneración del pago de precio compensatorio.", 100),
     ("Facúltase a exonerar el pago del precio compensatorio.", 100),
     ("Facúltase a exonerar 50% del precio compensatorio.", 50),
+    ("Establécese que no le corresponde la exoneración del pago de precio compensatorio.", None),
+    ("No exonerar el pago del precio compensatorio.", None),
     # nothing is due, so nothing is exempted
     ("Establécese que no le corresponde el pago de precio compensatorio por no variar la edificabilidad.", None),
     # a price is fixed: the exemption was of a part that the act does not state
@@ -138,6 +151,22 @@ def conn(tmp_path, monkeypatch):
     c = db.connect()
     yield c
     c.close()
+
+
+def test_a_case_keeps_its_parcels_and_stage(conn):
+    exp = "2044-9999-98-00000"
+    _insert(conn, [
+        ("4101/44", "2044-02-01", exp + "1", P_EXPR, "RESUELVE: " + T_EXPR),
+        ("4201/44", "2044-04-01", exp + "1", "PROMULGACIÓN. SE PROMULGA EL DECRETO Nº 99.001 SOBRE EXPROPIACIÓN DE PADRONES.-", "RESUELVE: 1.- x"),
+        ("4102/44", "2044-02-01", exp + "2", P_EXPR, "RESUELVE: " + T_EXPR),
+        ("4302/44", "2044-05-01", exp + "2", "APROBAR LA INDEMNIZACIÓN POR LA EXPROPIACIÓN TOTAL DEL PADRÓN Nº 990.011.-", ""),
+        ("80/44/5000", "2044-06-01", exp + "2", "Se autoriza licencia anual reglamentaria a un funcionario.", ""),
+    ])
+    job.run_facts(conn)
+    rows = [tuple(r) for r in conn.execute(
+        "select etapa_alcanzada, tramite, padrones, destino, numero_ultimo from v_expropiaciones order by caso_clave")]
+    assert rows == [("promulgacion", "designacion", "990011,990012", "cartera de tierras", "4201/44"),
+                    ("proyecto_decreto", "designacion", "990011,990012", "cartera de tierras", "4302/44")]
 
 
 def test_one_row_per_expropriation_case(conn):
@@ -282,8 +311,22 @@ def test_the_persons_line_has_no_rut_and_drafts_are_not_applied_fines(actores):
         empresa = rows["Hilados Ficticios Sa"]
         assert (empresa["actor_rut"], empresa["actos"], empresa["aplicadas"], empresa["ur"]) == (R_HILOS, 4, 2, 105)
         assert not c.execute(f"select 1 from {view} where posible_persona_fisica = 1 and actor_rut is not null").fetchone()
+        assert not c.execute(f"select 1 from {view} where posible_persona_fisica = 1 and actor_rut_fuente is not null").fetchone()
         columns = [r[1] for r in c.execute(f"pragma table_info({view})")]
         assert columns[-2:] == ["n_sanciones_aplicadas", "total_sanciones_aplicadas"]
+
+
+def test_the_summary_of_an_actor_tells_the_applied_fines(actores):
+    _acto(actores, 1, 1, "proyecto_decreto", "remite_junta", 75, "EXP:1")
+    _acto(actores, 2, 1, "promulgacion", "sanciona", 75, "EXP:1")
+    actores.execute("insert into actos (resolucion_id, organo_emisor, tipo_acto, etapa, resultado, beneficiario_entity_id, monto, moneda, "
+                    "caso_clave, confianza, reglas, extractor) values (3, '1500', 'pago', 'delegada', 'autoriza', 1, 9, 'UYU', 'x', 'alta', 't', 't')")
+    actores.commit()
+    aliases_job.run_aliases(actores)
+    job.link_partes(actores)
+    by = {r["grupo"]: r for r in q.actor_summary(actores, _actor(actores, 1)["actor_id"])}
+    assert (by["sanciones"]["n_actos"], by["sanciones"]["n_sanciones_aplicadas"], by["sanciones"]["total_sanciones_aplicadas"]) == (2, 1, 75)
+    assert "n_sanciones_aplicadas" not in by["pagos"]
 
 
 # ------------------------------------------------------------------ the counted plates

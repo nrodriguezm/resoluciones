@@ -695,13 +695,15 @@ _PETICION_RE = re.compile(
     r"(?:gesti[oó]n(?:es)?|solicitud(?:es)?|actuaciones|petici[oó]n(?:es)?|nota|(?=sra?\.))"
     r"(?:\s+de\s+prescripci[oó]n\s+de\s+(?:las?\s+)?multas?)?"
     r"(?:\s+(?:realizad|presentad|promovid|formulad|iniciad|efectuad)[oa]s?)?\s*(?:por\s+|de(?=l?\s)\s*|(?=sra?\.))"
-    r"(?P<quien>.{4,260}?)(?=;|\bpor\s+(?:el|la|los|las)\s+(?:que|cual)|\bpor\s+concepto"
+    r"(?P<quien>(?!\s*(?:la\s+|las\s+)?(?:prescrip|deuda|adeudo|multa)).{4,260}?)(?=;|\bpor\s+(?:el|la|los|las)\s+(?:que|cual)|\bpor\s+concepto"
     r"|,?\s+(?:relacionad|referid|en\s+relaci|respecto|solicitand|mediante|tendient)|$)"
 )
-# 'el Dr. X en representación de la empresa Y', 'X, apoderado de Y': the party is Y.
+# 'el Dr. X en representación de la empresa Y', 'X, apoderado de Y': the party is Y. An heir asks in their own name:
+# 'X, en su calidad de heredera de Z' is X.
 _REPRESENTA_RE = re.compile(
-    r"(?i)(?:en\s+(?:nombre\s+y\s+)?(?:en\s+)?representaci[oó]n|apoderad[oa]s?|en\s+nombre|representantes?(?:\s+legal(?:es)?)?)"
-    r"\s+de(?=l?\s)l?\s*")
+    r"(?i)(?:\brepresentaci[oó]n(?:\s+legal)?|\b(?:apoderad|mandatari)[oa]s?|\ben\s+nombre|\bpor\s+(?:cuenta|poder|orden)"
+    r"|\brepresentantes?(?:\s+legal(?:es)?)?"
+    r"|\b(?:calidad|car[aá]cter)\s+de\s+(?:presidente|secretari[oa]|director|administrador|soci[oa]|gestor)a?)\s*\bde(?=l?\s)l?\s*|\brepresentando\s+al?\s+")
 
 
 def _peticionario(texto: str):
@@ -714,9 +716,11 @@ def _peticionario(texto: str):
     representa = list(_REPRESENTA_RE.finditer(quien))
     if representa:
         quien = quien[representa[-1].end():]
+    # A court or a public bank that asks is the party, unlike in the other kinds of act, where they are only mentioned.
     mentions = [x for x in ee.extract_entities(quien, firmante="-") if x.tipo in ("persona", "organizacion")
-                and x.valor_norm not in _NOT_BENEFICIARY - {"PODER JUDICIAL"}]
-    return min(mentions, key=lambda x: x.inicio, default=None)
+                and x.rol != "funcionario" and x.valor_norm not in _NOT_PARTY_MENTIONED | _NOT_BENEFICIARY - {"PODER JUDICIAL"}]
+    flat = norm_text(quien)
+    return min(mentions, key=lambda x: flat.find(x.valor_norm.split()[0]) % (len(flat) + 1), default=None)
 
 
 def _ur_distintas(text: str) -> set[float]:
@@ -817,8 +821,8 @@ _SIN_PRECIO_RE = re.compile(r"(?i)sin\s+pago\s+del\s+precio\s+compensatorio|exon
 # where no price was due because nothing extra is built.
 _EXON_TOTAL_RE = re.compile(
     r"(?i)D\.?\s?223\.40\.7\b[^;\n]{0,140}?\bno\s+(?:le\s+)?corresponde\s+el\s+pago\s+del?\s+precio\s+compensatorio"
-    r"|(?:corresponde|con|otorg\w+|conced\w+|aprob\w+|autoriz\w+)\s+la\s+exoneraci[oó]n\s+(?:total\s+)?del\s+(?:pago\s+del?\s+)?precio\s+compensatorio"
-    r"|(?<!solicitud de )(?<!solicita )\bexon[eé]r(?:ar|ase|a)\s+(?:totalmente\s+)?(?:d?el\s+)?(?:pago\s+)?del?\s+precio\s+compensatorio"
+    r"|(?<!no )(?<!no le )\b(?:corresponde|con|otorg\w+|conced\w+|aprob\w+|autoriz\w+)\s+la\s+exoneraci[oó]n\s+(?:total\s+)?del\s+(?:pago\s+del?\s+)?precio\s+compensatorio"
+    r"|(?<!solicitud de )(?<!solicita )(?<!no )\bexon[eé]r(?:ar|ase|a)\s+(?:totalmente\s+)?(?:d?el\s+)?(?:pago\s+)?del?\s+precio\s+compensatorio"
 )
 _EMPADRONADO_RE = re.compile(r"(?i)empadronado\s+(?:con\s+el\s+)?N\S{0,3}\s*(\d{1,3}(?:\.\d{3})+|\d{3,7})")
 # 'los predios empadronados con los Nos. 17.644, 17.645 y 425.507'

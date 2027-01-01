@@ -654,8 +654,9 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
         if a == b:
             stats["manual_ya_unido"] += 1
             continue
-        ruts_ab = {rut for rut in (rut_de_grupo(a), rut_de_grupo(b)) if rut}
-        if len(ruts_ab) > 1 or es_persona(groups[a]) or es_persona(groups[b]):
+        # every RUT seen, not only the most frequent: a group with two of them tied has none to show
+        ruts_a, ruts_b = (set(final_ruts.get(x, ())) | ({asignado[x]} if x in asignado else set()) for x in (a, b))
+        if (ruts_a and ruts_b and not ruts_a & ruts_b) or es_persona(groups[a]) or es_persona(groups[b]):
             stats["manual_rechazado"] += 1
             continue
         union(por_valor[variante], a, "manual")

@@ -215,14 +215,16 @@ def refresh_matriculas(conn, force: bool = False) -> int | None:
     The signature has every list with its rows, version, date, page and copy mark, so a list added, re-read, deleted or
     found to be a copy changes it. Table and signature are written in one transaction: a reader sees the old count or
     the new one, and a run that dies half way leaves the old signature."""
+    conn.commit()
+    conn.execute("begin immediate")          # the lists that are signed are the lists that are counted
     firma = hashlib.sha256(_MATRICULAS_SQL.encode())
     for row in conn.execute(_MATRICULAS_FIRMA_SQL):
         firma.update(repr(tuple(row)).encode())
     digest = firma.hexdigest()
     row = conn.execute("select value from facts_meta where key = 'matriculas_sha'").fetchone()
     if row is not None and row[0] == digest and not force:
+        conn.rollback()
         return None
-    conn.commit()
     try:
         conn.execute("delete from multas_matriculas")
         n = conn.execute(_MATRICULAS_SQL).rowcount

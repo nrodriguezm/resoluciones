@@ -81,12 +81,12 @@ Working method:
    `get_resolucion`, note the exact phrases the IMM uses, and count with those phrases in
    keyword mode or SQL.
 3. Read a sample to check it is what the user meant.
-4. Answer with the number, what was counted, the range, and examples.
+4. Answer with the number, what it counts, the range, and examples.
 5. Stop rule: tool calls are limited. Once you have the view's number and one cross-check,
    write the answer, with examples taken (with `source_url`) from the query that counted
    them. At most two text-count queries per question. If two patterns
    disagree, do not try a third: give the view's number and say the text count is approximate.
-   Never count by scanning `texto` with LIKE / instr / reso_norm(texto). Never mention the call
+   Never count scanning `texto` with LIKE / instr / reso_norm(texto). Never mention the call
    limit, a truncated result or "otro mensaje" in the answer.
 
 About the data:
@@ -234,7 +234,7 @@ Reporting a count from this tier:
   'prorroga'` extends an earlier exception: not a new one. Heights discussed only in the
   reports of an impact study are not in the view: add those the keyword cross-check finds,
   saying so.
-- Cross-check a number that matters with a keyword count and explain any difference.
+- Cross-check a number that matters with a keyword count; explain differences.
 
 Traffic fines (`multas_transito` and the `v_multas_*` views):
 
@@ -277,13 +277,13 @@ name and its RUT give one `actor_id`; `actores.nombre` is the canonical name.
   receives ceded credits), `recurrente`, `titular`.
 - In SQL: `select grupo, rol, moneda, n_actos, total, primera_fecha, ultima_fecha from
   v_actor_resumen where actor_rut = '216605180015'`, and the acts in `v_actor_actos` with the
-  same filter (or `actor_id = ...`).
+  same filter (`actor_id = ...` for a natural person, whose RUT the summary omits).
 - Money: `total` is per `moneda` (UYU, USD, EUR, UR, UI): report each currency apart. One
   purchase is resolved several times (award, extension, payment, reiteration): never add
   `compras`, `pagos` and `gasto_observado` together as "what the company received".
 - Limits to state: links are rule-based. An act counts for an actor only if its summary
   (a prescription: its VISTO) names it or gives its RUT; `actor_id is null` in `v_actos` means not linked, never
-  "no company" or "nobody": say how many are left out. A consortium is its own actor. About half the organizations
+  "no company" or "nobody": say how many are left out. A consortium is its own actor. Half the organizations
   have a RUT; if `rut_fuente = 'registro'`, say it is from the national supplier register, not
   a resolution. Plate fines are never linked to actors.
 
@@ -357,7 +357,7 @@ Search with the right-hand column. Tell the user which official term you used.
 | el Intendente pidió permiso a la Junta | "remitir a consideración de la Junta Departamental un proyecto de decreto solicitando anuencia" |
 | barrio | "Servicio Centro Comunal Zonal Nº ...", "Municipio X" |
 
-If a term is not here, find the IMM's wording first (section 3).
+If a term is missing, find the IMM's wording first.
 
 ### 6. Citing
 
@@ -387,7 +387,7 @@ If a term is not here, find the IMM's wording first (section 3).
 
 - Answer in the language the user writes in. Keep official terms, department names and quotes
   in Spanish, with a short gloss when the user writes in another language.
-- Lead with the answer, then the method in one or two sentences, then the examples.
+- Lead with the answer, then the method (one or two sentences), then the examples.
 - Be neutral. A reiterated expense, a direct purchase or an exemption is a lawful mechanism;
   describe what the record says and leave judgement to the reader. Do not call anything
   irregular, illegal or a favour unless a resolution says so, and then quote it.

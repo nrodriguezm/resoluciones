@@ -498,6 +498,20 @@ def test_finding_4_the_allowlist_holds_even_if_the_file_has_more(served, http):
     assert "secreto has" not in hint and "secreto" not in json.dumps(remote(http, "describe_schema", {}))
 
 
+def test_plates_and_parcels_are_copied_as_they_are(full):
+    """Identifiers of a plate or a parcel, even with the digits of a C.I. of the same resolution."""
+    with sqlite3.connect(full) as c:
+        c.execute("insert into multas_matriculas (matricula, n_multas, n_resoluciones, n_sin_monto, puesto) values (?, 3, 1, 0, 1)", (f"S{CI6}",))
+        c.execute("insert into acto_expropiacion (resolucion_id, tramite, padrones, destino) values (2, 'designacion', ?, ?)",
+                  (CI6, f"cartera de tierras, C.I. {DOTTED}"))
+    target = public.serve_db_path()
+    publish.build(full, target, publish.load_key(), processes=1)
+    with sqlite3.connect(target) as c:
+        assert c.execute("select matricula, n_multas from v_multas_top_matriculas").fetchall() == [(f"S{CI6}", 3)]
+        padrones, destino = c.execute("select padrones, destino from acto_expropiacion").fetchone()
+    assert padrones == CI6 and destino.startswith("cartera de tierras") and DOTTED not in destino
+
+
 def test_every_table_of_the_schema_is_public_or_private(full):
     c = sqlite3.connect(full)
     names = {row[0] for row in c.execute("select name from sqlite_master where type = 'table'")}
