@@ -159,6 +159,8 @@ def summary_line(m: dict) -> str:
     )
     if m["failed_dates"]:
         line += f" failed_dates={','.join(m['failed_dates'])}"
+    if "listing" in m.get("aborted", ""):
+        line += " aborted=listings"          # the site is down: the loop waits and retries without limit
     return line
 
 

@@ -10,7 +10,8 @@ The loop passes its open descriptor to its own crawls (RESO_CRAWL_LOCK_FD). The 
 nothing: the descriptor must really be this lock file, and taking the lock through it only succeeds
 when the parent holds it or nobody does.
 
-The lock protects one data directory. Two hosts, or two data directories, are not covered.
+The lock protects one data directory (and the directory of the database, when RESO_DB_PATH puts it
+elsewhere). Two hosts, or two unrelated data directories, are not covered.
 """
 from __future__ import annotations
 
@@ -74,7 +75,17 @@ def _inherited_fd(path: Path) -> int | None:
 @contextmanager
 def crawl_lock(wait: float = WAIT_SECONDS):
     """Hold the crawl lock, or raise CrawlLocked."""
-    path = lock_path()
+    beside_db = Path(settings.DB_PATH).parent / ".crawl.lock"
+    with _hold(lock_path(), wait):
+        if beside_db.resolve() == lock_path().resolve():
+            yield
+        else:
+            with _hold(beside_db, wait):
+                yield
+
+
+@contextmanager
+def _hold(path: Path, wait: float):
     path.parent.mkdir(parents=True, exist_ok=True)
     inherited = _inherited_fd(path)
     fd = inherited if inherited is not None else os.open(path, os.O_RDWR | os.O_CREAT, 0o644)

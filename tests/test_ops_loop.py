@@ -3,6 +3,7 @@ the fake answers for every `uv run reso ...`, and proxies point nowhere where th
 import datetime as dt
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,7 +25,11 @@ FAKE_UV = r"""#!/usr/bin/env bash
 shift 2
 echo "$*" >>"$FAKE/calls"
 { : >&9; } 2>/dev/null && echo "$1" >>"$FAKE/has_fd9"
-if [ "$1" != crawl ]; then echo "$1: fake ok"; exit 0; fi
+if [ "$1" != crawl ]; then
+  [ "$1" = "${FAKE_SLOW:-}" ] && /bin/sleep 4
+  [ "$1" = "${FAKE_FAILS:-}" ] && { echo "$1: no luck"; exit 2; }
+  echo "$1: fake ok"; exit 0
+fi
 n=$(($(cat "$FAKE/n" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE/n"
 [ -n "${FAKE_CRAWL_SECONDS:-}" ] && /bin/sleep "$FAKE_CRAWL_SECONDS"
 line="0 crawl $3..$5: dates=1 (empty=0) listed=2 discovered=2 fetched=2 skipped=0 failed=0 pending=0"
@@ -140,6 +145,31 @@ def test_lock_outlives_the_loop_while_its_crawl_is_still_running(loop):
     assert not locks.is_held(lock)
 
 
+def test_a_stage_left_behind_by_a_kill_does_not_hold_the_lock(loop):
+    process = subprocess.Popen(["bash", str(SCRIPT), str(THIS_YEAR - 1)], env={**loop.env, "FAKE_SLOW": "parse"},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while "parse" not in loop.lines("calls") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    lock = loop.data / ".crawl.lock"
+    assert locks.is_held(lock)
+    process.kill()
+    process.wait()
+    time.sleep(0.3)
+    assert not locks.is_held(lock)                        # parse still has more than 3 s to go
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
+def test_descriptor_survives_the_real_uv_run(loop):
+    """bash -> uv run -> python: what the whole guard rests on."""
+    code = "from pipeline import locks\nwith locks.crawl_lock(wait=0): print('mine')"
+    shell = f"""exec 9>>"$RESO_DATA_DIR/.crawl.lock"; flock -n 9 || exit 1; export RESO_CRAWL_LOCK_FD=9
+uv run --no-sync python -c "{code}"; uv run --no-sync python -c "{code}" 9>&-"""
+    done = subprocess.run(["bash", "-c", shell], cwd=ROOT, env={**loop.env, "PATH": os.environ["PATH"]},
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout == "mine\n" and done.returncode != 0 and "CrawlLocked" in done.stderr
+
+
 def test_only_the_crawl_inherits_the_lock(loop):
     (loop.data / ".embed-enabled").touch()
     loop.run(THIS_YEAR, RESO_NOW="2027-01-04 10:00")
@@ -159,12 +189,16 @@ def test_manual_crawl_is_refused_while_the_lock_is_held(loop):
     with hold_lock(loop.data / ".crawl.lock"):
         done = reso_crawl(loop.env)
         assert done.returncode == locks.EXIT_LOCKED and "REFUSED" in done.stderr
+        # the database of the loop, reached with another data directory
+        elsewhere = {**loop.env, "RESO_DATA_DIR": str(loop.data.parent / "x"), "RESO_DB_PATH": str(loop.data / "r.db")}
+        assert reso_crawl(elsewhere).returncode == locks.EXIT_LOCKED
         # claiming to be the loop's child does not help without the loop's descriptor
         assert reso_crawl({**loop.env, "RESO_CRAWL_LOCK_FD": "9"}).returncode == locks.EXIT_LOCKED
 
 
 def test_lock_through_the_inherited_descriptor(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "DB_PATH", tmp_path / "r.db")
     with hold_lock(tmp_path / ".crawl.lock") as parent:
         with pytest.raises(locks.CrawlLocked):
             with locks.crawl_lock(wait=0):
@@ -261,6 +295,8 @@ def test_full_block_sleep_is_two_hours(loop):
     ("0 crawl a..b: dates=31 (empty=0) listed=9 discovered=9 fetched=7 skipped=0 failed=2 pending=2", "2", 1800, True),
     ("0 crawl a..b: dates=30 (empty=0) listed=9 discovered=9 fetched=9 skipped=0 failed=0 pending=0"
      " failed_dates=2026-10-04", "3", 1800, True),
+    ("0 crawl a..b: dates=0 (empty=0) listed=0 discovered=0 fetched=0 skipped=0 failed=0 pending=0"
+     " failed_dates=2026-10-01,2026-10-02 aborted=listings", "1", 1800, True),
 ])
 def test_failures_wait_and_ask_for_a_retry(loop, answer, code, slept, stages):
     (loop.data / "logs").mkdir()
@@ -285,13 +321,34 @@ def test_listing_that_always_fails_is_given_up_after_three_tries(loop):
     assert "WARNING" in loop.log
 
 
+def test_site_outage_never_skips_a_month(loop):
+    start_at_december(loop)
+    loop.run(PAST, script=["0 crawl x: fetched=0 pending=0 failed_dates=a,b aborted=listings"], STOP_AFTER=str(6 * 6))
+    assert {c.split()[2] for c in loop.crawls()} == {f"{PAST}-12-01"} and len(loop.crawls()) == 6
+
+
+def test_warning_after_the_summary_does_not_hide_it(loop):
+    (loop.data / "logs").mkdir()
+    fake = loop.data.parent / "bin" / "uv"
+    fake.write_text(FAKE_UV.replace('exit "${line%% *}"', 'echo "ResourceWarning: x" >&2\nexit "${line%% *}"'))
+    assert loop.call("process_range 2026-10-01 2026-10-31 >/dev/null; echo $?") == "0"
+
+
+def test_loop_stops_when_its_own_crawl_is_refused(loop):
+    start_at_december(loop)
+    assert loop.run(PAST, script=["4 crawl: REFUSED"]).returncode == locks.EXIT_LOCKED
+    assert len(loop.crawls()) == 1
+
+
 def test_disk_ceiling_stops_the_loop(loop):
     assert loop.run(THIS_YEAR, 0).returncode == 1
     assert loop.crawls() == [] and "STOP" in loop.log
 
 
 @pytest.mark.parametrize("name, value", [("RESO_KEEP_INTERVAL_HOURS", "0"), ("RESO_LATE_INTERVAL_DAYS", "x"),
-                                         ("RESO_LOG_KEEP", "0"), ("RESO_KEEP_FROM_HOUR", "08")])
+                                         ("RESO_LOG_KEEP", "0"), ("RESO_KEEP_FROM_HOUR", "08"),
+                                         ("RESO_KEEP_UNTIL_HOUR", "8"), ("RESO_KEEP_DAYS", "89"),
+                                         ("RESO_BLOCK_SLEEP", "0"), ("RESO_REQUEST_DELAY", "2,5")])
 def test_bad_configuration_is_refused(loop, name, value):
     done = loop.run(THIS_YEAR, **{name: value})
     assert done.returncode == 2 and "must be" in done.stderr and loop.lines("calls") == []
@@ -346,6 +403,12 @@ def test_keep_current_checks_once_and_logs_what_was_late(loop):
     loop.run(THIS_YEAR - 1, RESO_NOW="2027-01-04 16:00", STOP_AFTER="4")                  # a restart, 6 h later
     assert loop.crawls()[1:] == ["crawl --from 2026-12-01 --to 2027-01-03 --report-new"]
     assert sum(c.startswith("digest") for c in loop.lines("calls")) == 1                  # once a day
+
+
+def test_failed_digest_is_tried_again_with_the_next_check(loop):
+    at_floor(loop)
+    loop.run(THIS_YEAR - 1, RESO_NOW="2027-01-04 10:00", FAKE_FAILS="digest")
+    assert "digest FAILED (exit 2): digest: no luck" in loop.log and not (loop.data / ".keep-last-digest").exists()
 
 
 def test_keep_current_stays_due_after_a_block(loop):

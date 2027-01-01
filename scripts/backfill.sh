@@ -13,7 +13,7 @@
 # Environment (defaults in brackets):
 #   RESO_DATA_DIR [data]
 #   RESO_REQUEST_DELAY [2.5]          seconds between requests; `reso crawl` never goes below 2.5
-#   RESO_BLOCK_SLEEP [7200]           pause after the site's bot protection answers
+#   RESO_BLOCK_SLEEP [7200]           pause after the site's bot protection answers; 7200 at least
 #   RESO_KEEP_INTERVAL_HOURS [6]      keep current: hours between checks of the last two months
 #   RESO_KEEP_DAYS [12345]            ... on these weekdays (1 = Monday ... 7 = Sunday)
 #   RESO_KEEP_FROM_HOUR [8], RESO_KEEP_UNTIL_HOUR [20]   ... starting inside this window, local time
@@ -29,6 +29,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 START_YEAR="${1:-2022}"
 MAX_GB="${2:-50}"
 DATA_DIR="${RESO_DATA_DIR:-data}"
+export RESO_DATA_DIR="$DATA_DIR"      # the same directory, so the same lock, for every stage
 # Gentle on purpose: a faster crawl got this machine challenged by the site's bot protection.
 export RESO_REQUEST_DELAY="${RESO_REQUEST_DELAY:-2.5}"
 BLOCK_SLEEP="${RESO_BLOCK_SLEEP:-7200}"
@@ -51,6 +52,7 @@ BLOCKED_UNTIL="$DATA_DIR/.blocked-until"
 LAST_RECENT="$DATA_DIR/.keep-last-recent"
 LAST_LATE="$DATA_DIR/.keep-last-late"
 LAST_DIGEST="$DATA_DIR/.keep-last-digest"
+KEEP_TRIES=0
 
 check_config() {
   local name
@@ -63,6 +65,18 @@ check_config() {
   done
   if ((KEEP_INTERVAL_HOURS < 1 || LATE_INTERVAL_DAYS < 1 || LOG_KEEP < 1 || LOG_MAX_BYTES < 1)); then
     echo "backfill: intervals and log limits must be at least 1" >&2
+    return 2
+  fi
+  if ((BLOCK_SLEEP < 7200)); then
+    echo "backfill: RESO_BLOCK_SLEEP must be at least 7200 (the wait after a block is not negotiable)" >&2
+    return 2
+  fi
+  if ! [[ "$RESO_REQUEST_DELAY" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "backfill: RESO_REQUEST_DELAY must be a number, got '$RESO_REQUEST_DELAY'" >&2
+    return 2
+  fi
+  if ! [[ "$KEEP_DAYS" =~ ^[1-7]+$ ]] || ((KEEP_FROM_HOUR >= KEEP_UNTIL_HOUR || KEEP_UNTIL_HOUR > 24)); then
+    echo "backfill: the keep-current schedule must be weekdays 1 to 7 and hours FROM < UNTIL <= 24: it would never run" >&2
     return 2
   fi
 }
@@ -143,20 +157,28 @@ wait_out_block() {
   nap "$left" "waiting after a block"
 }
 
-stage() {  # name: one local stage; its last line goes to the log
+stage() {  # name [options]: one local stage; its last line goes to the log. Returns its exit code.
+  local out rc
   beat "$1"
-  log "$(uv run reso "$1" 2>&1 9>&- | tail -1)"
+  # Without the lock, pipe and subshell included: a stage left behind by a kill must not hold it.
+  out=$(exec 9>&-; uv run reso "$@" 2>&1 | tail -1)
+  rc=$?
+  [ "$rc" = 0 ] || out="$1 FAILED (exit $rc): $out"
+  log "$out"
+  return "$rc"
 }
 
 # Crawl a range and run the local stages on it. Every failure has already slept when it returns.
-#   0 done   1 blocked or broken: retry   2 documents pending: retry   3 only listings failed: retry
+#   0 done   1 blocked, site down or broken: retry   2 documents pending: retry   3 only listings failed: retry
 process_range() {  # from to [extra crawl options]
   local out last_line rc incomplete=0
   wait_out_block
   beat "crawl $1..$2"
   out=$(uv run reso crawl --from "$1" --to "$2" "${@:3}" 2>&1)
   rc=$?
-  last_line=$(tail -1 <<<"$out")
+  # The summary, wherever it is: a warning printed after it must not hide a good crawl.
+  last_line=$(grep '^crawl .*fetched=' <<<"$out" | tail -1)
+  [ -n "$last_line" ] || last_line=$(tail -1 <<<"$out")
   grep '^crawl new:' <<<"$out" | while IFS= read -r line; do log "$line"; done
   log "$last_line"
   if [ "$rc" = 3 ] || grep -q 'BLOCKED' <<<"$last_line"; then
@@ -166,6 +188,10 @@ process_range() {  # from to [extra crawl options]
     nap "$BLOCK_SLEEP" "waiting after a block"
     return 1
   fi
+  if [ "$rc" = "$EXIT_LOCKED" ]; then
+    log "STOP: the crawl was refused by a lock that this loop should hold; not retrying"
+    exit "$EXIT_LOCKED"
+  fi
   if [ "$rc" != 0 ] || ! grep -q 'fetched=' <<<"$last_line"; then
     # Not a crawl summary: the command itself failed (broken install, disk, database).
     log "crawl did not run for $1..$2 (exit $rc); sleeping 15 min before retrying"
@@ -174,7 +200,9 @@ process_range() {  # from to [extra crawl options]
   fi
   # The crawl gave up with work still to do (usually the start of a block, or a site in trouble).
   # Process what arrived, then wait and retry this range instead of moving on.
-  if grep -Eq 'pending=[1-9]' <<<"$last_line"; then
+  if grep -q 'aborted=listings' <<<"$last_line"; then
+    incomplete=1      # the site is down, which says nothing about this range: never give it up
+  elif grep -Eq 'pending=[1-9]' <<<"$last_line"; then
     incomplete=2
   elif grep -q 'failed_dates=' <<<"$last_line"; then
     incomplete=3
@@ -273,20 +301,19 @@ keep_step() {  # one turn of the second phase
   # Daily digest to Telegram: only new watch hits are reported (watch_hits); a no-op without a token.
   today=$(date -d "@$(now_epoch)" +%F)
   if [ "$(cat "$LAST_DIGEST" 2>/dev/null)" != "$today" ]; then
-    log "digest: $(uv run reso digest --days 7 --send -o /dev/null 2>&1 9>&- | tail -1)"
-    write_state "$LAST_DIGEST" "$today"
+    # A failure (no token, Telegram down) is tried again with the next check.
+    stage digest --days 7 --send -o /dev/null && write_state "$LAST_DIGEST" "$today"
   fi
 }
 
 main() {
   check_config || exit 2
-  mkdir -p "$DATA_DIR/logs"
+  mkdir -p "$DATA_DIR/logs" || exit 2
   take_lock || exit $?
   log "backfill start: down to $START_YEAR, limit ${MAX_GB}G"
   backfill
   log "backfill complete; keeping current: last two months every ${KEEP_INTERVAL_HOURS}h" \
       "(weekdays $KEEP_DAYS, ${KEEP_FROM_HOUR}-${KEEP_UNTIL_HOUR}h), last $LATE_MONTHS months every ${LATE_INTERVAL_DAYS} days"
-  KEEP_TRIES=0
   while true; do
     disk_ok || exit 1
     keep_step

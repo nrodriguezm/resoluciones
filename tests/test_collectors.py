@@ -342,7 +342,8 @@ def test_crawl_stops_asking_after_consecutive_listing_failures(workspace):
                               log=lambda *a, **k: None)
     assert len(asked) == crawl.MAX_CONSECUTIVE_FAILURES
     assert len(metrics["failed_dates"]) == 30 and "listing" in metrics["aborted"]
-    assert "failed_dates=2026-12-01," in crawl.summary_line(metrics)      # what the loop retries on
+    line = crawl.summary_line(metrics)
+    assert "failed_dates=2026-12-01," in line and line.endswith(" aborted=listings")      # what the loop retries on
 
 
 def test_report_new_says_which_months_and_offices_were_late(workspace, index_bytes, monkeypatch, capsys):
@@ -364,6 +365,6 @@ def test_request_delay_has_a_floor():
 
     def delay(value):
         code = "from pipeline.config import settings; print(settings.REQUEST_DELAY_SECONDS)"
-        env = {"PATH": "", "RESO_REQUEST_DELAY": value} if value else {"PATH": ""}
+        env = {"PATH": ""} if value is None else {"PATH": "", "RESO_REQUEST_DELAY": value}
         return float(subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout)
-    assert (delay("0.1"), delay(""), delay("4")) == (2.5, 2.5, 4.0)
+    assert (delay(None), delay("0.1"), delay("-1"), delay("nan"), delay(""), delay("4")) == (2.5, 2.5, 2.5, 2.5, 2.5, 4.0)

@@ -45,7 +45,7 @@ what is missing. A restart during the 2-hour wait after a block waits out the re
 code 4** without any request. The kernel frees the lock when the process ends, so nothing stale is left
 after a crash or a container restart; never delete the file by hand. It works between containers and
 the host because they share the file, but it covers **one data directory**: a crawl on another machine
-or with another `RESO_DATA_DIR` is not stopped by it.
+or with another data directory is not stopped by it.
 
 Manual crawls therefore need the loop stopped. `RESO_REQUEST_DELAY` can only slow a crawl down: values
 under 2.5 s are ignored.
@@ -78,11 +78,12 @@ that line is how to confirm that /1500 and /4700 publish late. If they publish l
 `RESO_LATE_MONTHS`.
 
 - The times of the last checks are files, so a restart does not repeat a check.
-- A block is handled as in the backfill: wait 2 hours, try again. The check stays due.
+- A block is handled as in the backfill: wait 2 hours (`RESO_BLOCK_SLEEP` can only make it longer), try again. The check stays due.
 - A check that ends with documents or listings missing is retried after 30 minutes, at most 3 times; the
   rest is left to the next check, with a `WARNING` in the log. In the backfill a month with pending
   documents is retried without limit, and one where only listings fail is left after 3 tries (`reso status`
-  keeps showing it as incomplete).
+  keeps showing it as incomplete). When five listings in a row fail the site is down: the crawl stops asking
+  and the loop retries every 30 minutes, without giving the range up.
 - After an outage longer than the late window, delete `.backfill-next-month`: the loop walks all the
   months again (listings only for what it already has).
 

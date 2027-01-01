@@ -23,7 +23,7 @@ USER_AGENT = os.getenv("RESO_USER_AGENT", "Mozilla/5.0 (X11; Linux x86_64) resol
 # variable can slow the crawler down, never speed it up.
 MIN_REQUEST_DELAY_SECONDS = 2.5
 REQUEST_DELAY_SECONDS = max(
-    MIN_REQUEST_DELAY_SECONDS, float(os.getenv("RESO_REQUEST_DELAY", str(MIN_REQUEST_DELAY_SECONDS)))
+    MIN_REQUEST_DELAY_SECONDS, float(os.getenv("RESO_REQUEST_DELAY") or MIN_REQUEST_DELAY_SECONDS)
 )
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("RESO_REQUEST_TIMEOUT", "40"))
 
