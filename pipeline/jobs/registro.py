@@ -7,8 +7,8 @@ header `rut,nombre,estado,nombre_norm`, one row per RUT. It is optional data and
 - A file that cannot be used (bad header, or less than half of the rows already loaded, as in a copy cut
   short) is not loaded: the table keeps what it has and the metrics of the run say why.
 - Rows with an invalid RUT are skipped. So is every name that does not say it is an organization (no legal
-  form, no word such as COOPERATIVA or CLUB): the register also lists sole proprietors, and this database
-  must not become a directory of people.
+  form at its end, no first word such as COOPERATIVA or CLUB): the register also lists sole proprietors, and this
+  database must not become a directory of people. The query tools cannot read the table either.
 
 nombre_norm is computed here (transforms/registro_rut.palabras); the column of the file is not used.
 """

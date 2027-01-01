@@ -493,6 +493,9 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
     def org_names(members) -> list[str]:
         return [ents[m][1] for m in members if ents[m][0] == "organizacion"]
 
+    def escritos(members) -> list[str]:          # with the accents and signs that valor_norm has lost
+        return [ents[m][2] for m in members if ents[m][0] == "organizacion"]
+
     # RUT of each group: next to one of its names ('rut'), else the single RUT of the acts that name it.
     ruts: dict[int, Counter] = defaultdict(Counter)          # group root -> {rut: observations}
     for entity_id, counter in _rut_owners(conn).items():
@@ -576,7 +579,8 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
         por_nombre: dict[str, list[int]] = defaultdict(list)
         for root, members in sorted(groups.items()):
             names = org_names(members)
-            if final_ruts.get(root) or es_persona(members) or any(act.is_public_body(n) for n in names):
+            if final_ruts.get(root) or es_persona(members) or any(act.is_public_body(n) for n in names) or any(
+                    rr.apellido_sa(n) for n in escritos(members)):
                 continue
             seguros, dudosos = registro.candidatos(names)
             if len(seguros) == 1:
@@ -587,9 +591,11 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
         for rut, roots in sorted(por_nombre.items()):
             dueno = sorted(duenos.get(rut, []))
             names = org_names(groups[dueno[0]]) if dueno else []
+            escrito = escritos(groups[dueno[0]]) if dueno else []
             oficial = registro.por_rut[rut][0]
             if dueno and (len(dueno) > 1 or es_persona(groups[dueno[0]]) or any(act.is_public_body(n) for n in names)
-                          or not all(rr.compatible(n, oficial) for n in names)):
+                          or any(rr.apellido_sa(n) for n in escrito)
+                          or not all(rr.compatible(n, oficial, e) for n, e in zip(names, escrito))):
                 dudas.extend((root, "rut_de_otro_actor", rut, dueno[0]) for root in roots)
                 continue
             for root in [*dueno, *roots][1:]:
@@ -676,10 +682,13 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
             actor.update(rut_nombre=oficial, rut_estado=estado)
         seguros: set[str] = set()
         names = org_names(groups.get(actor["actor_id"], ()))
-        if registro and not actor["posible_persona_fisica"] and actor["rut_fuente"] == "texto":
+        if registro and not actor["posible_persona_fisica"] and actor["rut_fuente"] == "texto" and not any(
+                rr.apellido_sa(n) for n in escritos(groups.get(actor["actor_id"], ()))):
             seguros, _ = registro.candidatos(names)
         if not actor["rut_valido"]:
             revisar(actor, "rut_invalido", rut, min(seguros) if len(seguros) == 1 else None)
+        elif not rr.estructura_usual(rut):
+            revisar(actor, "rut_estructura", rut, min(seguros) if len(seguros) == 1 and rut not in seguros else None)
         elif seguros and rut not in seguros:
             for sugerido in seguros:
                 revisar(actor, "otro_rut", rut, sugerido)

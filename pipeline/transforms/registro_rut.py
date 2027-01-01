@@ -18,6 +18,7 @@ is no fuzzy matching. Near misses are not used: they are only reported (table ru
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 
 from pipeline.transforms import actores as act
@@ -38,6 +39,12 @@ def rut_valido(rut: str | None) -> bool:
     return digit == int(rut[11])           # a remainder of 10 has no check digit: never equal
 
 
+def estructura_usual(rut: str) -> bool:
+    """Office 01 to 22 and 00 in positions 9 and 10, as in every RUT of the register. Another shape is no proof of a
+    mistake: it is only reported."""
+    return "01" <= rut[:2] <= "22" and rut[8:10] == "00"
+
+
 # ---------------------------------------------------------------- names
 
 _FORMS = [(re.compile(rf"(?<![A-Z0-9&])(?:{pattern})(?![A-Z0-9&])"), code) for pattern, code in (
@@ -55,23 +62,40 @@ _TAIL_RE = re.compile(r" (?:EN FORMACION|EN LIQUIDACION|DISUELTA LEY 19 ?288)$")
 _DIGITS_APART_RE = re.compile(r"(?<=\d) (?=\d)")
 
 MIN_CON_FORMA = 3       # letters of the stem, in a name with a legal form ('ICM SA')
+MIN_PALABRA = 5         # letters of a word that can identify a company by itself
 MIN_SIN_FORMA = 8       # ... and in one without it, which also needs two words ('CLUB NEPTUNO')
 # First digits of a RUT: the office of the DGI that gave it. 21 is Montevideo, 22 has the newest
 # numbers. A same-named company or club of another departamento is the main cause of a wrong match.
 SERIES = ("21", "22")
 # Words that say what kind of organization it is, not which one. Compared by their first letters, like
 # names_related does: CONSTRUCCION, CONSTRUCTORA and CONSTRUCCIONES are one.
-_COMUNES = (act._NONPROFIT_WORDS | pf.ORG_MARKERS) - {"URUGUAY"} | frozenset(
+_COMUNES = act._NONPROFIT_WORDS | pf.ORG_MARKERS | act._GENERIC_WORDS | frozenset(
     "SOCIAL DEPORTIVO ATLETICO TRABAJO VIVIENDA MONTEVIDEO SEGURIDAD SEGUROS AUTOMOTORES".split())
 _RAICES_COMUNES = frozenset(word[:act.STEM_CHARS] for word in _COMUNES if len(word) >= act.STEM_CHARS)
-# Words that only an organization has in its name, anywhere in it. The two-letter forms (SA, SC, SL ...)
-# count only at the end: in the middle they are somebody's initials.
-_ORGANIZACION = pf.ORG_MARKERS | act._NONPROFIT_WORDS | {w for w in pf.LEGAL_SUFFIXES - FORMS if len(w) > 2}
+# What a name must have to be loaded from the register: a legal form at its end, one of the long foreign forms, or
+# one of these as its first word. pf.ORG_MARKERS is too wide here: TALLER, ESTUDIO or TRANSPORTES also start the
+# trade name of a person, and CAMARA, IGLESIA or URUGUAY are surnames and given names.
+_FORMAS_LARGAS = frozenset("SAU SCA SCS INC LLC LTD CORP GMBH PLC".split())
+_ENTIDADES = frozenset("""
+    ASOCIACION FUNDACION CLUB COOPERATIVA SINDICATO FEDERACION CONFEDERACION COMISION CONSORCIO UNIVERSIDAD
+    INSTITUTO INSTITUCION MUTUALISTA FIDEICOMISO MINISTERIO INTENDENCIA BANCO EMBAJADA CONGREGACION CORPORACION
+""".split())
+_DE_HECHO_RE = re.compile(r"\b(?:SOCIEDAD|SOC) DE HECHO\b|\bS D? ?H$")
+# The surname: 'Silva Sá' is not 'SILVA SA'. Without the accent nobody can tell.
+_SA_CON_ACENTO_RE = re.compile(r"\bS[ÁÀÃÂ]\b", re.I)
+# Parties joined by a sign ('A - B', 'A / B'), lost in entities.valor_norm: only the name as written has it.
+_UNIDOS_RE = re.compile(r"\s[-–—]+\s|(?<!\bS)/(?!C\b)", re.I)
+
+
+def apellido_sa(nombre: str | None) -> bool:
+    """Has the name the word 'Sá', a surname that without its accent looks like a legal form?"""
+    return bool(_SA_CON_ACENTO_RE.search(unicodedata.normalize("NFC", nombre or "")))
 
 
 def palabras(nombre: str | None) -> list[str]:
     """Words of a name without accents or punctuation, legal forms as codes."""
-    text = re.sub(r"[^A-Z0-9&]+", " ", norm(nombre)).strip()
+    text = _SA_CON_ACENTO_RE.sub("SAA", unicodedata.normalize("NFC", nombre or ""))      # the surname, not the form
+    text = re.sub(r"[^A-Z0-9&]+", " ", norm(text)).strip()
     for pattern, code in _FORMS:
         text = pattern.sub(code, text)
     while (shorter := _TAIL_RE.sub("", text)) != text:
@@ -87,31 +111,52 @@ def clave(nombre: str | None) -> tuple[str, str, int]:
 
 
 def es_organizacion(nombre: str) -> bool:
-    """Does the name itself say it is not a natural person's: a legal form, an organization word, a public body?
-    Stricter than persona_fisica.looks_like_person, which needs the names of the corpus to decide. A 'sociedad
-    de hecho' is a partnership named after its members."""
-    text = " ".join(palabras(nombre)).replace("SOCIEDAD DE HECHO", " ")
-    tokens = text.split()
-    return bool(tokens) and (tokens[-1] in FORMS | pf.LEGAL_SUFFIXES or bool(_ORGANIZACION.intersection(tokens))
-                             or act.is_public_body(text))
+    """Does the name itself say that it is not a natural person's? Used to load the register, so a doubt is a no:
+    a real organization left out costs one RUT, a person let in is a person in the database. A 'sociedad de
+    hecho' is a partnership named after its members."""
+    tokens = palabras(nombre)
+    text = " ".join(tokens)
+    if len(tokens) < 2 or apellido_sa(nombre) or _DE_HECHO_RE.search(text):
+        return False
+    return tokens[-1] in FORMS or tokens[0] in _ENTIDADES or not _FORMAS_LARGAS.isdisjoint(tokens[1:])
 
 
 def es_conjunto(nombre: str) -> bool:
-    """A name that may join several parties: 'CONSORCIO A - B', 'A Y B SA'."""
-    return not {"CONSORCIO", "Y", "E"}.isdisjoint(palabras(nombre))
+    """A name that may join several parties: 'CONSORCIO A', 'A Y B SA', 'A - B', 'A / B', 'A SA B SRL'."""
+    tokens = palabras(nombre)
+    return (not {"CONSORCIO", "Y", "E"}.isdisjoint(tokens) or "UNION TRANSITORIA" in " ".join(tokens)
+            or not FORMS.isdisjoint(tokens[:-1]) or bool(_UNIDOS_RE.search(nombre)))
 
 
-def compatible(nombre: str, oficial: str) -> bool:
-    """May `nombre`, printed with a RUT, be the company the register calls `oficial`? The same key, a
-    distinctive word in common ('COOPERATIVA' or 'CONSTRUCCIONES' do not count) or its acronym. A joint name
-    only when it is the same: it has a word in common with each of its members."""
+def _distintivas(nombre: str) -> list[str]:
+    """The words that say which organization it is. A saint is one word with its name: 'SAN JOSE', 'SANTA ROSA'."""
+    text = re.sub(r"\b(SAN|SANTA|SANTO) (?=[A-Z])", r"\1", " ".join(palabras(nombre)))
+    return [w for w in text.split() if len(w) > 2 and w not in FORMS and w not in _COMUNES
+            and w[:act.STEM_CHARS] not in _RAICES_COMUNES]
+
+
+def _misma_palabra(a: str, b: str) -> bool:
+    """Equal, or singular and plural ('HORMIGON', 'HORMIGONES'); 'MARTIN' and 'MARTINEZ' are two."""
+    a, b = sorted((a, b), key=len)
+    return a == b or (len(a) >= MIN_PALABRA and b in (a + "S", a + "ES"))
+
+
+def compatible(nombre: str, oficial: str, escrito: str = "") -> bool:
+    """May `nombre`, printed with a RUT, be the company the register calls `oficial`? The same key; or all the
+    distinctive words of one name are in the other, and one of them is a real word (five letters, no digits); or one
+    is the acronym of the other. One word in common is not enough: 'SAN JOSE' and 'SAN MARCOS' are two. A joint
+    name only when it is the same: it has the words of each of its members. `escrito` is `nombre` with its signs."""
     if clave(nombre)[:2] == clave(oficial)[:2]:
         return True
-    if es_conjunto(nombre) or es_conjunto(oficial):
+    if es_conjunto(nombre) or es_conjunto(oficial) or es_conjunto(escrito):
         return False
-    a, b = (" ".join(w for w in palabras(n) if len(w) > 2 and w not in FORMS and w not in _COMUNES
-                     and w[:act.STEM_CHARS] not in _RAICES_COMUNES) for n in (nombre, oficial))
-    return act.names_related(a, b)
+    if _misma_palabra(clave(nombre)[0], clave(oficial)[0]):        # 'HILO FILM' and 'HILOFILMS'
+        return True
+    corto, largo = sorted((_distintivas(nombre), _distintivas(oficial)), key=len)
+    if (any(len(w) >= MIN_PALABRA and w.isalpha() for w in corto)
+            and all(any(_misma_palabra(w, x) for x in largo) for w in corto)):
+        return True
+    return len(corto) == 1 and len(largo) >= 2 and "".join(w[0] for w in largo).startswith(corto[0])
 
 
 def parecido(nombre: str, oficial: str) -> bool:
@@ -127,10 +172,12 @@ class Registro:
     def __init__(self, rows=()):
         self.por_rut: dict[str, tuple[str, str | None]] = {}
         self._por_clave: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)    # -> {rut: form as written}
+        self._por_nombre: dict[str, set[str]] = defaultdict(set)                      # stem -> RUTs, any form
         for rut, nombre, estado in rows:
             self.por_rut[rut] = (nombre, estado)
             stem, forma, _ = clave(nombre)
             self._por_clave[stem, _familia(forma)][rut] = forma
+            self._por_nombre[stem].add(rut)
 
     def __bool__(self) -> bool:
         return bool(self.por_rut)
@@ -144,6 +191,8 @@ class Registro:
             corto = len(stem) < MIN_SIN_FORMA or n_palabras < 2
         found = self._por_clave.get((stem, _familia(forma)), {})
         if corto or len(found) != 1:        # SRL and LTDA are one family: 'X SRL' and 'X LTDA' make it ambiguous
+            return None, None
+        if not forma and len(self._por_nombre[stem]) > 1:     # 'X' when there is also an 'X SA': texts often omit the form
             return None, None
         (rut, escrita), = found.items()
         if escrita != forma:

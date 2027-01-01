@@ -367,13 +367,14 @@ An actor is one real-world party: `empresa`, `organismo_publico`, `organizacion`
 
 | Column | Meaning |
 |---|---|
-| `rut_fuente` | `texto`: a resolution prints the RUT. `registro`: no text prints it, it was found by name in the register. An answer must say which |
+| `rut_fuente` | `texto`: a resolution prints the RUT. `registro`: no text prints it with the name, it was found by name in the register. An answer must say which |
 | `rut_valido` | 0: the check digit is wrong, so the source has a typo. The number is kept as printed |
 | `rut_estado`, `rut_nombre` | status and official name of the RUT in the register; null when it is not there, and always null for natural persons |
 
 `n_ruts` still counts the RUTs seen in the texts (0 for a RUT of the register). `rut_revision` lists
-what a person should check: wrong check digits, names and RUTs that disagree with the register, and
-matches that were held back.
+what a person should check: wrong check digits, RUTs of an unusual shape, names and RUTs that disagree
+with the register, and matches that were held back. The register itself (`rut_registro`) is not open to
+`sql_query`.
 
 ```bash
 uv run reso sql "select motivo, count(*) from rut_revision group by 1 order by 2 desc"

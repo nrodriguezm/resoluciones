@@ -34,6 +34,13 @@ def test_check_digit():
     # a remainder that has no check digit (10) is never valid
     assert any(not any(rr.rut_valido(f"21{n:09d}{d}") for d in "0123456789") for n in range(5_000_000, 5_000_030))
     assert not any(rr.rut_valido(placeholder) for placeholder in ("000000000000", "210000000000", "990000000011"))
+    assert rr.rut_valido("210001070010")                 # the sum is a multiple of 11: the digit is 0, not 11
+    assert rr.rut_valido("010001010015") and not rr.rut_valido("000001000012")     # 00 is no office, whatever the digit
+
+
+def test_usual_shape():
+    assert rr.estructura_usual("211763350018") and rr.estructura_usual("010001010015")
+    assert not rr.estructura_usual("231763350018") and not rr.estructura_usual("211763351018")
 
 
 @pytest.mark.parametrize("a, b", [
@@ -46,6 +53,9 @@ def test_check_digit():
     ("H Y F Hilados SA", "HYF HILADOS S A"),
     ("Hilos & Agujas SA", "HILOS Y AGUJAS S.A"),
     ("Compañía Inventada de Hilos SA", "CIA. INVENTADA DE HILOS S.A"),
+    ("Hilados S.A.D.", "HILADOS SOCIEDAD ANONIMA DEPORTIVA"),
+    ("Hilados S.C.", "HILADOS SOCIEDAD COLECTIVA"),
+    ("HILADOS SA", "HILADOS S.A. EN LIQUIDACION DISUELTA LEY 19.288"),
 ])
 def test_same_name(a, b):
     assert rr.clave(a)[:2] == rr.clave(b)[:2]
@@ -57,6 +67,8 @@ def test_same_name(a, b):
     ("HILADOS FICTICIOS SA", "HILADOS FICTICIO SA"),
     ("HILADOS FICTICIOS Y QUIMERA SA", "HILADOS FICTICIOS SA"),
     ("COOPERATIVA 1 23", "COOPERATIVA 12 3"),
+    ("Mengano Sá", "MENGANO S.A."),                      # a surname, not a legal form
+    ("Mengano Sa\u0301", "MENGANO SA"),                   # the same with a combining accent
 ])
 def test_different_names(a, b):
     assert rr.clave(a)[:2] != rr.clave(b)[:2]
@@ -89,6 +101,21 @@ def test_only_safe_matches():
     assert registro.buscar("KARAMBOLA") == (None, None)                               # one word, no legal form
 
 
+def test_names_without_legal_form():
+    registro = rr.Registro([
+        (rut(1), "CLUB QUIMERA", None), (rut(2, "22"), "RED DE HILOS", None),
+        (rut(3), "RED ABCD", None), (rut(4), "RED ABCDE", None),                       # 7 and 8 letters
+        (rut(5), "ESTUDIO ZAFIRO", None), (rut(6), "ESTUDIO ZAFIRO S.A.", None),
+        (rut(7), "CLUB DE LANA", None), (rut(8, "15"), "CLUB DE LANA", None),
+    ])
+    assert registro.buscar("Club Quimera") == (rut(1), None)
+    assert registro.buscar("RED DE HILOS") == (rut(2, "22"), None)
+    assert registro.buscar("RED ABCD") == (None, None) and registro.buscar("RED ABCDE") == (rut(4), None)
+    assert registro.buscar("ESTUDIO ZAFIRO") == (None, None)            # it may be the S.A. with its form left out
+    assert registro.buscar("ESTUDIO ZAFIRO SA") == (rut(6), None)
+    assert registro.buscar("CLUB DE LANA") == (None, None)              # two, although one is of another departamento
+
+
 @pytest.mark.parametrize("nombre, oficial, esperado", [
     ("TALLER QUIMERA", "BORDADOS QUIMERA SRL", True),
     ("BQF SA", "BORDADOS QUIMERA FICTICIA SRL", True),                       # its acronym
@@ -100,9 +127,28 @@ def test_only_safe_matches():
     ("CONSORCIO HILADOS FICTICIOS Y TELAS SUELTAS", "HILADOS FICTICIOS SA", False),
     ("HILADOS FICTICIOS SA", "HILADOS FICTICIOS S A Y TELAS SUELTAS S A", False),
     ("HILADOS Y TELAS SA", "HILADOS Y LANAS SA", False),
+    ("ASOCIACION PARA LA CULTURA", "FUNDACION PARA EL DESARROLLO", False),
+    ("TRANSPORTES SAN JOSE SA", "CONSTRUCCIONES SAN MARCOS SRL", False),
+    ("BORDADOS SANTA QUIMERA SA", "TELAS SANTA FICTICIA SA", False),
+    ("TALLER SAN QUIMERO", "BORDADOS SAN QUIMERO SA", True),
+    ("COOPERATIVA 2000", "SERVICIOS 2000 SA", False),
+    ("SEGUROS DEL URUGUAY SA", "HILADOS DEL URUGUAY SA", False),
+    ("HILADOS DEL SUR SA", "HILADOS FICTICIOS SA", False),                   # one word in common, the others differ
+    ("TELAS MARTIN SA", "TELAS MARTINEZ SA", False),
+    ("HILO FILMS LTDA", "HILOFILM LTDA", True),
+    ("HILADOS FICTICIOS - TELAS SUELTAS", "HILADOS FICTICIOS S.A.", False),
+    ("HILADOS FICTICIOS / TELAS SUELTAS", "HILADOS FICTICIOS S.A.", False),
+    ("UNION TRANSITORIA HILADOS FICTICIOS TELAS", "HILADOS FICTICIOS S.A.", False),
+    ("HILADOS FICTICIOS SA TELAS SUELTAS SA", "HILADOS FICTICIOS S.A.", False),
 ])
 def test_compatible_names(nombre, oficial, esperado):
     assert rr.compatible(nombre, oficial) is esperado
+
+
+def test_the_name_as_written_shows_a_joint_name():
+    assert rr.compatible("HILADOS FICTICIOS TELAS", "HILADOS FICTICIOS SA")
+    assert not rr.compatible("HILADOS FICTICIOS TELAS", "HILADOS FICTICIOS SA", "Hilados Ficticios – Telas")
+    assert not rr.es_conjunto("HILADOS-FICTICIOS S/A") and not rr.es_conjunto("Hilados S.A.")
 
 
 def test_reported_as_another_name_only_when_nothing_is_shared():
@@ -113,6 +159,12 @@ def test_reported_as_another_name_only_when_nothing_is_shared():
 
 @pytest.mark.parametrize("nombre, esperado", [
     ("HILADOS FICTICIOS S.A.", True), ("CLUB DE BORDADO", True), ("QUIMERA INC (SUCURSAL)", True),
+    ("COOPERATIVA 2000", True), ("FULANO Y MENGANO S.C.", True),
+    # words of an organization that are also surnames, given names or the trade of one person
+    ("URUGUAY FULANO MENGANO", False), ("FULANO CAMARA", False), ("IGLESIA FULANO", False), ("CONSEJO MENGANA", False),
+    ("TALLER FULANO", False), ("ESTUDIO MENGANA", False), ("SERVICIOS FULANO", False), ("TRANSPORTES MENGANO", False),
+    ("TALLER FULANO Y MENGANO SOCIEDAD DE HECHO", False), ("TALLER FULANO Y MENGANO S.D.H.", False),
+    ("FULANO MENGANO SÁ", False), ("Fulano Mengano Sá", False), ("FULANO SA", True),
     ("FULANO INEXISTENTE", False), ("MENGANA S. A. FICTICIO", False), ("FICTICIO MENGANA S", False),
     ("SOCIEDAD DE HECHO FULANO INEXISTENTE Y MENGANA FICTICIO", False), ("KARAMBOLA", False), ("", False),
 ])
@@ -258,13 +310,18 @@ def test_natural_persons_and_bad_rows_are_not_loaded(conn):
     assert (m["registro_personas"], m["registro_rut_invalido"], m["registro_filas"]) == (2, 1, len(CSV) - 1)
 
 
-@pytest.mark.parametrize("broken", ["header", "short"])
+@pytest.mark.parametrize("broken", ["header", "short", "latin-1", "folder"])
 def test_a_broken_file_keeps_what_was_loaded(conn, broken):
     write_csv(settings.RUT_REGISTER_PATH)
     registro_job.load_register(conn)
     before = dump(conn)[2]
     if broken == "header":
         write_csv(settings.RUT_REGISTER_PATH, header="a,b,c,d")
+    elif broken == "latin-1":
+        settings.RUT_REGISTER_PATH.write_bytes("rut,nombre,estado\n1,HILADOS ÑANDÚ SA,\n".encode("latin-1"))
+    elif broken == "folder":
+        settings.RUT_REGISTER_PATH.unlink()
+        settings.RUT_REGISTER_PATH.mkdir()
     else:
         write_csv(settings.RUT_REGISTER_PATH, CSV[:2])
     m = aliases_job.run_aliases(conn)
@@ -408,3 +465,140 @@ def test_the_web_page_says_when_no_resolution_prints_the_rut(conn):
     client = TestClient(web.create_app())
     assert "según el registro de proveedores" in client.get("/entidad/1").text
     assert "según el registro de proveedores" not in client.get("/entidad/3").text
+
+
+def test_the_web_page_when_the_rut_is_printed_without_the_name(conn):
+    from fastapi.testclient import TestClient
+
+    from pipeline.web import app as web
+
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    facts_job.link_partes(conn)
+    client = TestClient(web.create_app())
+    conn.execute("insert into actos (resolucion_id, organo_emisor, tipo_acto, etapa, resultado, beneficiario_entity_id, "
+                 "caso_clave, confianza, reglas, extractor) values (9, 'INTENDENTE', 'pago', 'directa', 'autoriza', 9, 'RES:9', 'alta', 't', 't')")
+    conn.commit()
+    facts_job.link_partes(conn)
+    assert "no consta en las resoluciones" in client.get("/entidad/1").text
+    page = client.get("/entidad/9").text
+    assert "ninguna resolución lo da junto al nombre" in page and "no consta en las resoluciones" not in page
+
+
+def test_an_empty_variable_is_not_the_current_folder():
+    import os
+    import subprocess
+    import sys
+
+    out = subprocess.run([sys.executable, "-c", "from pipeline.config import settings; print(settings.RUT_REGISTER_PATH)"],
+                         env={**os.environ, "RESO_RUT_REGISTER": "", "RESO_DATA_DIR": "/datos"}, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "/datos/ruts.csv"
+
+
+def test_the_register_itself_is_not_open_to_queries(conn):
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    facts_job.link_partes(conn)
+    for sql in ("select nombre from rut_registro", "select count(*) from RUT_REGISTRO", 'select x.rut from "rut_registro" x',
+                "with t as (select * from main.rut_registro) select count(*) from t",
+                "select a.nombre from actores a where a.rut in (select rut from rut_registro)"):
+        error = call_tool("sql_query", {"sql": sql})["error"]
+        assert error["type"] == "not_allowed" and "rut_nombre" in error["hint"], sql
+    tables = call_tool("describe_schema", {})["tables"]
+    assert "rut_registro" not in tables and "rut_revision" in tables
+    assert call_tool("sql_query", {"sql": "select count(*) from actores where rut_nombre is not null"})["rows"][0][0] > 0
+    assert call_tool("sql_query", {"sql": "select count(*) from v_actor_resumen"})["rows"][0][0] > 0
+
+
+def test_a_rut_of_the_register_finds_the_company(conn):
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    assert [e["id"] for e in call_tool("find_entities", {"text": R_HILADOS})["entities"]] == [1]
+    assert [e["id"] for e in call_tool("find_entities", {"text": R_HILADOS, "tipo": "organizacion"})["entities"]] == [1]
+    assert call_tool("find_entities", {"text": R_HILADOS, "tipo": "rut"})["entities"] == []
+    printed = call_tool("find_entities", {"text": R_QUIMERA})["entities"]
+    assert [e["tipo"] for e in printed] == ["rut"] and printed[0]["actor_id"] == 2         # as before
+
+
+def test_an_unusual_rut_is_reported_and_kept(conn):
+    raro = next(r for d in range(10) if rr.rut_valido(r := f"9912345600{1}{d}"))
+    add(conn, 50, "ZAFIRO RARO SA", raro)
+    write_csv(settings.RUT_REGISTER_PATH)
+    aliases_job.run_aliases(conn)
+    a = actors(conn)[50]
+    assert (a["rut"], a["rut_valido"]) == (raro, 1)
+    assert [r[0] for r in conn.execute("select motivo from rut_revision where actor_id = 50")] == ["rut_estructura"]
+
+
+def test_a_surname_that_looks_like_a_legal_form_gets_nothing(conn):
+    conn.execute("insert into entities (id, tipo, valor_norm, nombre) values (50, 'organizacion', 'PERENGANO SA', 'Perengano Sá')")
+    conn.commit()
+    write_csv(settings.RUT_REGISTER_PATH, [*CSV, (rut(60), "PERENGANO S.A.", "ACTIVO")])
+    aliases_job.run_aliases(conn)
+    assert actors(conn)[50]["rut"] is None
+
+
+def test_a_joint_name_known_by_its_sign_is_not_merged_with_a_member(conn):
+    add(conn, 50, "ZAFIRO LARGO LANAS", rut(60))
+    conn.execute("update entities set nombre = 'Zafiro Largo - Lanas' where id = 50")
+    add(conn, 49, "ZAFIRO LARGO SA", resolucion=17)
+    write_csv(settings.RUT_REGISTER_PATH, [*CSV, (rut(60), "ZAFIRO LARGO S.A.", "ACTIVO")])
+    aliases_job.run_aliases(conn)
+    a = actors(conn)
+    assert a[49]["actor_id"] != a[50]["actor_id"] and a[49]["rut"] is None
+
+
+def test_a_rut_that_two_actors_claim_is_given_to_no_third(conn):
+    add(conn, 49, "ZAFIRO LARGO SA", resolucion=18)
+    add(conn, 50, "ZAFIRO LARGO SRL", rut(60), 16)
+    add(conn, 51, "TELAS PERLA SA", rut(60), 17)                # a tie: both keep the number
+    write_csv(settings.RUT_REGISTER_PATH, [*CSV, (rut(60), "ZAFIRO LARGO S.A.", "ACTIVO")])
+    aliases_job.run_aliases(conn)
+    a = actors(conn)
+    assert a[50]["rut"] == a[51]["rut"] == rut(60) and len({a[i]["actor_id"] for i in (49, 50, 51)}) == 3
+    assert a[49]["rut"] is None
+    assert conn.execute("select motivo from rut_revision where actor_id = 49").fetchone()[0] == "rut_de_otro_actor"
+
+
+def test_an_actor_whose_names_match_two_ruts_gets_none(conn):
+    conn.execute("insert into entities (id, tipo, valor_norm, nombre) values (50, 'organizacion', 'LANA PURA SA', 'x'), "
+                 "(51, 'organizacion', 'LANAPURA SAS', 'x')")
+    conn.execute("insert into entity_aliases (entity_id, canonical_id, method, evidence) values (51, 50, 'sufijo', 't')")
+    conn.commit()
+    write_csv(settings.RUT_REGISTER_PATH, [*CSV, (rut(62), "LANA PURA S A", None), (rut(63), "LANAPURA S.A.S.", None)])
+    registro_job.load_register(conn)
+    aliases_job.write_actores(conn)
+    assert actors(conn)[50]["actor_id"] == actors(conn)[51]["actor_id"] and actors(conn)[50]["rut"] is None
+    assert {tuple(r) for r in conn.execute("select motivo, rut_registro from rut_revision where actor_id = 50")} == {
+        ("varios_rut", rut(62)), ("varios_rut", rut(63))}
+
+
+def test_an_organization_that_is_also_a_person_gets_nothing(conn):
+    add(conn, 50, "RED PERENGANO")                             # the same name as a person in the same resolution
+    conn.execute("insert into entities (id, tipo, valor_norm, nombre) values (51, 'persona', 'RED PERENGANO', 'x')")
+    conn.execute("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) values (16, 51, '', 'x', 't')")
+    conn.execute("insert into rut_registro values (?, 'RED PERENGANO', 'ACTIVO', 'RED PERENGANO')", (rut(60),))
+    conn.commit()
+    aliases_job.write_actores(conn)
+    a = actors(conn)
+    assert a[50]["actor_id"] == a[51]["actor_id"] and a[50]["tipo"] == "persona_fisica" and a[50]["rut"] is None
+
+
+def test_totals_follow_a_merge_and_its_undoing(conn):
+    conn.executemany("insert into actos (resolucion_id, organo_emisor, tipo_acto, etapa, resultado, beneficiario_entity_id, monto, moneda, "
+                     "caso_clave, confianza, reglas, extractor) values (?, 'INTENDENTE', 'pago', 'directa', 'autoriza', ?, ?, 'UYU', ?, 'alta', 't', 't')",
+                     [(9, 9, 5, "RES:9"), (2, 2, 7, "RES:2")])
+    conn.commit()
+
+    def totales():
+        aliases_job.run_aliases(conn)
+        facts_job.link_partes(conn)
+        a = actors(conn)
+        return [conn.execute("select sum(total) from v_actor_resumen where actor_id = ?", (a[i]["actor_id"],)).fetchone()[0]
+                for i in (2, 3, 9)], a[9]["rut"]
+
+    assert totales() == ([7, 10, 5], None)
+    write_csv(settings.RUT_REGISTER_PATH)
+    assert totales() == ([17, 17, 5], R_TELAS)                 # 2 and 3 are one company, 9 joined its number
+    settings.RUT_REGISTER_PATH.unlink()
+    assert totales() == ([7, 10, 5], None)

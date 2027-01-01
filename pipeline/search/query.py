@@ -622,6 +622,17 @@ def _marks(values) -> str:
     return ",".join("?" * len(values))
 
 
+def _register_rut_sql(conn, text: str, tipo: str | None) -> tuple[str, list]:
+    """A RUT taken from the supplier register may be in no text, hence in no entity: for a 12-digit `text`, the
+    entity of the actor that has it."""
+    rut = re.sub(r"[\s.-]", "", text)
+    if not re.fullmatch(r"[0-9]{12}", rut) or not _rut_columns(conn):
+        return "", []
+    sql = (" union select a.entity_id from actores a join entities n on n.id = a.entity_id "
+           "where a.rut = ? and a.rut_fuente = 'registro'")
+    return (sql + " and n.tipo = ?", [rut, tipo.lower()]) if tipo else (sql, [rut])
+
+
 def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> list[dict]:
     """Entities whose name contains every word of `text`, with how many resolutions mention each.
 
@@ -636,13 +647,14 @@ def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> 
         condition += " and e.tipo = ?"
         params.append(tipo.lower())
     order = "order by resoluciones desc, length(c.valor_norm), c.id limit ?"
+    by_rut, rut_params = _register_rut_sql(conn, text, tipo)
     try:        # one row per actor: every name form of a party folds into the form the actor shows
         rows = conn.execute(
             "with canon(cid) as (select distinct case when e.tipo in ('persona', 'organizacion') "
             "then coalesce(ac.entity_id, a.canonical_id, e.id) else coalesce(a.canonical_id, e.id) end "
             "from entities e left join entity_aliases a on a.entity_id = e.id "
             "left join actor_entities ae on ae.entity_id = e.id "
-            f"left join actores ac on ac.actor_id = ae.actor_id where {condition}) "
+            f"left join actores ac on ac.actor_id = ae.actor_id where {condition}{by_rut}) "
             "select c.id, c.tipo, c.nombre, c.valor_norm, "
             "(select count(distinct re.resolucion_id) from resolucion_entities re "
             " where re.entity_id = c.id or re.entity_id in "
@@ -650,7 +662,7 @@ def find_entities(conn, text: str, tipo: str | None = None, limit: int = 20) -> 
             " (select m.entity_id from actor_entities mine join actor_entities m on m.actor_id = mine.actor_id "
             "  where mine.entity_id = c.id)) as resoluciones "
             "from canon join entities c on c.id = canon.cid " + order,
-            [*params, limit],
+            [*params, *rut_params, limit],
         ).fetchall()
     except sqlite3.OperationalError:        # a database created before the actor layer
         rows = conn.execute(

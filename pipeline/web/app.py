@@ -487,8 +487,13 @@ def page_entidad(entity_id: int):
         for rol in row.get("roles") or ["(sin rol)"]:
             roles[rol] = roles.get(rol, 0) + 1
     variantes = [v for v in entity.get("variantes", [])]
-    return render("entidad.html", t, e=entity, found=found, related=rel, variantes=variantes,
-                  roles=sorted(roles.items(), key=lambda kv: -kv[1]), actor=found.get("actor"))
+    actor = found.get("actor") or {}
+    # a RUT taken from the register may still be printed somewhere, without the name
+    rut_en_texto = actor.get("rut_fuente") == "registro" and t.one(
+        "¿Aparece el RUT en algún texto?", "select count(*) as n from entities where tipo = 'rut' and valor_norm = ?",
+        [actor["rut"]]).get("n")
+    return render("entidad.html", t, e=entity, found=found, related=rel, variantes=variantes, rut_en_texto=rut_en_texto,
+                  roles=sorted(roles.items(), key=lambda kv: -kv[1]), actor=actor)
 
 
 def page_entidades(q: str = "", tipo: str = ""):
