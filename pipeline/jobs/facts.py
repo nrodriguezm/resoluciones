@@ -31,6 +31,7 @@ _ADDED_COLUMNS = [
     ("acto_urbanismo", "a_pagar_ui", "real"),
     ("acto_urbanismo", "precio_compensatorio_2", "real"),
     ("acto_urbanismo", "a_pagar_pct_2", "real"),
+    ("acto_urbanismo", "cooperativa", "text"),
     ("multas_transito", "regimen", "text"),
     ("multas_transito", "dudosa", "integer not null default 0"),
     ("actos", "accion", "text"),
@@ -40,6 +41,7 @@ _ADDED_COLUMNS = [
     ("actos", "reaplica", "integer"),
     ("actos", "efecto", "text"),
     ("actos", "modifica_id", "integer"),
+    ("actos", "conjunta", "integer"),
     ("acto_partes", "monto", "real"),
     ("acto_partes", "moneda", "text"),
 ]
@@ -108,13 +110,13 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     conn.execute(
         "insert into actos (resolucion_id, organo_emisor, tipo_acto, subtipo, etapa, resultado, decreto_numero, "
         "resolucion_origen, monto, moneda, beneficiario_entity_id, beneficiario_nombre, beneficiario_rut, licitacion, "
-        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica, efecto) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica, efecto, conjunta) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (rid, acto.organo_emisor, acto.tipo_acto, acto.subtipo, acto.etapa, acto.resultado, acto.decreto_numero,
          acto.resolucion_origen, acto.monto, acto.moneda, entity_id, acto.beneficiario_nombre, acto.beneficiario_rut,
          acto.licitacion, n_personas, acto.caso_clave, acto.confianza, ";".join(acto.reglas), VERSION,
          row["payload_hash"], 0 if has_entities else 1, acto.accion, acto.motivo, acto.n_multas,
-         None if acto.reaplica is None else int(acto.reaplica), acto.efecto),
+         None if acto.reaplica is None else int(acto.reaplica), acto.efecto, None if acto.conjunta is None else int(acto.conjunta)),
     )
     conn.executemany("insert into acto_reparto (resolucion_id, orden, numero, nombre, monto, moneda) values (?, ?, ?, ?, ?, ?)",
                      [(rid, orden, numero, norm_org(nombre), monto, moneda)
@@ -131,10 +133,10 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
         conn.execute(
             "insert into acto_urbanismo (resolucion_id, tipo_modificacion, altura_reglamentaria_m, altura_propuesta_m, "
             "niveles, supera_altura, padrones, precio_compensatorio, exoneracion_pct, notes, regimen_altura, "
-            "a_pagar_pct, a_pagar_ui, precio_compensatorio_2, a_pagar_pct_2) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "a_pagar_pct, a_pagar_ui, precio_compensatorio_2, a_pagar_pct_2, cooperativa) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rid, u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
              int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
-             u.a_pagar_pct, u.a_pagar_ui, u.precio_compensatorio_2, u.a_pagar_pct_2),
+             u.a_pagar_pct, u.a_pagar_ui, u.precio_compensatorio_2, u.a_pagar_pct_2, u.cooperativa),
         )
     e = acto.expropiacion
     if e is not None:
@@ -223,6 +225,47 @@ def link_modificaciones(conn) -> int:
     return len(modifica)
 
 
+# A tacit promulgation (the Junta let the term pass) does not name the resolution that sent the project: its VISTO only
+# repeats what the project was for, after 'por el cual'.
+_POR_EL_CUAL_RE = re.compile(r"\bPOR (?:EL|LA|LOS|LAS) (?:CUAL|CUALES|QUE)\b(?P<objeto>.*?)(?:\bRESULTANDO\b|\bCONSIDERANDO\b|\bRESUELVE\b|$)", re.S)
+_OBJETO_COMUN = frozenset("JUNTA DEPARTAMENTAL MONTEVIDEO INTENDENCIA DECRETO PROYECTO ANUENCIA FACULTA SOLICITA".split())
+_TACITA_DIAS = 400
+
+
+def _objeto(text: str) -> set[str]:
+    return {word for word in re.findall(r"\w{4,}", text) if word not in _OBJETO_COMUN}
+
+
+def link_promulgaciones_sin_origen(conn) -> int:
+    """Join a promulgation that names no project to the pending project it enacts: the only earlier one of the same kind whose
+    text has nearly all the words of its object, with a clear lead over the next. Few: 23 of 1,320 name no project."""
+    sueltas = conn.execute(
+        "select a.resolucion_id, a.tipo_acto, a.caso_clave, r.fecha, r.texto from actos a join resoluciones r on r.id = a.resolucion_id "
+        "where a.etapa = 'promulgacion' and a.resolucion_origen is null and not exists ("
+        "  select 1 from actos p where p.caso_clave = a.caso_clave and p.etapa = 'proyecto_decreto')").fetchall()
+    unidas = 0
+    for rid, tipo, _clave, fecha, texto in sueltas:
+        found = _POR_EL_CUAL_RE.search(norm_text(texto[:6000]))
+        objeto = _objeto(found.group("objeto")) if found else set()
+        if len(objeto) < 8:
+            continue
+        pendientes = conn.execute(
+            "select p.caso_clave, r.texto from actos p join resoluciones r on r.id = p.resolucion_id "
+            "where p.etapa = 'proyecto_decreto' and p.tipo_acto = ? and p.duplicado_de is null and r.fecha <= ? "
+            "and julianday(?) - julianday(r.fecha) <= ? and not exists ("
+            "  select 1 from actos q where q.caso_clave = p.caso_clave and q.etapa = 'promulgacion')",
+            (tipo, fecha, fecha, _TACITA_DIAS)).fetchall()
+        mejor: dict[str, float] = {}
+        for clave, proyecto in pendientes:
+            comun = len(objeto & _objeto(norm_text(proyecto))) / len(objeto)
+            mejor[clave] = max(comun, mejor.get(clave, 0))
+        orden = sorted(mejor.items(), key=lambda item: -item[1])
+        if orden and orden[0][1] >= 0.85 and (len(orden) == 1 or orden[0][1] - orden[1][1] >= 0.25):
+            conn.execute("update actos set caso_clave = ? where resolucion_id = ?", (orden[0][0], rid))
+            unidas += 1
+    return unidas
+
+
 def link(conn) -> dict:
     """Passes that need more than one resolution. Idempotent; touch only `actos`."""
     # A promulgation names the resolution that sent the project to the Junta. When both are here and
@@ -235,7 +278,7 @@ def link(conn) -> dict:
         "  where p.etapa = 'proyecto_decreto' and ltrim(pr.numero, '0') = actos.resolucion_origen "
         "    and p.caso_clave <> actos.caso_clave)"
     )
-    casos = cur.rowcount
+    casos = cur.rowcount + link_promulgaciones_sin_origen(conn)
     # The lifting or amendment of a closure states no reason: it takes the one of the closure it names.
     conn.execute(
         "update actos set motivo = (select c.motivo from actos c join resoluciones cr on cr.id = c.resolucion_id "

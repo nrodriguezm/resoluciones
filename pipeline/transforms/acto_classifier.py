@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v9').
+"""Rule-based classification of what a resolution does (extractor 'facts-v10').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v9"
+EXTRACTOR = "facts-v10"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -88,6 +88,7 @@ class Urbanismo:
     a_pagar_pct_2: float | None = None
     notes: str | None = None
     regimen_altura: str | None = None     # 'apartamiento' | 'decreto_37912', only when supera_altura
+    cooperativa: str | None = None        # the housing cooperative the case is for, as the act names it
 
 
 @dataclass
@@ -123,6 +124,7 @@ class Acto:
     motivos: list[str] = field(default_factory=list)    # reiteracion_gasto: one code per ground (MOTIVOS_GASTO)
     n_multas: int | None = None         # multa: how many fines it applies or asks the Junta for, `monto` is their sum; None = none, or not stated
     efecto: str | None = None           # EFECTOS
+    conjunta: bool | None = None          # reiteration: one expense of several companies
     reparto: list[tuple[str, str, float, str]] = field(default_factory=list)   # award to several suppliers: (number, text before it, amount, currency)
     reaplica: bool | None = None        # multa: it annuls or amends a fine and applies one in the same act
 
@@ -749,6 +751,42 @@ def reparto(text: str) -> list[tuple[str, str, float, str]]:
     return []
 
 
+# A row of the detail table of a reiteration: 'NOMBRE | $ 1.000,oo | 163478 | 2199999900', in any order of the columns.
+_FILA_NUMERO_RE = re.compile(r"(?<!\d)(21\d{8}(?:\d{2})?)(?!\d)")
+_CONTRATAR_EMPRESAS_RE = re.compile(r"CONTRATACION DE (?:EMPRESAS|FIRMAS)\b")
+_SUMAS_RE = re.compile(r"(?i)\blas?\s+sumas\b")
+_VARIAS_EMPRESAS_RE = re.compile(r"\bEMPRESAS\b|\bFIRMAS\b|\bFACULTADES\b")
+
+
+def _reparto_tabla(text: str) -> list[tuple[str, str, float, str]]:
+    """reparto() of a detail table with one row per supplier. Rows of one supplier are added. Empty when a row does not read."""
+    partes: dict[str, list] = {}
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.split("|")]
+        numero = next((m for m in map(_FILA_NUMERO_RE.fullmatch, cells) if m), None) if len(cells) > 2 else None
+        if numero is None:
+            continue
+        montos = _montos(line)
+        if len(montos) != 1 or not re.search(r"[A-Za-z]{2}", cells[0]):
+            return []
+        previo = partes.setdefault(numero.group(1)[:10], [numero.group(1), cells[0], 0.0, montos[0][1]])
+        if previo[3] != montos[0][1]:
+            return []
+        previo[2] = round(previo[2] + montos[0][2], 2)
+    return [tuple(parte) for parte in partes.values()] if len(partes) > 1 else []
+
+
+def _reparto_gasto(numeral1: str, texto: str, monto: float | None) -> list[tuple[str, str, float, str]]:
+    """reparto() of a reiteration. Its RESUELVE part often gives only the total of a joint award: then the parts are those
+    of the RESULTANDO, when they add up to that total."""
+    partes = reparto(numeral1) or _reparto_tabla(numeral1)
+    if partes or monto is None:
+        return partes
+    found = _RESULTANDO_RE.search(texto)
+    partes = reparto(found.group("part")) if found else []
+    return partes if abs(sum(parte[2] for parte in partes) - monto) < 1 else []
+
+
 def _parties(text: str, tipo: str, confirmar: str | None = None, subtipo: str | None = None):
     """-> (chosen mention or None, rut, number of people named) from one piece of text.
 
@@ -1013,12 +1051,32 @@ def _a_pagar(texto: str, precio: float | None) -> tuple[float | None, float | No
     return pct, None if None in montos else round(sum(montos), 2), otros[0] if otros else None
 
 
+# 'la Cooperativa de Vivienda "Ejemplo 2018"', 'la cooperativa Ejemplo está integrada por ...': the name is the capitalized words
+# after it, in the body (the summary is all in capitals).
+_COOPERATIVA_RE = re.compile(
+    r"(?<!/)\b(?i:cooperativa)(?:\s+(?i:de\s+viviendas?))?\s+(?P<name>[\"“”«]\s*[^\"“”«»\n]{3,50}[\"“”»]"
+    r"|[A-ZÁÉÍÓÚÑ][\w.]*(?:\s+(?:(?:de|del|la|las|los|y)\s+)?(?:[A-ZÁÉÍÓÚÑ][\w.]*|(?:19|20)\d\d\b)){0,5})")
+
+
+def _cooperativa(texto: str) -> str | None:
+    """Name of the cooperative that builds: the one the VISTO or the operative part names, else the only one the body names
+    and names twice (a neighbour is mentioned once)."""
+    def nombres(text):
+        found = (re.sub(r"\s+", " ", m.group("name")).strip(' .,"“”«»') for m in _COOPERATIVA_RE.finditer(text))
+        return [n for n in found if norm_text(n) not in ("DE VIVIENDA", "DE VIVIENDAS") and not n.isupper()]
+    propios, todos = nombres(f"{visto(texto)}\n{operativa(texto)}"), nombres(texto)
+    if not propios and (len({norm_text(n) for n in todos}) != 1 or len(todos) < 2):
+        return None
+    name = max(propios or todos, key=len)
+    return f"Cooperativa de Vivienda {name}"
+
+
 def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     both = f"{resumen}\n{texto}"
     # What the act itself states: summary, VISTO and the operative part. The RESULTANDO is left out of
     # the yes/no questions because the reports in it also describe what complies ('sin superar ...').
     foco = f"{resumen}\n{visto(texto)}\n{operativa(texto)}"
-    u = Urbanismo(tipo_modificacion=subtipo or "otros")
+    u = Urbanismo(tipo_modificacion=subtipo or "otros", cooperativa=_cooperativa(texto))
     if u.tipo_modificacion in ("otros", "implantacion"):      # the body may name the channel the summary omits
         body_norm = norm_text(operativa(texto))
         for name, pattern in _SUBTIPO_RULES["excepcion_urbanistica"][:2]:
@@ -1203,12 +1261,18 @@ _RESULTANDO_RE = re.compile(r"\bRESULTANDO\b(?P<part>.*?)(?:\bCONSIDERANDO\b|\bR
 
 
 def _motivo_clausura(summary: str, texto: str) -> str:
+    """The reason the summary states; only when it states none, the one of the RESULTANDO, whose reports describe other
+    defects too ('por falta de documentación habilitante' over a report that mentions noise is a missing permit)."""
     found = _RESULTANDO_RE.search(texto[:9000])
-    text = summary + "\n" + norm_text(found.group("part") if found else "")
-    for motivo, pattern in _MOTIVO_CLAUSURA_RULES:
-        if pattern.search(text):
-            return motivo
-    return "otros"
+    cuerpo = norm_text(found.group("part") if found else "")
+    resumen = _motivo_en(summary)
+    if resumen is None:
+        return _motivo_en(cuerpo) or "otros"
+    return resumen
+
+
+def _motivo_en(text: str) -> str | None:
+    return next((motivo for motivo, pattern in _MOTIVO_CLAUSURA_RULES if pattern.search(text)), None)
 
 
 # Legal ground of an observed expense: the article(s) the Tribunal de Cuentas' delegate cites when observing.
@@ -1400,13 +1464,20 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
             acto.monto, acto.moneda = found
             reglas.append(tag)
     if tipo in ("adjudicacion", "reiteracion_gasto"):
-        acto.reparto = reparto(numeral1)
+        acto.reparto = reparto(numeral1) if tipo == "adjudicacion" else _reparto_gasto(numeral1, texto, acto.monto)
         if acto.reparto:                    # the amount of the act is that of all its suppliers, not of the first one
             total, moneda = round(sum(parte[2] for parte in acto.reparto), 2), acto.reparto[0][3]
             if acto.monto is None or acto.moneda == moneda and (acto.monto < total or acto.monto in {parte[2] for parte in acto.reparto}):
                 if acto.monto != total:
                     reglas.append("monto:suma_de_adjudicatarios")
                 acto.monto, acto.moneda = total, moneda
+    if tipo == "reiteracion_gasto" and not acto.reparto and (sumas := _SUMAS_RE.search(resumen)):
+        varias = [f for f in _montos(resumen) if f[0] >= sumas.start()]         # 'las sumas de $ A y $ B a favor de ...'
+        if len(varias) > 1 and len({f[1] for f in varias}) == 1 and (acto.monto, acto.moneda) == (varias[0][2], varias[0][1]):
+            acto.monto = round(sum(f[2] for f in varias), 2)
+            reglas.append("monto:varias_sumas")
+    if tipo == "reiteracion_gasto":         # one expense of several companies, with or without the amount of each
+        acto.conjunta = len(acto.reparto) > 1 or bool(_VARIAS_EMPRESAS_RE.search(summary)) and not _CONTRATAR_EMPRESAS_RE.search(summary)
     if tipo == "multa":
         if acto.n_multas is None and resultado in ("sanciona", "remite_junta") and not _MULTAS_SIN_NUMERO_RE.search(summary):
             acto.n_multas = 1

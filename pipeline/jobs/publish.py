@@ -13,7 +13,9 @@ can read them whatever is done to the results. So the HTTP server gets another f
 - plates stay in the fine lists, which name nobody. Every other text has them masked, and there are no plate entities:
   their links would join a plate to the persons of the same resolution. The same for the register number ('padrón') of a
   vehicle; those of parcels stay;
-- the personnel acts are not linked to their person (public.PRIVATE_VIEWS);
+- the personnel acts are not linked to their person (public.PRIVATE_VIEWS), and their texts do not name them: the charge and
+  the office stay, and so does who signs;
+- the number of a municipal account (sanitation, taxes) is masked in the acts whose party is, or may be, a natural person;
 - every text column goes through privacy.sanitize, except the identifiers in _VERBATIM. The full-text indexes are
   built from the masked text;
 - a passage that changed gets a new vector, computed from the masked text: a vector of the original can be compared
@@ -98,6 +100,19 @@ _LEFT_OUT = {
     "actor_entities": "not (entity_id in (select id from src.entities where tipo = 'rut') "
                       "and actor_id in (select actor_id from src.actores where posible_persona_fisica = 1))",
 }
+# Kinds of act whose 'cuenta corriente' is a municipal account, and not the bank account of a payment. Out: those of a party known
+# to be a company or body. Without a known party the number is masked: hiding too much is the safe side.
+_ACCOUNT_TIPOS = ("prescripcion", "exoneracion", "otros", "recurso", "promulgacion", "proyecto_decreto")
+_ACCOUNT_ACTS = f"""
+select a.resolucion_id from src.actos a left join src.entities be on be.id = a.beneficiario_entity_id
+left join src.acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+left join src.actor_entities ae on ae.entity_id = ap.entity_id left join src.actores ac on ac.actor_id = ae.actor_id
+where a.tipo_acto in ({', '.join(repr(t) for t in _ACCOUNT_TIPOS)})
+  and (ac.actor_id is null or ac.posible_persona_fisica = 1 or be.tipo = 'persona' or be.posible_persona_fisica = 1)"""
+_PERSONNEL_NAMES = f"""
+select a.resolucion_id, e.nombre, e.valor_norm, re.rol from src.actos a cross join src.resolucion_entities re on re.resolucion_id = a.resolucion_id
+cross join src.entities e on e.id = re.entity_id
+where e.tipo = 'persona' and a.tipo_acto in ({', '.join(repr(t) for t in public.PERSONNEL_TIPOS)})"""
 EMBED_BATCH = 256
 COPY_BATCH = 500
 
@@ -291,23 +306,30 @@ def _pool_init(known: frozenset, ruts: frozenset = frozenset(), companies: froze
 def _mask_rows(rows: list[tuple], masked: list[bool], resolucion: int | None, short: dict,
                names: bool, ruts: frozenset = frozenset(), plates: frozenset = frozenset(),
                lists: frozenset = frozenset(), cued: dict | None = None, vehicles: dict | None = None,
-               suppliers: dict | None = None) -> list[tuple]:
+               suppliers: dict | None = None, accounts: dict | None = None, persons: dict | None = None) -> list[tuple]:
     """`ruts`: positions of the columns that hold a RUT. `plates`: those where plates and register numbers of vehicles are
     masked, except in the resolutions of `lists`, the traffic-fine lists. `cued`, `vehicles`, `suppliers`: resolution -> the
-    plates, register numbers and supplier numbers to mask that its texts call so."""
+    plates, register numbers and supplier numbers to mask that its texts call so. `accounts`, `persons`: the same for the numbers
+    of municipal accounts, and for the names of a personnel act (those to mask, those that stay)."""
     def of(numbers: dict | None, row: tuple) -> frozenset:
         return (numbers or {}).get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
 
     out = []
     for row in rows:
+        here = row[resolucion] if resolucion is not None else None
+        if plates and here in (accounts or ()):
+            row = tuple(privacy.mask_accounts(value, accounts[here]) if i in plates and isinstance(value, str) else value for i, value in enumerate(row))
         if plates and not (resolucion is not None and row[resolucion] in lists):
             row = tuple(privacy.mask_vehicle_numbers(privacy.mask_plates(value, of(cued, row)), of(vehicles, row))
                         if i in plates and isinstance(value, str) else value for i, value in enumerate(row))
         mine = _pool_known if names else short.get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
-        out.append(tuple(
+        row = tuple(
             None if isinstance(value, bytes) or i in ruts and value in _pool_ruts else
             privacy.sanitize(value, _pool_known, mine, _pool_ruts, _pool_companies, of(suppliers, row)) if mask and isinstance(value, str) else value
-            for i, (value, mask) in enumerate(zip(row, masked))))
+            for i, (value, mask) in enumerate(zip(row, masked)))
+        if plates and here in (persons or ()):           # last: a number printed against a name ends where its mask begins
+            row = tuple(privacy.mask_names(value, *persons[here]) if i in plates and isinstance(value, str) else value for i, value in enumerate(row))
+        out.append(row)
     return out
 
 
@@ -331,17 +353,33 @@ class _Builder:
         self.cued: dict[int, frozenset] = {}
         self.vehicles: dict[int, frozenset] = {}
         self.suppliers: dict[int, frozenset] = {}
+        self.accounts: dict[int, frozenset] = {}      # resolucion -> its municipal accounts, unless they are of a company or body
+        personales = {row[0] for row in conn.execute(_ACCOUNT_ACTS)}
+        # resolucion -> (names to mask, names that stay) of the personnel acts
+        self.persons: dict[int, tuple] = {row[0]: (set(), set()) for row in conn.execute(_PERSONNEL[1:-1])}
+        for resolucion_id, nombre, valor, rol in conn.execute(_PERSONNEL_NAMES):
+            self.persons[resolucion_id][rol == "firmante"].update(" ".join(re.findall(r"[A-Z0-9]+", privacy.fold(n))) for n in (nombre, valor) if n)
+        known = privacy.name_words(row[0] for row in conn.execute("select nombre from src.entities where tipo = 'persona'"))
+        personal = "select id, texto from src.resoluciones where id in " + _PERSONNEL
+        common = privacy.common_words(row[1] for row in conn.execute(personal))
+        for resolucion_id, texto in conn.execute(personal):
+            self.persons[resolucion_id][0].update(privacy.listed_names(texto or "", known, common))
+        self.persons = {k: (frozenset(names - keep), frozenset(keep)) for k, (names, keep) in self.persons.items()}
         for resolucion_id, *texts in conn.execute("select id, resumen, texto from src.resoluciones"):
             texts = [text for text in texts if text]
             if found := {digits for text in texts for _, _, digits in privacy.supplier_numbers(text)
                          if digits[:10] not in self.companies}:
                 self.suppliers[resolucion_id] = frozenset(found)
+            if resolucion_id in personales and (found := set().union(*map(privacy.account_numbers, texts))):
+                self.accounts[resolucion_id] = frozenset(found)
             if resolucion_id in self.lists:
                 continue
             if found := set().union(*map(privacy.cued_plates, texts)):
                 self.cued[resolucion_id] = frozenset(found)
             if found := set().union(*(privacy.vehicle_numbers(privacy.mask_plates(text)) for text in texts if _VEHICLE_HINT.search(text))):
                 self.vehicles[resolucion_id] = frozenset(found)
+        conn.execute("create temp table account_acts (id integer primary key)")
+        conn.executemany("insert into account_acts values (?)", [(resolucion_id,) for resolucion_id in self.accounts])
         # and the ones the extractor found, in any spelling ('Sueños del Sur 2024' is not one, 'SA 999901' is an act of an inspector)
         for resolucion_id, plate in conn.execute(
                 "select re.resolucion_id, e.valor_norm from src.entities e join src.resolucion_entities re "
@@ -409,7 +447,7 @@ class _Builder:
                          if row[resolucion] in self.short} if resolucion is not None else {}
                 lists = frozenset(row[resolucion] for row in batch) & self.lists if resolucion is not None else frozenset()
                 here = [{row[resolucion]: numbers[row[resolucion]] for row in batch if row[resolucion] in numbers}
-                        if resolucion is not None else {} for numbers in (self.cued, self.vehicles, self.suppliers)]
+                        if resolucion is not None else {} for numbers in (self.cued, self.vehicles, self.suppliers, self.accounts, self.persons)]
                 waiting.append(pool.apply_async(
                     _mask_rows, (batch, masked, resolucion, short, table in _NAMES, ruts, plates, lists, *here)))
             while waiting and (not batch or len(waiting) >= 32):
@@ -526,6 +564,17 @@ class _Builder:
         if bad:
             raise PublishError(f"{bad} C.I. entities kept their number")
         for table, column, key in (("resoluciones", "resumen", "id"), ("resoluciones", "texto", "id"), ("chunks", "texto", "resolucion_id"),
+                                   ("resolucion_entities", "contexto", "resolucion_id")):
+            for where, what, left in (
+                    ("tipo_acto in (%s)" % ", ".join(repr(t) for t in public.PERSONNEL_TIPOS), "the name of a person is in a personnel act",
+                     lambda rid, text: privacy.mask_names(text, *self.persons.get(rid, (frozenset(), frozenset()))) != text),
+                    ("resolucion_id in (select id from temp.account_acts)", "the municipal account of a natural person is",
+                     lambda rid, text: privacy.mask_accounts(text, self.accounts[rid]) != text or privacy.account_numbers(text))):
+                for resolucion_id, text in self.conn.execute(
+                        f"select {key}, {column} from main.{table} where {column} is not null and {key} in (select resolucion_id from main.actos where {where})"):
+                    if left(resolucion_id, text):
+                        raise PublishError(f"{what} in {table}.{column} (resolucion {resolucion_id})")
+        for table, column, key in (("resoluciones", "resumen", "id"), ("resoluciones", "texto", "id"), ("chunks", "texto", "resolucion_id"),
                                    ("resolucion_entities", "contexto", "resolucion_id"), ("actos", "beneficiario_nombre", "resolucion_id")):
             for resolucion_id, text in self.conn.execute(f"select {key}, {column} from main.{table} where {column} glob '*[0-9][0-9][0-9]*'"):
                 if self._supplier_left(text, resolucion_id):
@@ -572,7 +621,8 @@ def build(source: Path, target: Path, key: bytes, embedder=None, cache_path: Pat
             conn.execute("begin")                            # one snapshot of the source for everything
             builder = _Builder(conn, key)
             metrics = {"rows": {}, "not_copied": [], "ruts_de_personas": len(builder.ruts),
-                       "actos_con_proveedor_oculto": len(builder.suppliers), "actos_con_padron_de_vehiculo_oculto": len(builder.vehicles)}
+                       "actos_con_proveedor_oculto": len(builder.suppliers), "actos_con_padron_de_vehiculo_oculto": len(builder.vehicles),
+                       "actos_con_cuenta_oculta": len(builder.accounts), "actos_de_personal": len(builder.persons)}
             pool_of = multiprocessing.get_context("spawn").Pool if processes > 1 else ThreadPool
             with pool_of(processes, _pool_init, (builder.known, builder.ruts, builder.companies)) as pool:
                 for table in public.PUBLIC_TABLES:

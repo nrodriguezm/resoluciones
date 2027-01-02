@@ -29,7 +29,7 @@ so today's DB counts are for December 2026 only. The site counts are the only mu
 **Update, 2026-12-31 (facts tier).** The database now has 2,088 resolutions (November and
 December 2026 plus 2026-08-06, the day with the traffic-fine lists) and a structured facts tier
 (`actos`, `acto_urbanismo`, `multas_transito` and the `v_*` views, see
-[`bot-instructions.md`](bot-instructions.md) section 3b). Where an entry has a line "Recipe (facts
+[`bot-instructions.md`](bot-instructions.md), the facts tier). Where an entry has a line "Recipe (facts
 tier, ...)", that is the authoritative recipe and the older text recipe is the cross-check. The
 same recipes are machine-readable in [`cases.json`](cases.json) and are replayed by `reso eval`
 (`docs/alerts.md`): `reso eval --recipes-only` checks that each still runs and still returns

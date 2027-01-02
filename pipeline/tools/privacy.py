@@ -16,6 +16,7 @@ import math
 import re
 import threading
 import time
+import unicodedata
 from functools import lru_cache
 
 MASK = "•••"
@@ -357,6 +358,165 @@ def mask_passports(text: str) -> str:
         return f"{match.group(1)}{MASK}" + re.sub(r"(?i)[a-z]{0,3}\d{5,9}", MASK, match.group(3))
 
     return _PASSPORT.sub(mask, text)
+
+
+# ---------------------------------------------------------------- municipal accounts, names of employees
+
+# The 'cuenta corriente' of a property or person for the sanitation fee and the taxes: 'de la cuenta corriente No. 9999991',
+# 'Cta. Corriente: 999991', 'cuentas corrientes Nos. 9999991, 9999992 y 9999993'.
+_ACCOUNT_RE = re.compile(
+    r"(?i)\bc(?:uen)?tas?\b\.?\s*(?:corrientes?|ctes?\b\.?)(?P<numbers>(?:[\s,;:()|]|\by\b|\be\b|\bde\s+saneamiento\b|\bn(?:[uú]meros?|ros?|os?)?(?![A-Za-z])\.?|[º°ª.])*"
+    r"\d[\d.]{3,}\d(?![\d/])(?:(?:[\s,;]|\by\b|\be\b|\bn(?:ros?|os?)?(?![A-Za-z])\.?|[º°ª])*\d[\d.]{3,}\d(?![\d/]))*)")
+_BANK_RE = re.compile(r"(?i)\bBROU\b|\bbanc[oa]|\bbancari|\bita[uú]\b|\bsantander\b|\bscotia|\bBBVA\b|\bcaja de ahorro")
+
+
+def account_numbers(text: str) -> set[str]:
+    """The digits of the municipal accounts a text names. A bank account is another thing: not here."""
+    return {re.sub(r"\D", "", number) for m in _ACCOUNT_RE.finditer(text)
+            if not _BANK_RE.search(text[max(0, m.start() - 80):m.end() + 60])
+            for number in re.findall(r"\d[\d.]{3,}\d", m.group("numbers"))}
+
+
+def mask_accounts(text: str, accounts: frozenset) -> str:
+    """Those numbers wherever the text prints them: a passage can start after the word that says what they are."""
+    if not accounts:
+        return text
+    return re.sub(r"(?<![\d/-])(?<!\d\.)\d[\d.]{3,}\d(?![\d/])", lambda m: MASK if re.sub(r"\D", "", m[0]) in accounts else m[0], text)
+
+
+def fold(text: str) -> str:
+    """Capitals without accents, every character in its place."""
+    out = []
+    for char in text:
+        plain = unicodedata.normalize("NFD", char)[0].upper()
+        out.append(plain if len(plain) == 1 else char)
+    return "".join(out)
+
+
+_TITLE = (r"(?:(?:DR|DRA|ING|ARQ|LIC|CR|CRA|EC|ESC|PROF|TEC|AGR|MAG|MTRO|MTRA|QCO|QCA|BACH|AUX|PSIC|OBST|SOC|NUT|ADM|OP|INF|BIOQUIM|ARQTA|"
+          r"ANALISTA|OBRER[OA]|EN\s+[A-Z./]{2,14}|T[./]?[SA]|O\.?P|SOCIAL|TECNIC[OA]|LICENCIAD[OA]|DOCTORA?|INGENIER[OA]|ARQUITECT[OA])\b\.?\s+)*+")
+_NOT_IN_NAME = (r"(?!(?:A|AL|EN|PARA|POR|QUE|CON|SIN|COMO|DESDE|HASTA|QUIEN|CUYO|CI|SE|SU|SUS|UN|UNA|O|E|CUMPLIR|LAS?|LOS|DEL?|Y|CONFORME|SEGUN|PASA|"
+                r"INTENDENT\w*|DIRECTOR\w*|SECRETARI\w*|FUNCIONARI\w*|ALCALDE\w*|JEFE\w*|JEFA\w*|GERENT\w*|CIUDADAN\w*|SERVICIO|DEPARTAMENTO|DIVISION|"
+                r"UNIDAD|MUNICIPIO|REPRESENTANTE\w*|PRESIDENT\w*|PROSECRETARI\w*|CONTADOR\w*|TITULAR\w*|BECARI\w*|PASANTE\w*|VARIOS|OTR[OA]S?|SRA?|SRES|DRA?|"
+                r"PERTENECIENTE\w*|DEPENDIENTE\w*|PRESUPUESTAD\w*|CONTRATAD\w*|MUNICIPAL\w*|PUBLIC[OA]S?|GRADO|CARGO|SELECCIONAD\w*|INVOLUCRAD\w*|ACTUANTE\w*|"
+                r"MENCIONAD\w*|REFERID\w*|CITAD\w*|SUMARIAD\w*|ADMINISTRATIV\w*|QUIENES|CUYAS?|CUYOS|ANTES|MEDIANTE|DURANTE|TAMBIEN|EX|NO|HA|FUE|DEBERA|PERCIB\w*|"
+                r"DESEMPE\w*|REALIZ\w*|CUMPL\w*|INGRES\w*|AFECTAD\w*|ASIGNAD\w*|DESIGNAD\w*|QUE|ENTRE|SEGUNDO|SOBRE|SUJET\w*|INDICAD\w*|ESTA|ESTE|DICH[OA])\b)")
+# 'la Sra. Fulana Inventada de Tal': the words after Sr. / Sra., with the particles inside the name
+_NAME = rf"(?P<name>{_NOT_IN_NAME}[A-Z'´`’-]{{2,}}\.?(?:\s+(?:(?:DE|DEL|LA|LAS|LOS|DI|DA|Y)\s+){{0,2}}{_NOT_IN_NAME}[A-Z'´`’-]{{2,}}){{%s}})"
+_ADDRESSED_RE = re.compile(rf"\b(?:SR|SRA|SRTA|SRES|SRAS)\b(?:/A\b)?[.,]?\s*{_TITLE}{_NAME % '0,4'}")
+# the same after 'funcionaria' or 'ciudadano', only for words with a capital: 'a la funcionaria Fulana Inventada'
+_CALLED_RE = re.compile(rf"\b(?:FUNCIONARI[OA]|CIUDADAN[OA]|ESTUDIANTE|PASANTE|BECARI[OA])\s+{_TITLE}{_NAME % '1,4'}")
+
+
+_ID = r"(?<![\d.,/$-])(?:\d{1,2}\.\d{3}\.\d{3}|\d{6,8})(?:\s?-\s?\d)?(?![\d/]|[.,]\d)"
+_ID_RE = re.compile(_ID)
+_PARTICLES = frozenset("DE DEL LA LAS LOS DI DA DO Y E DOS SAN SANTA VAN VON".split())
+_NOT_LISTED = frozenset("SR SRA SRTA SRES SRAS DR DRA ING ARQ LIC CR CRA EC ESC PROF TEC MAG AGR PSIC NUT ADM ADMIN MTRO MTRA BACH SOC INF ALIM OBST PART PROFA AGRIM CI N NRO NROS SIR NIV "
+                        "NIVEL CCZ TV TVC UNIVERSIDAD REPUBLICA DESARROLLO SOCIAL TELECOMUNICACIONES EXAMINADOR EXAMINADORA CAMAROGRAFO TAREAS "
+                        "FUNCIONARIO FUNCIONARIA CIUDADANO CIUDADANA DIRECTOR DIRECTORA TITULAR SUPLENTE SERVICIO UNIDAD DIVISION DEPARTAMENTO".split())
+_WORD_RE = re.compile(r"[^\W\d_]+(?:['´`’][^\W\d_]+)*")
+# between a name and the number: cells, commas, 'C.I. Nº', 'titular de la cédula de identidad', the position in the list
+_BEFORE_ID_RE = re.compile(r"(?i)(?:[\s|,;:()ºª°./-]|\bc\.?\s?i\b|\bn[º°ro]*\b|\bn[uú]mero\b|\btitular\b|\bde\b|\bla\b|\bc[eé]dula\b|\bidentidad\b|\bcon\b|\b\d{1,5}\b)*$")
+_AFTER_ID_RE = re.compile(r"[\s|,;:()-]*(?:\d{1,5}\b[\s|,;:.-]*)?")
+
+
+def name_words(names) -> frozenset:
+    """The words of the persons' names that at least three of them have."""
+    count = {}
+    for name in names:
+        for word in set(re.findall(r"[A-Z]{3,}", fold(name or ""))):
+            count[word] = count.get(word, 0) + 1
+    return frozenset(w for w, n in count.items() if n >= 3)
+
+
+def common_words(texts) -> frozenset:
+    """The words that at least five of the texts write in small letters."""
+    count = {}
+    for text in texts:
+        for word in set(re.findall(r"\b[a-záéíóúñü]{2,}\b", text or "")):
+            count[word] = count.get(word, 0) + 1
+    return frozenset(fold(w) for w, n in count.items() if n >= 5)
+
+
+def listed_names(text: str, known: frozenset, common: frozenset) -> set[str]:
+    """Names (fold, single spaces) printed next to an identity number: the rows of a list of employees that the extractor does
+    not read. `known`: words of names; `common`: words the corpus also writes in small letters, which are not one."""
+    def name(words: list[str], backwards: bool) -> str | None:
+        taken = []
+        for word in reversed(words) if backwards else words:
+            plain = fold(word)
+            if plain in _NOT_LISTED:
+                if taken or not backwards:
+                    break
+                continue
+            if plain in _PARTICLES:
+                taken.append(plain)
+            elif (len(plain) > 1 and word[0].isupper() and (plain in known or plain not in common)
+                  or taken and plain in known and plain not in common):          # 'De leon'
+                taken.append(plain)
+            else:
+                break
+            if len(taken) == 7:
+                break
+        while taken and taken[-1] in _PARTICLES and (not backwards or taken[-1] in ("DE", "Y", "E")):
+            taken.pop()
+        if backwards:
+            taken.reverse()
+        while taken and taken[0] in ("Y", "E"):
+            taken.pop(0)
+        solid = [w for w in taken if w not in _PARTICLES]
+        return " ".join(taken) if len(solid) > 1 else None
+
+    found = set()
+    for line in text.split("\n"):
+        for m in _ID_RE.finditer(line):
+            before = line[max(0, m.start() - 140):m.start()]
+            before = before[:_BEFORE_ID_RE.search(before).start()]
+            after = line[_AFTER_ID_RE.match(line, m.end()).end():][:110]
+            for piece, backwards in ((re.split(r"[\d;:()]", before)[-1], True), (re.split(r"[^\W\d_]*\d|[;:()]", after)[0], False)):
+                if got := name(_WORD_RE.findall(piece), backwards):
+                    found.add(" ".join(re.findall(r"[A-Z0-9]+", got)))
+    return found
+
+
+@lru_cache(4096)
+def _names_re(names: frozenset) -> re.Pattern | None:
+    forms = set()
+    for name in names:
+        words = re.findall(r"[A-Z0-9]+", fold(name))
+        if len(words) > 1:
+            forms.add(r"[^A-Z0-9\n•]{1,6}".join(words))
+    return re.compile(rf"(?<![A-Z0-9])(?:{'|'.join(sorted(forms, key=len, reverse=True))})(?![A-Z0-9])") if forms else None
+
+
+def _name_spans(text: str, names: frozenset, keep: frozenset) -> list[tuple[int, int]]:
+    folded = fold(text)
+    pattern = _names_re(names)
+    spans = [m.span() for m in pattern.finditer(folded)] if pattern else []
+    for m in _ADDRESSED_RE.finditer(folded):
+        if " ".join(re.findall(r"[A-Z0-9]+", m.group("name"))) not in keep:
+            spans.append(m.span("name"))
+    for m in _CALLED_RE.finditer(folded):
+        start, end = m.span("name")
+        # the words up to the first one in small letters
+        called = re.match(r"(?:(?:[A-ZÁÉÍÓÚÜÑ][\w'´`’.-]*|de|del|la|las|los|di|da|y)(?:\s+|$))+", text[start:end] + " ")
+        words = re.findall(r"[A-Z0-9]+", folded[start:start + called.end()]) if called else []
+        if len(words) > 1 and " ".join(words) not in keep:
+            spans.append((start, min(end, start + len(called[0].rstrip()))))
+    return sorted(spans)
+
+
+def mask_names(text: str, names: frozenset, keep: frozenset = frozenset()) -> str:
+    """Without the persons of a personnel act: `names`, those the extractor found in it, in any spelling of the accents, and
+    whoever is called Sr. or Sra. The charge and the office stay. `keep`: the officials that sign it (fold, single spaces)."""
+    out, done = [], 0
+    for start, end in _name_spans(text, names, keep):
+        if end <= done:
+            continue
+        if start >= done:
+            out += [text[done:start], MASK]
+        done = end
+    return "".join(out) + text[done:] if out else text
 
 
 def sanitize(text: str, known: frozenset, short: frozenset = frozenset(), ruts: frozenset = frozenset(),
