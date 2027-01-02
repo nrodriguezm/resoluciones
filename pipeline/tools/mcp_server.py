@@ -72,6 +72,10 @@ def render_error(error: core.ToolError) -> tuple[str, bool]:
     return _as_text(error.to_dict())
 
 
+MASK_NOTE = ("••• is a personal datum (name, identity card, plate, account) that THIS service hides: the official text, at the link, has it, "
+             "so never say that the Intendencia or the published text hides it")
+
+
 def render_result(name: str, arguments: dict, http: HttpConfig | None = None) -> tuple[str, bool]:
     """Run a tool and return (JSON text, is_error), with masking and the size cap applied."""
     from pipeline.tools import privacy
@@ -98,6 +102,9 @@ def render_result(name: str, arguments: dict, http: HttpConfig | None = None) ->
     if known is not None:
         result = privacy.mask_result(result, known)
     text, is_error = _as_text(result)
+    if privacy.MASK in text and not is_error:
+        noted = _as_text({**result, "datos_ocultos": MASK_NOTE})[0]
+        text = noted if not limit or len(noted) <= limit else text
     if limit and len(text) > limit:
         return render_error(core.ToolError(
             "result_too_large", f"the result is {len(text)} characters, over the limit of {limit}",

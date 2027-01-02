@@ -126,7 +126,7 @@ def test_closure_wordings_of_v4_keep_type_and_outcome():
     # a lifting that is not about a closure keeps its outcome and gets no closure action
     other = classify("Se levanta provisoriamente la suspensión del permiso de feria otorgado a Ficticia SA.")
     assert other.tipo_acto != "clausura" and other.accion != "levantamiento"
-    assert ac.EXTRACTOR == "facts-v10"
+    assert ac.EXTRACTOR == "facts-v11"
 
 
 def test_closing_a_disciplinary_file_is_not_a_closure():
@@ -225,7 +225,7 @@ def test_lifting_takes_the_motive_of_its_closure(conn):
     }
     assert conn.execute("select subtipo, accion from v_actos where tipo_acto = 'permiso_transporte'").fetchall()[0][:] == (
         "remise", "transferencia")
-    assert [r[1] for r in conn.execute("pragma table_info(v_actos)")][-12:-7] == ["accion", "motivo", "actor_rut", "efecto", "modifica_a"]
+    assert [r[1] for r in conn.execute("pragma table_info(v_actos)")][-14:-9] == ["accion", "motivo", "actor_rut", "efecto", "modifica_a"]
 
 
 def test_anio_matches_as_number_and_as_text(conn):
@@ -243,7 +243,7 @@ def test_anio_matches_as_number_and_as_text(conn):
 def test_existing_actos_table_gets_the_new_columns(conn):
     conn.execute("drop view v_gasto_observado_motivos")
     conn.execute("drop view v_actos")
-    for view in ("v_ranking_gasto_observado", "v_prescripciones_deuda", "v_actor_resumen", "v_actor_resumen_anual", "v_actor_actos"):
+    for view in ("v_partes_por_tipo", "v_ranking_gasto_observado", "v_prescripciones_deuda", "v_actor_resumen", "v_actor_resumen_anual", "v_actor_actos"):
         conn.execute(f"drop view {view}")
     conn.execute("alter table actos drop column accion")
     conn.execute("alter table actos drop column motivo")

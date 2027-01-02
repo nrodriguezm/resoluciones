@@ -186,9 +186,10 @@ acronym). Filter a company by `actor_rut`: most acts print no RUT.
 | `v_actos` | resolution | `actos` (with `accion`, `motivo`) plus numero, fecha, anio, departamento, tema, expediente, resumen, the actor columns |
 | `v_gasto_observado_motivos` | reiteration and legal ground | why spending was observed: `motivo` (Example 3). `conjunta = 1`: one expense of several companies (`partes`), included in every total |
 | `v_ranking_gasto_observado` | party, currency, criterio | who it was for, ranked: section 8 |
-| `v_prescripciones_deuda` | kind of debt | prescribed debts: `puesto`, `deuda`, `n_actos`, `n_declaradas`, `actos_en_total`. Give every row with its count, the leading one first; an act can be in several |
+| `v_prescripciones_deuda` | kind of debt | prescribed debts: give every row with its count, the leading one first; an act can be in several |
+| `v_partes_por_tipo` | `tipo_acto` and `parte` | whose prescriptions, fines: `n_efectivos` (declared, applied). `sin_parte` goes apart |
 | `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `fecha`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
-| `v_decretos` | decree case | what went to the Junta and what came back. Requests by `tipo_acto`: `count(numero_proyecto)` = all, `etapa_alcanzada = 'proyecto_decreto'` = pending only: say which. `numero_proyecto`, `numero_promulgacion`, their `fecha_...`, `dias_en_junta`, `cita` (promulgation, else project). The latest: `orden_reciente <= 5`, all of them |
+| `v_decretos` | decree case | what went to the Junta and what came back. Requests by `tipo_acto`: `count(numero_proyecto)` = all, `etapa_alcanzada = 'proyecto_decreto'` = pending only: say which. `numero_proyecto`, `numero_promulgacion`, their `fecha_...`, `dias_en_junta`. Cite with `cita_con_situacion`: a request names or grants nothing yet. The latest: `orden_reciente <= 5` |
 | `v_expropiaciones` | case | `tramite` (designacion, indemnizacion, desafectacion, modificacion), `padrones`, `destino`, `etapa_alcanzada`, `numero_proyecto`, `numero_promulgacion`, `fecha`. How many parcels: `count(distinct padron)` from `v_expropiaciones_padrones`. Which parcels and what for: `v_expropiaciones_destinos`, give the `padrones` of every row in full |
 | `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `niveles`, `padrones`, `precio_compensatorio_ui` (an appraisal; paid: `a_pagar_ui`, net of `a_pagar_pct` % of it), `exoneracion_pct`, `exoneracion_motivo` (why: count it, never generalise from a few rows), `beneficiario`, `beneficiario_tipo` (`cooperativa` ...; null = the act names nobody), `notes` (other departures; count them with `sum(aparta_retiro)`, `aparta_fos`, `aparta_estacionamiento`, `sin_detalle`, by `resultado`), `numero_proyecto`, `numero_promulgacion`, `numero_directa` |
 | `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit, same columns (see below) |
@@ -198,7 +199,7 @@ acronym). Filter a company by `actor_rut`: most acts print no RUT.
 | `v_recursos` | resolution | appeals proper: `tipo_recurso` (reposicion, apelacion, revocacion, null = not stated), `resultado`, `decision` (rechazado, acogido, acogido_parcial, otro), `resolucion_impugnada`, `organo_impugnado` |
 | `v_peticiones` | resolution | administrative petitions (not appeals), same columns |
 | `v_multas` | resolution | administrative fines, drafts and annulments included: `motivo`, `infractor`, `monto_ur`, the actor columns |
-| `v_acceso_informacion` | request (key `caso_clave`) | `resultado`, `tuvo_prorroga`, `expediente`, `fecha`, `numero`, `resumen` (the topic; `departamento` is only who answered) |
+| `v_acceso_informacion` | request (key `caso_clave`) | `resultado`, `tuvo_prorroga`, `expediente`, `fecha`, `numero`. Topics, by keywords: `v_acceso_informacion_temas` |
 | `v_multas_por_matricula` | traffic fine | plate lookup: `where matricula = 'SBC1234'` (uppercase, no spaces or dashes); `fecha`, `numero`, `articulo`, `descripcion`, `categoria`, `subcategoria` (splits `cinturon_casco`), `monto_ur`, `cita` |
 | `v_multas_ranking_anual`, `v_multas_ranking_mensual` | year or month and category | rankings of offences |
 | `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas` | total / article / plate | |
@@ -427,18 +428,17 @@ disciplinary or health-related files).
   by count:
   `select actor_ranking as quien, count(distinct actor_id) as actores, sum(n_actos) as n, sum(total) as total, max(mayor), cita from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20`.
   Observed spending, companies or suppliers, by amount (say that joint expenses are split by company):
-  `select puesto_proveedor, puesto, actor_clase, actor_nombre, actor_sigla, actor_rut, actores, n_actos, n_conjuntas, total, cita, n_proveedores from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and coalesce(puesto_proveedor, 0) <= 15 order by total desc`.
-  By number: `criterio = 'actos'` (no `moneda`), `order by n_actos desc`. "Proveedores":
-  the rows by `puesto_proveedor`, companies and organizations together; "empresas": as above,
-  in the same order. Then, apart and without position: public bodies, individuals, sole proprietors and
-  `(sin identificar)`, each with its figures. Most fined companies: in
+  `select puesto_proveedor, actor_clase, actor_nombre, actor_sigla, actor_rut, n_proveedores_en_fila, n_actos, n_conjuntas, total, cita, n_proveedores from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and coalesce(puesto_proveedor, 0) <= 15 order by orden`.
+  By number: `criterio = 'actos'` (no `moneda`). Number only the rows with
+  `puesto_proveedor`. Then, apart and without position: public bodies, individuals, sole proprietors and
+  `(sin identificar)`, each with its `n_actos`. Most fined companies: in
   `v_actor_resumen`, `sum(n_sanciones_aplicadas)` (or `total_...`) where `grupo = 'sanciones' and
   moneda = 'UR'`, with the filter for companies.
   Name a flagged row only when asked about it.
 - A named natural person: when the user asks what the Intendencia resolved about that specific
   person, `entity_resolutions(name=...)` is allowed and its `actor.resumen` covers purchases,
   payments, fines, exemptions, permits, agreements and appeals. Personnel acts (designations,
-  leave, pay, disciplinary files) come without names (`•••`): give charge, office and resolution.
+  leave, pay, disciplinary files) come without names (`•••`: we hide them): give charge, office and resolution.
 - Health, family, disciplinary and criminal-complaint matters of named individuals: give
   aggregates and resolution numbers, not names. Where the IMM omits the name, never try to work
   out who it is.

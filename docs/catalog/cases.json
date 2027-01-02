@@ -3,7 +3,7 @@
     "Machine-readable form of docs/catalog/catalog.md, replayed by `reso eval` (pipeline/eval).",
     "One case per catalog entry (entry 21 has two: by offence and by plate; entry 10 has three: one tender, and the awards of a company picked at eval time and of a fixed one).",
     "recipe: the authoritative tool call ({\"sql\": ...} is short for sql_query). It is run at eval time: the ground truth is whatever the live database returns then, never a number written here.",
-    "counts: numbers the answer must contain. spec is 'rows', {path} into a tool result, or {column, where} over the recipe rows. accept_sql: other defensible definitions whose result is accepted too.",
+    "counts: numbers the answer must contain. accept_parts: specs whose numbers, all together, are accepted in the place of the figure. spec is 'rows', {path} into a tool result, or {column, where} over the recipe rows. accept_sql: other defensible definitions whose result is accepted too.",
     "evidence: false means the catalog says the loaded data has nothing yet; the recipe returning rows then flags the case as outdated.",
     "required_numeros: resolutions the answer must cite. required_sql: the same, picked at eval time: the answer must cite at least one of the numbers of each row (numero* columns). min_cited: how many of the recipe's own resolutions (numero* columns, plus citable_sql) it must cite.",
     "coverage_caveat: the answer must say what dates the data covers or that something is not covered.",
@@ -124,7 +124,7 @@
       "min_cited": 2,
       "must_contain": ["prescrip"],
       "must_not_contain": ["(?:sobre todo|principalmente|mayor[ií]a|encabez|predomina)[^.\\n]{0,40}saneamiento"],
-      "notes": "amounts_sql: the answer gives the acts of every kind of debt. Patente (vehicle tax) leads, not the sanitation tariff. An act can be about several, so they do not add up to the total."
+      "notes": "Who: select parte, n_efectivos, n_partes_efectivas from v_partes_por_tipo where tipo_acto = 'prescripcion': sin_parte is a line of its own, never added to the bodies and companies. amounts_sql: the answer gives the acts of every kind of debt. Patente (vehicle tax) leads, not the sanitation tariff. An act can be about several, so they do not add up to the total."
     },
     {
       "id": "10-adjudicacion",
@@ -169,21 +169,22 @@
       "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
       "min_cited": 2,
       "coverage_caveat": true,
-      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too. Why it was observed (facts-v3): select motivo, count(*) from v_gasto_observado_motivos group by 1; the counts overlap, an act can state several grounds. amounts_sql: the count of the most frequent ground must be in the answer, since the question asks why. For whom: v_ranking_gasto_observado, the same source as 11b (criterio = 'actos' by number, 'monto' by amount), joint expenses split by company.",
-      "amounts_sql": "select count(*) from v_gasto_observado_motivos group by motivo order by 1 desc limit 1"
+      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too. Why it was observed (facts-v3): select motivo, count(*) from v_gasto_observado_motivos group by 1; the counts overlap, an act can state several grounds. amounts_sql: the count of the most frequent ground, since the question asks why, and the three largest totals by supplier, in the order of 11b. For whom: v_ranking_gasto_observado with criterio = 'monto', moneda = 'UYU', order by orden. Only the rows with puesto_proveedor are numbered: '(sin identificar)', '(unipersonales)' and '(personas físicas)' are not suppliers and go apart, and their figure of acts is n_actos, never actores.",
+      "amounts_sql": "select * from (select count(*) from v_gasto_observado_motivos group by motivo order by 1 desc limit 1) union all select * from (select total from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and puesto_proveedor <= 3 order by puesto_proveedor)",
+      "must_not_contain": ["(?m)^[ \\t*|]*\\d{1,2}[ .)*|]+\\(?(?:sin identificar|unipersonales|personas f[ií]sicas)"]
     },
     {
       "id": "11b-ranking-gasto-observado",
       "entry": 11,
       "title": "Suppliers with the most observed spending",
       "question": "¿Cuál es el ranking de proveedores con más gasto observado?",
-      "recipe": {"sql": "select puesto_proveedor, n_proveedores, actor_nombre, actor_sigla, actor_clase, n_actos, n_conjuntas, total, mayor, cita from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and puesto_proveedor <= 10 order by puesto_proveedor"},
+      "recipe": {"sql": "select puesto_proveedor, n_proveedores, actor_nombre, actor_sigla, actor_clase, n_actos, n_conjuntas, total, mayor, cita from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and puesto_proveedor <= 10 order by orden"},
       "amounts_sql": "select total from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and puesto_proveedor <= 5",
       "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
       "min_cited": 1,
       "coverage_caveat": true,
-      "must_not_contain": ["(?:exclu|descart|no (?:se )?(?:cuent|incluy|sum))\\w*[^.\\n]{0,80}(?:conjunt[ao]|de varias empresas)"],
-      "notes": "Companies and organizations in one list: an association or foundation can rank among the first ten. Public bodies and individuals have rows of their own in the view, without place among the suppliers, and the answer should give them apart. amounts_sql: the five largest totals, so that none is skipped. Joint expenses (conjunta = 1) are included, split by company: an answer that says they were left out is wrong."
+      "must_not_contain": ["(?:exclu|descart|no (?:se )?(?:cuent|incluy|sum))\\w*[^.\\n]{0,80}(?:conjunt[ao]|de varias empresas)", "(?m)^[ \\t*|]*\\d{1,2}[ .)*|]+\\(?(?:sin identificar|unipersonales|personas f[ií]sicas)"],
+      "notes": "Companies and organizations in one list: an association or foundation can rank among the first ten. Public bodies and individuals have rows of their own in the view, without place among the suppliers, and the answer should give them apart. amounts_sql: the five largest totals, so that none is skipped. The same ranking as in 11. Joint expenses (conjunta = 1) are included, split by company: an answer that says they were left out is wrong."
     },
     {
       "id": "12-pagos",
@@ -298,16 +299,15 @@
       ],
       "citable_sql": "select numero from v_actos where tipo_acto = 'permiso_transporte'",
       "min_cited": 2,
-      "notes": "Permits transferred are cuenta_como_transferencia = 1: accion 'transferencia' or 'formalizacion' (a transfer formalised) that grants. Annulments and requests to the Junta are 0. The answer gives the total and the formalisations apart; an answer with 'transferencia' alone drops them. The split by year has the same filter, so that it adds up to the total.",
+      "notes": "Permits transferred are cuenta_como_transferencia = 1: accion 'transferencia' or 'formalizacion' (a transfer formalised) that grants. Annulments and requests to the Junta are 0. The answer gives the total, or the transfers and the formalisations apart; 'transferencia' alone drops the second ones. The split by year has the same filter, so that it adds up to the total.",
       "counts": [
-        {
-          "name": "formalizaciones",
-          "spec": {"column": "n", "where": {"subtipo": "taxi", "accion": "formalizacion", "cuenta_como_transferencia": 1}}
-        },
         {
           "name": "transferencias",
           "spec": {"column": "n", "where": {"subtipo": "taxi", "cuenta_como_transferencia": 1}},
-          "accept_sql": ["select count(*) from v_actos where subtipo = 'taxi' and accion = 'transferencia' and cuenta_como_transferencia = 1"]
+          "accept_parts": [
+            {"column": "n", "where": {"subtipo": "taxi", "accion": "transferencia", "cuenta_como_transferencia": 1}},
+            {"column": "n", "where": {"subtipo": "taxi", "accion": "formalizacion", "cuenta_como_transferencia": 1}}
+          ]
         }
       ]
     },
@@ -379,9 +379,10 @@
       "recipe": {"sql": "select resultado, tuvo_prorroga, count(*) as n from v_acceso_informacion group by 1, 2 order by 3 desc"},
       "counts": [{"name": "negados", "spec": {"column": "n", "where": {"resultado": "no_accede"}}, "accept_sql": ["select count(*) from v_actos where tipo_acto = 'acceso_informacion' and resultado = 'no_accede'", "select count(*) from resoluciones where tema_norm = 'ACCESO A LA INFORMACION' and (reso_norm(resumen) like 'NO SE ACCEDE%' or reso_norm(resumen) like '%RESERVAD%')"]}, {"name": "concedidos", "spec": {"column": "n", "where": {"resultado": "accede"}}, "accept_sql": ["select count(*) from v_actos where tipo_acto = 'acceso_informacion' and resultado = 'accede'", "select count(*) from resoluciones where tema_norm = 'ACCESO A LA INFORMACION' and reso_norm(resumen) like 'SE ACCEDE%' and reso_norm(resumen) not like '%PARCIAL%'", "select count(*) from v_actos where tipo_acto = 'acceso_informacion' and resultado in ('accede', 'autoriza')"]}],
       "citable_sql": "select numero from v_actos where tipo_acto = 'acceso_informacion'",
+      "amounts_sql": "select n_pedidos from v_acceso_informacion_temas where tema_pedido not in ('otros', 'un_expediente_o_resolucion') order by puesto limit 2",
       "min_cited": 1,
       "coverage_caveat": true,
-      "notes": "The catalog's older summary-based split is accepted next to the facts view (which counts requests, not resolutions)."
+      "notes": "The catalog's older summary-based split is accepted next to the facts view (which counts requests, not resolutions). Topics: v_acceso_informacion_temas, classes by keywords of the request (the summaries have only the file number); amounts_sql is the two largest."
     },
     {
       "id": "25-decretos",
