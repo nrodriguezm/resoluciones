@@ -548,7 +548,7 @@ the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the
   lists. Every other text has them masked, and there are no `matricula` entities, because their links would join a plate to
   the persons of the same resolution. A plate is looked up in `v_multas_por_matricula`, not with `find_entities`;
 - personnel acts are not listed by person: no `v_actor_actos_personal`, no links from those acts to their person in
-  `acto_partes` or `resolucion_entities` (the signer stays), and `entity_resolutions(incluir_personal=True)` answers without them, with a `note`. The acts themselves
+  `acto_partes` or `resolucion_entities` (the signer stays), `beneficiario_entity_id` and `beneficiario_nombre` empty, and `entity_resolutions(incluir_personal=True)` answers without them, with a `note`. The acts themselves
   and their counts stay (`v_actos`, full text);
 - C.I. numbers are masked in every text column, and the full-text and trigram indexes are built from that text;
 - the passages that changed get a new vector, computed from the masked text (cached in `.serve-vectors.db`);

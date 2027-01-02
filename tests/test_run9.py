@@ -44,6 +44,8 @@ def test_a_delegation_to_fine_fines_nobody():
     ("Se aplican a la empresa Ficticia SA varias multas de UR 20, por falta de habilitación.", None, 20),
     ("Se aplican dos multas de UR 20 y UR 20 a la empresa Ficticia SA, por falta de habilitación.", 2, 40),
     ("Se aplican dos multas de UR 20 y de UR 30 a la empresa Ficticia SA, por falta de habilitación.", None, 20),
+    ("Se aplican dos multas de UR 20, y UR 30 a la empresa Ficticia SA, por falta de habilitación.", None, 20),
+    ("Solicitar a la Junta Departamental anuencia para aplicar dos multas de UR 200 a la empresa Ficticia SA, por falta de habilitación.", 2, 400),
     ("Se aplican tres multas de UR 20 en total a la empresa Ficticia SA, por falta de habilitación.", None, 20),
 ])
 def test_an_act_with_several_fines_adds_them(resumen, n, monto):
@@ -111,7 +113,7 @@ def test_awards_without_a_rut_are_found_by_the_rut_of_the_actor(conn):
     "titular del vehículo matrícula SZZ 4111 y", "matrícula Nº SZZ4111", "al vehículo SZZ-4111, conducido", "matrícula 411 222 del",
     "camión matrícula B 411222", "motocicleta SZZ 411 del", "(matrícula actual: SZZ 4111)", "MATRICULA NRO. SZZ 4111-", "chapa SZZ 4111",
     "matrículas SZZ 411, SZZ 41, B411222 y SZZ 42", "matrícula SZZ 41, hasta el", "matrículas SZZ 4111, D41122 del",
-    "matrículas SZZ 4111, 411222 (actual SZZ 4112), SAP 4111 y 41122.", "camión D41122",
+    "matrículas SZZ 4111, 411222 (actual SZZ 4112), SAP 4111 y 41122.", "matrícula actual Nº 411222", "camión D41122",
 ])
 def test_plates_are_masked(text):
     out = privacy.mask_plates(f"Sr. Fulano Inventado, {text} fin")
@@ -134,7 +136,7 @@ def with_persons(full):
         c.execute("update resoluciones set resumen = 'Se transfiere el permiso SZZ 4111 del Sr. Fulano Inventado.', texto = ? where id = 2", (texto,))
         c.execute("update resoluciones set texto = 'Planilla\n1. SZZ 4111-ART. 1: Exceso-5- No' where id = 4")
         c.execute("update actos set tipo_acto = 'multas_transito_lote' where resolucion_id = 4")
-        c.execute("update actos set tipo_acto = 'sumario' where resolucion_id = 3")
+        c.execute("update actos set tipo_acto = 'sumario', beneficiario_entity_id = 60, beneficiario_nombre = 'Fulano Inventado' where resolucion_id = 3")
         c.execute("update actos set tipo_acto = 'permiso_transporte', beneficiario_rut = '219999910011', beneficiario_entity_id = 60 where resolucion_id = 2")
         c.execute("insert into entities (id, tipo, valor_norm, nombre) values (60, 'persona', 'FULANO INVENTADO', 'Fulano Inventado')")
         c.execute("insert into entities (id, tipo, valor_norm, nombre) values (61, 'matricula', 'SZZ4111', 'SZZ 4111')")
@@ -150,6 +152,9 @@ def with_persons(full):
         c.execute("insert into entities (id, tipo, valor_norm, nombre) values (63, 'rut', '219999910011', 'RUT 219999910011')")
         c.execute("insert into actor_entities values (63, 60, 'rut_entidad')")
         c.execute("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) values (3, 60, 'funcionario', 'x', 'test')")
+        c.execute("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) values (3, 65, 'firmante', 'x', 'test')")
+        c.execute("insert into entities (id, tipo, valor_norm, nombre) values (65, 'persona', 'MENGANA INVENTADA', 'Mengana Inventada')")
+        c.execute("insert into entity_aliases (entity_id, canonical_id, method, evidence) values (64, 60, 'rut', 'RUT 219999910011')")
         c.execute("insert into rut_registro values ('219999910011', 'x', 'ACTIVO', 'x')")        # kept in the texts, not in the actor
         c.executemany("insert into acto_partes (resolucion_id, entity_id, rol, fuente, principal) values (?, 60, 'titular', 'x', 1)", [(2,), (3,)])
     return full
@@ -185,8 +190,19 @@ def test_the_rut_of_a_possible_person_is_nowhere(copy):
     assert sql(copy, joined)["rows"] == [[0]]
 
 
-def test_publish_refuses_a_copy_that_still_tells(with_persons, monkeypatch):
-    monkeypatch.setitem(publish._LEFT_OUT, "acto_partes", "1")
+def test_a_personnel_act_is_not_found_by_its_person(copy):
+    assert sql(copy, "select beneficiario_entity_id, beneficiario_nombre from actos where resolucion_id = 3")["rows"] == [[None, None]]
+    assert sql(copy, "select rol from resolucion_entities where resolucion_id = 3 and entity_id in (60, 65)")["rows"] == [["firmante"]]
+    assert sql(copy, "select evidence from entity_aliases where entity_id = 64")["rows"] == [[None]]
+    assert sql(copy, "select beneficiario_entity_id from actos where resolucion_id = 2")["rows"] == [[60]]
+
+
+@pytest.mark.parametrize("where", ["partes", "actos"])
+def test_publish_refuses_a_copy_that_still_tells(with_persons, monkeypatch, where):
+    if where == "partes":
+        monkeypatch.setitem(publish._LEFT_OUT, "acto_partes", "1")
+    else:
+        monkeypatch.delitem(publish._FLAGGED_COLUMNS, ("actos", "beneficiario_entity_id"))
     with pytest.raises(publish.PublishError, match="personnel act"):
         publish.build(with_persons, public.serve_db_path(), publish.load_key(), processes=1)
 
@@ -222,6 +238,12 @@ def test_a_rut_is_recognised_in_every_spelling_and_only_the_name_before_it_count
         c.execute("update resoluciones set texto = texto || ? where id = 2",
                   (" al Zutano Inventado, C.I. 41112220, RUT 219999940017; a la Sociedad Inventada SA, RUT 219999950010; del Sr. Zutano, 2199-9996-00-13000041",))
         assert publish.ruts_de_personas(c, "main") == {dotted, far, "219999940017"}
+
+
+@pytest.mark.parametrize("cue", ["RUT", "RUT N.º", "RUT Nº", "RUT No.", "con RUT Número", "R.U.T.:", "titular del RUT", "RUT con el N.º"])
+def test_the_name_before_a_rut(cue):
+    text = f"Se aplica una multa al Sr. Fulano Inventado, {cue} 219999910011"
+    assert publish._name_before(text, text.index("2199")).split()[-4:] == ["AL", "SR", "FULANO", "INVENTADO"]
 
 
 def test_a_plate_called_so_in_one_text_is_masked_in_the_others():

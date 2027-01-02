@@ -494,7 +494,7 @@ _NEGATIVE = [(n, re.compile(p)) for n, p in [
     ("no_hace_lugar", r"\bNO (?:SE )?HAC\w+ LUGAR|\bNO HA LUGAR|\bSE DESESTIMAN?\b|\bDESESTIMAR\b|\bSE RECHAZAN?\b|\bRECHAZAR\b"
      r"|\bNO SE HACE AL? RECURSO"),
     ("no_accede", r"\bNO (?:SE )?ACCEDE\w*|^NO ACCESO A\b|\bSE DECLARA RESERVADA LA INFORMACION|\bDECLARAR RESERVADA LA INFORMACION"),
-    ("deniega", r"\bNO (?:SE )?AUTORIZA(?!D[OA]S?\b)\w*|\bSE DENIEGAN?\b|\bDENEGAR\b|\bNO (?:SE )?APRUEBA\w*|\bNO (?:SE )?CONCEDE\w*|\bNO (?:SE )?OTORGA\w*"),
+    ("deniega", r"\bNO (?:SE )?AUTORIZA(?!D[OA]S?\b)\w*|\bSE DENIEGAN?\b|\bDENEGAR\b|\bNO (?:SE )?APRUEBA\w*|\bNO (?:SE )?CONCEDE\w*|\bNO (?:SE )?OTORGA(?!D[OA]S?\b)\w*"),
 ]]
 _SPECIFIC = [(n, re.compile(p)) for n, p in [
     ("parcial", r"\b(?:SE )?HACE\w* LUGAR,? PARCIALMENTE|\b(?:SE )?ACCEDE\w* PARCIALMENTE|\bPARCIALMENTE (?:A|AL) (?:LA |EL |LO )?(?:SOLICITUD|RECURSO|PETICION|PETICIONADO)"),
@@ -553,7 +553,7 @@ _REAPLICA_RE = re.compile(r"\bY (?:SE (?:LES? )?)?APLICA(?:R|RLAS?|RLES?|N)?\b"
 _NUMEROS = {n: i for i, n in enumerate("DOS TRES CUATRO CINCO SEIS SIETE OCHO NUEVE DIEZ ONCE DOCE".split(), start=2)}
 _VARIAS_MULTAS_RE = re.compile(
     rf"\bAPLICA\w* (?:DE )?(?P<n>\d{{1,2}}|{'|'.join(_NUMEROS)})(?: \(\w+\))? MULTAS DE (?:UR|U\.R\.?) ?(?P<ur>\d+(?:,\d+)?)\b"
-    r"(?P<otra>(?: \([^)]*\))?(?:,| Y)(?: (?:DE|OTRA))* (?:UR|U\.R\.?) ?(?P<ur2>\d+(?:,\d+)?))?(?P<total>(?: \([^)]*\))?,? EN TOTAL\b)?")
+    r"(?P<otra>(?: \([^)]*\))?(?:, Y|,| Y)(?: (?:DE|OTRA))* (?:UR|U\.R\.?) ?(?P<ur2>\d+(?:,\d+)?))?(?P<total>(?: \([^)]*\))?,? EN TOTAL\b)?")
 _MULTAS_SIN_NUMERO_RE = re.compile(r"\b(?:APLICA\w*|IMPONE\w*)\b[^.;]{0,60}?\bMULTAS\b")
 
 

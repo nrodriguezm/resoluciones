@@ -168,7 +168,7 @@ _VEHICLE = re.compile(r"(?i)veh[ií]culo|cami[oó]n|remolque|zorra|tractor")
 _PLATE_NEXT = re.compile(rf"({MASK}(?: \((?:actual|anterior) {MASK}\))?(?:,| y| e) |{MASK} \((?:actual|anterior) )"
                          r"(?:[A-Z]{2,3} ?\d{2,4}|\d{5,6})(?![\d\w/]|[.,-]\d)")
 _PLATE_CUE = re.compile(
-    r"(?i)(\b(?:matr[ií]culas?|chapas?)\b[^\w\n]{0,4}(?:(?:n(?:ros?|[uú]meros?|os?)?\b[.º°ª]{0,2}|n[.º°ª]{1,2}|actual\w*|anterior\w*)[^\w\n]{0,4})?)"
+    r"(?i)(\b(?:matr[ií]culas?|chapas?)\b[^\w\n]{0,4}(?:(?:n(?:ros?|[uú]meros?|os?)?\b[.º°ª]{0,2}|n[.º°ª]{1,2}|actual\w*|anterior\w*)[^\w\n]{0,4}){0,2})"
     r"([a-z]{0,4}[ .-]?\d[\d. ]{1,7}\d|[a-z]{3}[ -]?\d{2})(?![\d/])")
 _YEAR = re.compile(r"(?:19|20)\d\d")
 
