@@ -476,6 +476,10 @@ person) and `actor_rut`. In every view `actor_rut` and `actor_rut_fuente` are nu
 natural person (`posible_persona_fisica = 1`): filter those by `actor_id`. `entity_resolutions(rut = ...)` finds them in the
 full database, not in the published copy. Amounts are per `moneda` and are never added across currencies.
 
+`actor_tipo = 'empresa'` includes sole proprietors. `actor_clase`, next to it in these views and in `v_gasto_observado_motivos`,
+`v_actor_actos` and `v_actor_resumen*`, tells them apart as `unipersonal`. `actor_sigla` (not in `v_multas`) is the short name that
+the resolutions use for a company or body, from its merged name forms (`actores.sigla`, `reso aliases`); null when none is known.
+
 ```bash
 uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'
 uv run reso sql "select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'"
