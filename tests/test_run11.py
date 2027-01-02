@@ -177,6 +177,17 @@ def test_a_shortened_name_is_masked_too():
         assert privacy.mask_names(text, names) == M
 
 
+@pytest.mark.parametrize("text, left", [
+    ("Inventada Irreal, del Servicio de Obras", f"{M}, del Servicio de Obras"), ("ventada Irreal | Auxiliar", f"{M} | Auxiliar"),
+    ("se designa a Fulana María Inv", f"se designa a {M}"), ("se designa a Fulana", f"se designa a {M}"),
+    ("se designa a Inventada Irreal, Ful", f"se designa a {M}"), ("se designa a Fulana Invent", f"se designa a {M}"),
+    ("a | 15/03/2041 | $ 120.000 | 999888 | Otra", "a | 15/03/2041 | $ 120.000 | 999888 | Otra"), ("tada la solicitud", "tada la solicitud"),
+    ("Obras y Servicios", "Obras y Servicios"), ("para el Municipio A", "para el Municipio A"),
+])
+def test_a_passage_cut_inside_a_name(text, left):
+    assert privacy.mask_names(text, frozenset({"FULANA MARIA INVENTADA IRREAL"})) == left
+
+
 def test_masking_is_linear():
     import time
     started = time.monotonic()
