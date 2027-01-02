@@ -576,6 +576,15 @@ def _looked_up_notes(conn, sql: str, columns: list[str], rows: list) -> list[str
                     notes.append(f"{name}, by class of party in the whole database, acts (different parties): " + ", ".join(
                         f"{parte} {n}" + (f" ({who})" if who else "") for parte, n, who in parts)
                         + ". sin_parte = nobody could be linked: a group of its own, never added to the bodies and companies")
+        if re.search(r"\bcuenta_como_transferencia\b|'(?:permiso_transporte|transferencia|formalizacion)'", sql, re.I):
+            found = conn.execute("select subtipo, count(*), sum(accion = 'transferencia'), sum(accion = 'formalizacion') from v_actos where "
+                                 "tipo_acto = 'permiso_transporte' and cuenta_como_transferencia = 1 and subtipo in ('taxi', 'remise') group by 1 "
+                                 "order by 2 desc").fetchall()
+            if found:
+                notes.append("permits transferred in the whole database, to copy: " + "; ".join(
+                    f"{subtipo} {n} (= {plain} transferencias autorizadas + {formal} transferencias formalizadas)" for subtipo, n, plain, formal in found)
+                    + ". The answer to how many were transferred is that TOTAL, or both parts named: the transferencias alone leave out the "
+                    "formalised ones. By year use cuenta_como_transferencia = 1 without splitting by accion")
     except sqlite3.Error:            # a database without the facts tier, or of an earlier version
         pass
     return notes
