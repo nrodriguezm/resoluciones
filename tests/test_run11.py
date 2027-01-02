@@ -52,6 +52,13 @@ def test_currencies_are_never_added(ventas):
     assert {row["moneda"]: row["total"] for row in out["totales_de_la_consulta"]}["UYU"] == 16.5
 
 
+def test_what_is_not_a_plain_aggregate_is_asked_and_two_currencies_have_no_total(ventas):
+    assert of(ventas, "select tipo, max(0, count(*)) as n from t group by 1")["totales_de_la_consulta"] == [{"n": 5}]
+    assert of(ventas, "select tipo, /* u */ count(distinct caso) as n from t group by 1")["totales_de_la_consulta"] == [{"n": 3}]
+    assert of(ventas, "select tipo, sum(monto) as s from t where moneda = 'UYU' or moneda = 'USD' group by 1") == {}
+    assert of(ventas, "select tipo, sum(monto) as s from t where moneda = 'UYU' group by 1")["totales_de_la_consulta"] == [{"s": 16.5}]
+
+
 @pytest.mark.parametrize("statement", [
     "select tipo, count(*) as n from t group by 1 limit 2", "select tipo, count(*) as n from t group by 1 having n > 1",
     "select * from t", "select tipo, count(*) as n from t group by 1 union all select 'x', 1", "select count(*) from t",
@@ -147,7 +154,9 @@ NAMES = frozenset({"FULANA INVENTADA"})
     ("Exceptúa al funcionario Sr. Zutano Supuesto y otros/as", f"Exceptúa al funcionario Sr. {M} y otros/as"),
     ("al funcionario Ing. Agr. Zutano De los Supuestos, Jefe", f"al funcionario Ing. Agr. {M}, Jefe"),
     ("la funcionaria Lic. Nut. Zutana Supuesta.-", f"la funcionaria Lic. Nut. {M}.-"),
-    ("FULANA | INVENTADA | Auxiliar", f"{M} | Auxiliar"),
+    ("FULANA | INVENTADA | Auxiliar", f"{M} | Auxiliar"), ("Fulana\nInventada", M), ("INVENTADA, FULANA", M),
+    ("la Sra. Zutana A. Supuesta informa", f"la Sra. {M} informa"), ("al Sr. De León, del Municipio", f"al Sr. {M}, del Municipio"),
+    ("a los funcionarios Zutano Supuesto y Mengana Irreal, del Municipio", f"a los funcionarios {M}, del Municipio"), ("informa el Dr. Zutano Supuesto", f"informa el Dr. {M}"),
 ])
 def test_the_person_of_a_personnel_act_is_masked_and_the_charge_stays(text, left):
     assert privacy.mask_names(text, NAMES) == left
@@ -162,7 +171,23 @@ def test_a_text_without_a_name_stays(text):
     assert privacy.mask_names(text, NAMES) == text
 
 
+def test_a_shortened_name_is_masked_too():
+    names = frozenset({"FULANA MARIA INVENTADA IRREAL"})
+    for text in ("Fulana Inventada", "Inventada Irreal, Fulana María", "Fulana María Inventada"):
+        assert privacy.mask_names(text, names) == M
+
+
+def test_masking_is_linear():
+    import time
+    started = time.monotonic()
+    privacy.account_numbers("cuenta corriente " + "n." * 5000 + "X")
+    privacy.listed_names("n°" * 5000 + "Z 9111222", frozenset(), frozenset())
+    privacy.mask_names("Sr. " + "Dr. " * 5000, NAMES)
+    assert time.monotonic() - started < 2
+
+
 def test_who_signs_stays():
+    assert privacy.mask_names("el Dr. Mengano Firmante", NAMES, frozenset({"MENGANO FIRMANTE"})) == "el Dr. Mengano Firmante"
     assert privacy.mask_names("el Sr. Mengano Firmante", NAMES, frozenset({"MENGANO FIRMANTE"})) == "el Sr. Mengano Firmante"
 
 
@@ -220,15 +245,21 @@ def test_publish_refuses_a_copy_with_the_name(personnel, monkeypatch):
     ("adeudos de la cuenta corriente Nº 9999991 de Saneamiento", {"9999991"}), ("Cta. Corriente: 999991", {"999991"}),
     ("cuentas corrientes Nos. 9999991, 9999992 y 9999993", {"9999991", "9999992", "9999993"}), ("cuenta corriente 9.999.991", {"9999991"}),
     ("cuenta corriente BROU Nº 9999991", set()), ("del Banco Inventado, cuenta corriente Nº 9999991", set()), ("cuenta corriente de 2041", set()),
-    ("padrón Nº 999991", set()),
+    ("padrón Nº 999991", set()), ("cuenta corriente de tributos 9999991", {"9999991"}), ("cuentas corrientes 9999991/9999992", {"9999991", "9999992"}),
+    ("cuenta corriente 9999991 a jubilado del Banco de Previsión Social", {"9999991"}),
 ])
 def test_municipal_account_numbers(text, numbers):
     assert privacy.account_numbers(text) == numbers
     assert privacy.account_numbers(privacy.mask_accounts(text, frozenset(numbers))) == set()
 
 
+def test_in_a_payment_only_the_account_of_a_tax_is_municipal():
+    assert privacy.account_numbers("páguese en la cuenta corriente Nº 9999991", taxes_only=True) == set()
+    assert privacy.account_numbers("cuenta corriente Nº 9999991 de Tasa General", taxes_only=True) == {"9999991"}
+
+
 def test_an_account_is_masked_in_every_spelling():
-    assert privacy.mask_accounts("No.9999991, Nº 9.999.991; Res. 9999991/41", frozenset({"9999991"})) == f"No.{M}, Nº {M}; Res. 9999991/41"
+    assert privacy.mask_accounts("No.9999991, Nº 9.999.991; padrón 999991", frozenset({"9999991"})) == f"No.{M}, Nº {M}; padrón 999991"
 
 
 def test_the_account_of_a_natural_person_leaves_the_copy(full):

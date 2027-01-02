@@ -41,7 +41,8 @@ def _split(sql: str, flat: str, start: int, end: int) -> list[tuple[str, str]]:
     """(text, outline) of the comma separated pieces of sql[start:end]."""
     out = []
     for piece in flat[start:end].split(","):
-        out.append((sql[start:start + len(piece)].strip(), piece.strip()))
+        left = start + len(piece) - len(piece.lstrip())          # without the comment before it
+        out.append((sql[left:start + len(piece.rstrip())], piece.strip()))
         start += len(piece) + 1
     return out
 
@@ -59,7 +60,7 @@ def _expression(text: str, flat: str) -> str:
 def _kind(expression: str) -> tuple[str, int | None] | None:
     """('add' | 'min' | 'max' | 'ask', decimals) for a figure; None for anything else."""
     flat = _outline(expression).strip()
-    clean = _unquoted(expression)
+    clean = _unquoted(expression).strip()
     if _NO_FIGURE_RE.search(clean) or not _AGGREGATE_RE.search(clean) or _NOT_ADDED_RE.search(clean):
         return None
     decimals = None
@@ -71,6 +72,8 @@ def _kind(expression: str) -> tuple[str, int | None] | None:
     if call is None or re.match(r"\w+\s*\(\s*distinct\b", clean, re.I):
         return "ask", None
     name = call[1].lower()
+    if "," in _outline(re.sub(r"^\w+\s*\(", " ", clean, count=1).rpartition(")")[0]):        # max(0, sum(x)) is not the aggregate
+        return "ask", None
     return (name if name in ("min", "max") else "add"), decimals
 
 
@@ -82,6 +85,12 @@ def _combine(kind: str, decimals, values: list):
         total = sum(values)
         return round(total, 2 if decimals is None else decimals) if isinstance(total, float) else total
     return min(values) if kind == "min" else max(values)
+
+
+def _one_currency(whole: str) -> bool:
+    """The statement keeps one currency: a single `moneda = ...` that nothing can undo."""
+    return (len(re.findall(r"\bmoneda\b", whole, re.I)) == 1 and re.search(r"\bmoneda\s*=(?!\s*\w+\.\w)", whole, re.I) is not None
+            and re.search(r"\bor\b|\bnot\s*\(|\bnot\s+(?:\w+\.)?moneda\b|\bcase\b|\bfilter\b", whole, re.I) is None)
 
 
 def _plain(kind: str, values: list) -> bool:
@@ -117,7 +126,7 @@ def of_result(conn, sql: str, params, columns: list[str], rows: list[list], seco
             figures[i] = (*kind, text, expression)
     whole = _unquoted(sql)
     moneda = next((i for i in keys if columns[i].lower() == "moneda" or _bare(_expression(*items[i])) == "moneda"), None)
-    if moneda is None and not re.search(r"\bmoneda\s*=", whole, re.I):        # amounts in several currencies are no figure
+    if moneda is None and not _one_currency(whole):        # amounts in several currencies are no figure
         figures = {i: f for i, f in figures.items() if not _MONEY_RE.search(_unquoted(f[3]))}
     if re.search(r"\bv_gasto_observado_motivos\b", whole, re.I):              # an act is in the row of each of its grounds
         figures = {i: f for i, f in figures.items() if f[0] in ("ask", "min", "max")}
@@ -164,7 +173,7 @@ def of_result(conn, sql: str, params, columns: list[str], rows: list[list], seco
 
 def _ask(conn, sql, parts, params, items, keys, figures, moneda, columns, seconds, remaining) -> dict | None:
     """(moneda or None, column index) -> value, of the same query without its groups; None when it cannot be asked."""
-    loose = [sql[parts.start("by"):], *(text for i, (text, _) in enumerate(items) if i not in figures and i != moneda)]
+    loose = [sql[parts.start("by"):], *(text for i, (text, _) in enumerate(items) if i not in figures)]
     if seconds > ASK_AGAIN_MAX_SECONDS or remaining <= 0 or any("?" in _unquoted(text) for text in loose):
         return None
     wanted = [i for i, f in figures.items() if f[0] == "ask"]

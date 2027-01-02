@@ -101,14 +101,14 @@ _LEFT_OUT = {
                       "and actor_id in (select actor_id from src.actores where posible_persona_fisica = 1))",
 }
 # Kinds of act whose 'cuenta corriente' is a municipal account, and not the bank account of a payment. Out: those of a party known
-# to be a company or body. Without a known party the number is masked: hiding too much is the safe side.
-_ACCOUNT_TIPOS = ("prescripcion", "exoneracion", "otros", "recurso", "promulgacion", "proyecto_decreto")
+# to be a company or body. In every other kind, only an account with the name of the tax beside it. Without a known party the number is masked: hiding too much is the safe side.
+_ACCOUNT_TIPOS = ("prescripcion", "exoneracion", "otros", "recurso", "promulgacion", "proyecto_decreto", "reglamentacion")
 _ACCOUNT_ACTS = f"""
-select a.resolucion_id from src.actos a left join src.entities be on be.id = a.beneficiario_entity_id
-left join src.acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
-left join src.actor_entities ae on ae.entity_id = ap.entity_id left join src.actores ac on ac.actor_id = ae.actor_id
-where a.tipo_acto in ({', '.join(repr(t) for t in _ACCOUNT_TIPOS)})
-  and (ac.actor_id is null or ac.posible_persona_fisica = 1 or be.tipo = 'persona' or be.posible_persona_fisica = 1)"""
+select a.resolucion_id, a.tipo_acto in ({', '.join(repr(t) for t in _ACCOUNT_TIPOS)})
+from src.actos a left join src.entities be on be.id = a.beneficiario_entity_id
+where (be.tipo = 'persona' or be.posible_persona_fisica = 1 or not exists (select 1 from src.acto_partes p where p.resolucion_id = a.resolucion_id)
+       or exists (select 1 from src.acto_partes p join src.actor_entities ae on ae.entity_id = p.entity_id
+                  join src.actores ac on ac.actor_id = ae.actor_id where p.resolucion_id = a.resolucion_id and ac.posible_persona_fisica = 1))"""
 _PERSONNEL_NAMES = f"""
 select a.resolucion_id, e.nombre, e.valor_norm, re.rol from src.actos a cross join src.resolucion_entities re on re.resolucion_id = a.resolucion_id
 cross join src.entities e on e.id = re.entity_id
@@ -354,13 +354,13 @@ class _Builder:
         self.vehicles: dict[int, frozenset] = {}
         self.suppliers: dict[int, frozenset] = {}
         self.accounts: dict[int, frozenset] = {}      # resolucion -> its municipal accounts, unless they are of a company or body
-        personales = {row[0] for row in conn.execute(_ACCOUNT_ACTS)}
+        personales = dict(tuple(row) for row in conn.execute(_ACCOUNT_ACTS))        # resolucion -> all its accounts are municipal
         # resolucion -> (names to mask, names that stay) of the personnel acts
         self.persons: dict[int, tuple] = {row[0]: (set(), set()) for row in conn.execute(_PERSONNEL[1:-1])}
         for resolucion_id, nombre, valor, rol in conn.execute(_PERSONNEL_NAMES):
             self.persons[resolucion_id][rol == "firmante"].update(" ".join(re.findall(r"[A-Z0-9]+", privacy.fold(n))) for n in (nombre, valor) if n)
         known = privacy.name_words(row[0] for row in conn.execute("select nombre from src.entities where tipo = 'persona'"))
-        personal = "select id, texto from src.resoluciones where id in " + _PERSONNEL
+        personal = "select id, resumen || char(10) || texto from src.resoluciones where id in " + _PERSONNEL
         common = privacy.common_words(row[1] for row in conn.execute(personal))
         for resolucion_id, texto in conn.execute(personal):
             self.persons[resolucion_id][0].update(privacy.listed_names(texto or "", known, common))
@@ -370,7 +370,7 @@ class _Builder:
             if found := {digits for text in texts for _, _, digits in privacy.supplier_numbers(text)
                          if digits[:10] not in self.companies}:
                 self.suppliers[resolucion_id] = frozenset(found)
-            if resolucion_id in personales and (found := set().union(*map(privacy.account_numbers, texts))):
+            if resolucion_id in personales and (found := set().union(*(privacy.account_numbers(t or "", not personales[resolucion_id]) for t in texts))):
                 self.accounts[resolucion_id] = frozenset(found)
             if resolucion_id in self.lists:
                 continue
@@ -569,7 +569,7 @@ class _Builder:
                     ("tipo_acto in (%s)" % ", ".join(repr(t) for t in public.PERSONNEL_TIPOS), "the name of a person is in a personnel act",
                      lambda rid, text: privacy.mask_names(text, *self.persons.get(rid, (frozenset(), frozenset()))) != text),
                     ("resolucion_id in (select id from temp.account_acts)", "the municipal account of a natural person is",
-                     lambda rid, text: privacy.mask_accounts(text, self.accounts[rid]) != text or privacy.account_numbers(text))):
+                     lambda rid, text: privacy.mask_accounts(text, self.accounts[rid]) != text)):
                 for resolucion_id, text in self.conn.execute(
                         f"select {key}, {column} from main.{table} where {column} is not null and {key} in (select resolucion_id from main.actos where {where})"):
                     if left(resolucion_id, text):
