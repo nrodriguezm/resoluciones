@@ -117,6 +117,26 @@ def names_conflict(names_a, names_b) -> bool:
     return not any(names_related(a, b) for a in names_a for b in names_b)
 
 
+def sigla(nombre_norm: str, formas) -> str | None:
+    """Short name of an organization, among the forms the resolutions use (`formas`: (valor_norm, resolutions)); None when there is none.
+
+    Only a one-word form of the same actor whose letters come from the full name in order ('CUTCSA'), or a known public acronym. Never
+    built here. A trade name, a misspelling or the full name written together is not a sigla.
+    """
+    full = [word for word in nombre_norm.split() if word not in pf.LEGAL_SUFFIXES]
+    found: dict[str, int] = {}
+    for valor, resoluciones in formas:
+        words = [word for word in valor.split() if word not in pf.LEGAL_SUFFIXES]
+        if len(full) < 2 or len(words) != 1 or not re.fullmatch(r"[A-Z]{2,9}", words[0]):
+            continue
+        word, letters = words[0], iter(nombre_norm)
+        in_order = word[0] == nombre_norm[0] and all(letter in letters for letter in word)
+        if word in full or word in nombre_norm.replace(" ", "") or not (in_order or word in _PUBLIC_ACRONYMS):
+            continue
+        found[word] = found.get(word, 0) + resoluciones
+    return min(found, key=lambda word: (-found[word], word)) if found else None
+
+
 def display_rank(tipo: str, valor_norm: str, resoluciones: int, entity_id: int, prefer_persona: bool):
     """Sort key of the member whose name stands for the actor (smallest wins). Deterministic.
 

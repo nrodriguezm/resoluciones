@@ -30,7 +30,7 @@ but only counts what was crawled: check the date range first.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `describe_schema` | `top_n` | tables, columns, row counts, date range, resolutions per year, departamento / tema values, entity tipos and roles, query-writing notes |
-| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`, and for a whole grouped result `totales_de_la_consulta`, `subtotales_de_la_consulta`; one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
+| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`, and for a whole grouped result `totales_de_la_consulta`, `subtotales_de_la_consulta` (per key; each list covers the whole query) and `subtotales_cruzados` (per pair of keys, when there are three or more: the breakdown of one value), `por_actor_clase` (a result by `actor_tipo`, with sole proprietors apart), `oficinas` (names of the office codes in the numbers); one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
 | `search_resoluciones` | `query`, `mode`, `departamento`, `tema`, `entity`, `date_from`, `date_to`, `limit` | ranked resolutions with snippet and `source_url` (a list, not a total) |
 | `count_resoluciones` | same filters, plus `match` (`all` / `any` / `raw`), `min_similarity`, `top_n` | `total`, `by_year`, `by_departamento`, `by_tema`, `sample`, and `meaning`: what exactly was counted |
 | `get_resolucion` | `numero_or_id`, `max_chars` | the full record: text, entities grouped by tipo, `source_url` |
@@ -475,6 +475,10 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 person) and `actor_rut`. In every view `actor_rut` and `actor_rut_fuente` are null for a possible
 natural person (`posible_persona_fisica = 1`): filter those by `actor_id`. `entity_resolutions(rut = ...)` finds them in the
 full database, not in the published copy. Amounts are per `moneda` and are never added across currencies.
+
+`actor_tipo = 'empresa'` includes sole proprietors. `actor_clase`, next to it in these views and in `v_gasto_observado_motivos`,
+`v_actor_actos` and `v_actor_resumen*`, tells them apart as `unipersonal`. `actor_sigla` (not in `v_multas`) is the short name that
+the resolutions use for a company or body, from its merged name forms (`actores.sigla`, `reso aliases`); null when none is known.
 
 ```bash
 uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'

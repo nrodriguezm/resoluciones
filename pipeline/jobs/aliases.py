@@ -426,7 +426,7 @@ where a.tipo_acto in ({tipos}) group by 1, 2
 """
 _ACTOR_COLUMNS = ("actor_id", "tipo", "nombre", "nombre_norm", "rut", "n_ruts", "n_variantes",
                   "posible_persona_fisica", "nombre_ranking", "entity_id", "n_resoluciones",
-                  "rut_fuente", "rut_valido", "rut_estado", "rut_nombre")
+                  "rut_fuente", "rut_valido", "rut_estado", "rut_nombre", "sigla")
 _REVISION_COLUMNS = ("actor_id", "motivo", "rut", "rut_registro", "nombre", "nombre_registro", "otro_actor_id")
 
 
@@ -713,7 +713,9 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
             n_variantes=len(members), posible_persona_fisica=flag,
             nombre_ranking=act.RANKING_PERSONAS if flag else nombre, entity_id=shown, n_resoluciones=total,
             rut_fuente=None if rut is None else "registro" if root in asignado else "texto", rut_valido=None,
-            rut_estado=None, rut_nombre=None)
+            rut_estado=None, rut_nombre=None,
+            sigla=None if flag or tipo == "persona_fisica" else act.sigla(
+                norm(nombre), [(ents[m][1], counts.get(m, 0)) for m in members if ents[m][0] == "organizacion"]))
         for member in members:
             mapping[member] = (actor_id, "canonico" if member == shown else "manual" if member in manual
                                else via.get(member, "alias"))
@@ -741,7 +743,7 @@ def build_actores(conn) -> tuple[dict[int, dict], dict[int, tuple[int, str]], se
                 nombre_norm=norm(label), rut=rut, n_ruts=1,
                 n_variantes=1, posible_persona_fisica=0, nombre_ranking=label, entity_id=None,
                 n_resoluciones=counts.get(entity_id, 0), rut_fuente="texto", rut_valido=None, rut_estado=None,
-                rut_nombre=None)
+                rut_nombre=None, sigla=None)
             mapping[entity_id] = (entity_id, "rut_entidad")
             stats["actores_solo_rut"] += 1
 

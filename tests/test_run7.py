@@ -144,7 +144,7 @@ def test_the_view_gives_the_net_amount_and_the_new_columns(conn):
                  "values (1, 'otros', 1000000, 50, 10, 100000)")
     assert tuple(conn.execute("select precio_compensatorio_ui, a_pagar_pct, a_pagar_ui from v_excepciones_urbanisticas").fetchone()) == (1000000, 10, 50000)
     assert conn.execute("select resumen from v_casos").fetchone()[0] == EXCEPCION
-    assert [row[1] for row in conn.execute("pragma table_info(v_multas_por_matricula)")][-1] == "fecha"
+    assert [row[1] for row in conn.execute("pragma table_info(v_multas_por_matricula)")][-2] == "fecha"
 
 
 # ------------------------------------------------------------------ the outcome of a fine, in the operative part
@@ -416,7 +416,7 @@ def test_the_persons_line_has_no_rut_and_drafts_are_not_applied_fines(actores):
         assert not c.execute(f"select 1 from {view} where posible_persona_fisica = 1 and actor_rut is not null").fetchone()
         assert not c.execute(f"select 1 from {view} where posible_persona_fisica = 1 and actor_rut_fuente is not null").fetchone()
         columns = [r[1] for r in c.execute(f"pragma table_info({view})")]
-        assert columns[-2:] == ["n_sanciones_aplicadas", "total_sanciones_aplicadas"]
+        assert columns[-4:-2] == ["n_sanciones_aplicadas", "total_sanciones_aplicadas"]
     # the views by act neither: the act is there, without the number
     c.execute("update actos set licitacion = 'P990001' where resolucion_id in (3, 4)")
     c.execute("update actos set tipo_acto = 'designacion' where resolucion_id = 5")
@@ -429,7 +429,7 @@ def test_the_persons_line_has_no_rut_and_drafts_are_not_applied_fines(actores):
         assert rows and all(r["actor_rut"] is None for r in rows), view
         if view != "v_actos":
             assert all(r[k] is None for r in rows for k in ("actor_rut_fuente", "actor_rut_estado", "actor_rut_nombre")), view
-            assert [r[1] for r in c.execute(f"pragma table_info({view})")][-3:][0 if view == "v_actor_actos" else -1] == ("licitacion" if view == "v_actor_actos_personal" else "modifica_a")
+            assert [r[1] for r in c.execute(f"pragma table_info({view})")][-5 if view == "v_actor_actos" else -3:][0 if view == "v_actor_actos" else -1] == ("licitacion" if view == "v_actor_actos_personal" else "modifica_a")
     assert c.execute("select count(*) from v_actos where actor_rut = ?", (R_HILOS,)).fetchone()[0] >= 3
     assert {r[0] for r in c.execute("select licitacion from v_actor_actos where licitacion is not null")} == {"P990001"}
 

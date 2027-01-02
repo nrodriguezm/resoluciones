@@ -334,7 +334,7 @@ def test_views_and_tools_say_where_the_rut_comes_from(conn):
     facts_job.link_partes(conn)
     extra = ["actor_rut_fuente", "actor_rut_estado", "actor_rut_nombre"]
     for view in ("v_actor_actos", "v_actor_actos_personal", "v_actor_resumen", "v_actor_resumen_anual"):
-        columns = [row[1] for row in conn.execute(f"pragma table_info({view})") if "aplicadas" not in row[1] and row[1] not in ("licitacion", "modifica_a", "motivo", "n_multas")]      # added later
+        columns = [row[1] for row in conn.execute(f"pragma table_info({view})") if "aplicadas" not in row[1] and row[1] not in ("licitacion", "modifica_a", "motivo", "n_multas", "actor_clase", "actor_sigla")]      # added later
         assert columns[-3:] == extra, view
     assert tuple(conn.execute("select total, actor_rut_fuente, actor_rut_estado from v_actor_resumen where actor_rut = ?",
                               (R_HILADOS,)).fetchone()) == (10, "registro", "ACTIVO")
