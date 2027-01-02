@@ -362,7 +362,7 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
                 result["oficinas"] = offices
         if not result["truncated"] and not cells_truncated and len(rows) > 1:
             _add_totals(conn, result, sql, params, timeout_s, budget - chars if budget else None)
-            _add_actor_clase(conn, result, sql, params)
+            _add_actor_clase(conn, result, sql, params, timeout_s, budget - chars if budget else None)
         return result
     finally:
         conn.set_progress_handler(None, 0)
@@ -524,21 +524,39 @@ def _offices(conn, columns: list[str], rows: list) -> dict:
         return {}
 
 
-def _add_actor_clase(conn, result: dict, sql: str, params) -> None:
+def _add_actor_clase(conn, result: dict, sql: str, params, timeout_s: float, room: int | None) -> None:
     """A result grouped by actor_tipo, where 'empresa' mixes companies and sole proprietors, also by actor_clase, which does not."""
     flat = totals._unquoted(sql)
+    shape = totals._QUERY_RE.fullmatch(outline := totals._outline(sql))
+    if shape is None or re.search(r"\b(?:limit|having|union|intersect|except)\b", outline, re.I):
+        return
+    # the column has to be an item by itself, and in no condition: the other one has more values
+    others = flat[:shape.start("items")] + flat[shape.start("body"):shape.end("body")] + " ".join(
+        totals._unquoted(text) for text, out in totals._split(sql, outline, *shape.span("items"))
+        if totals._bare(totals._expression(text, out)) != "actor_tipo")
+    if re.search(r"\bactor_tipo\b", others, re.I):
+        return
+    used = sum(len(json.dumps(result[key], ensure_ascii=False)) for key in (
+        "totales_de_la_consulta", "subtotales_de_la_consulta", "subtotales_cruzados", "oficinas", "note") if key in result)
     if (result["query_ms"] > 1000 * totals.ASK_AGAIN_MAX_SECONDS or len(result["rows"]) > 30
             or not any("empresa" in row for row in result["rows"]) or not re.search(r"\bgroup\s+by\b", flat, re.I)
             or not re.search(r"\bactor_tipo\b", flat, re.I) or re.search(r"\bactor_clase\b|\bposible_persona_fisica\b", flat, re.I)
             or re.search(r"\bactor_tipo\s*(?:=|<|>|!|in\b|not\b|like\b)", flat, re.I)):
         return
-    _set_deadline(conn, totals.ASK_SUBTOTALS_MAX_SECONDS)
+    _set_deadline(conn, min(totals.ASK_SUBTOTALS_MAX_SECONDS, max(0.1, timeout_s - result["query_ms"] / 1000)))
+    for found in reversed(list(re.finditer(r"\bactor_tipo\b", flat, re.I))):          # not inside a text
+        sql = f"{sql[:found.start()]}actor_clase{sql[found.end():]}"
+    rows: list = []
     try:
-        cur = conn.execute(re.sub(r"\bactor_tipo\b", "actor_clase", sql, flags=re.I), params)
-        rows = [list(row) for row in cur.fetchmany(41)]
+        cur = conn.execute(sql, params)
+        for row in cur:
+            if len(rows) == 40 or any(isinstance(v, bytes) or isinstance(v, str) and len(v) > 500 for v in row):
+                return
+            rows.append(list(row))
     except (sqlite3.Error, ValueError, OverflowError):       # a view without the column, or too slow: the result stands without it
         return
-    if 0 < len(rows) <= 40 and len(json.dumps(rows, ensure_ascii=False)) <= 3000:
+    size = len(json.dumps(rows, ensure_ascii=False))
+    if rows and size <= 3000 and (room is None or used + size + 500 <= room):
         result["por_actor_clase"] = {"columns": ["actor_clase" if d[0].lower() == "actor_tipo" else d[0] for d in cur.description], "rows": rows}
         note = ("actor_tipo = 'empresa' includes sole proprietors: por_actor_clase has the same query with them apart ('unipersonal'). "
                 "Give companies and sole proprietors from there")
@@ -873,7 +891,7 @@ def _outside_coverage(conn, numero: str) -> str | None:
     first, last = conn.execute("select min(fecha), max(fecha) from resoluciones").fetchone()
     if not parts or not first:
         return None
-    year = 2000 + int(parts[2])
+    year = (1900 if int(parts[2]) > 60 else 2000) + int(parts[2])
     if year > int(last[:4]):
         return f"after the period covered (ends {last})"
     before = year < int(first[:4])

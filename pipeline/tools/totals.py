@@ -26,6 +26,9 @@ _MONEY_RE = re.compile(r"\b(?:monto|monto_estimado|total|total_sanciones_aplicad
 _NOT_ADDED_RE = re.compile(r"\b(?:n_matriculas|n_resoluciones|n_padrones|n_multas_categoria|puesto|dias_en_junta)\b", re.I)
 _DISTINCT_RE = re.compile(r"count\s*\(\s*distinct\b", re.I)
 _DATE_RE = re.compile(r"\d{4}(?:-\d\d){0,2}")
+# an unclosed one goes to the end: looking for its end again from every place would take quadratic time
+_QUOTED_RE = re.compile(r"'(?:[^']|'')*(?:'|\Z)|\"[^\"]*(?:\"|\Z)|`[^`]*(?:`|\Z)|\[[^\]]*(?:\]|\Z)|--[^\n]*|/\*.*?(?:\*/|\Z)", re.S)
+_SQL_WORDS = frozenset("case when then else end is null isnull notnull and or not like in between glob".split())
 _QUERY_RE = re.compile(
     r"(?P<head>(?:\s*with\b.*?)?\bselect\b)(?P<items>.*?)(?P<body>\bfrom\b.*?)\bgroup\s+by\b(?P<by>.*?)"
     r"(?P<tail>\border\s+by\b.*|\blimit\b.*|;?\s*)", re.I | re.S)
@@ -33,7 +36,12 @@ _QUERY_RE = re.compile(
 
 def _unquoted(sql: str) -> str:
     """The statement with its texts and comments in blank, every other character in its place."""
-    return re.sub(r"'(?:[^']|'')*'|\"[^\"]*\"|`[^`]*`|\[[^\]]*\]|--[^\n]*|/\*.*?\*/", lambda m: " " * len(m[0]), sql, flags=re.S)
+    return _QUOTED_RE.sub(lambda m: " " * len(m[0]), sql)
+
+
+def _uncommented(sql: str) -> str:
+    """The same with only the comments in blank."""
+    return _QUOTED_RE.sub(lambda m: " " * len(m[0]) if m[0][:2] in ("--", "/*") else m[0], sql)
 
 
 def _outline(sql: str) -> str:
@@ -47,11 +55,12 @@ def _outline(sql: str) -> str:
 
 
 def _split(sql: str, flat: str, start: int, end: int) -> list[tuple[str, str]]:
-    """(text, outline) of the comma separated pieces of sql[start:end]."""
-    out = []
+    """(text, outline) of the comma separated pieces of sql[start:end], character by character the same place in both."""
+    out, clean = [], _uncommented(sql)
     for piece in flat[start:end].split(","):
-        left = start + len(piece) - len(piece.lstrip())          # without the comment before it
-        out.append((sql[left:start + len(piece.rstrip())], piece.strip()))
+        text = clean[start:start + len(piece)]
+        left, right = len(text) - len(text.lstrip()), len(text.rstrip())
+        out.append((text[left:right], piece[left:right]))
         start += len(piece) + 1
     return out
 
@@ -62,20 +71,56 @@ def _bare(expression: str) -> str:
 
 def _expression(text: str, flat: str) -> str:
     """An item of the SELECT without its alias."""
-    alias = re.search(r"\s+as\b\s*\w*\s*$", flat, re.I) or re.search(r"(?<=\))\s*\w+\s*$", flat)
+    alias = re.search(r"\s+as\b\s*\w*\s*$", flat, re.I) or re.search(r"(?<=\))\s*(?!(?:isnull|notnull|end)\b)\w+\s*$", flat, re.I)
     return text[:alias.start()].strip() if alias else text
+
+
+def _aggregates(clean: str) -> bool:
+    """It has an aggregate function: min and max of several arguments are not one."""
+    for call in _AGGREGATE_RE.finditer(clean):
+        if not re.match(r"m", call[0], re.I):
+            return True
+        depth = 1
+        for char in clean[call.end():]:
+            depth += (char == "(") - (char == ")")
+            if depth == 0:
+                return True
+            if depth == 1 and char == ",":
+                break
+    return False
+
+
+def _is_key(conn, expression: str, column: str, terms: set[str], source: str, params) -> bool:
+    """The item is one of the terms of the GROUP BY (not its position, which the caller knows)."""
+    own = re.sub(r"\s+", "", expression).lower()
+    bare = _bare(expression)
+    for term in terms:             # a.tipo is not b.tipo
+        if own == term or bare == _bare(term) and (own == bare or term == _bare(term)):
+            return True
+    if (name := column.lower()) not in terms:
+        return False
+    words = {word.lower() for word in re.findall(r"\b[a-z_]\w*\b(?!\s*[(.])", _unquoted(expression), re.I)} - _SQL_WORDS
+    if words <= {name}:            # whatever the name means, one value of it is one value of the expression
+        return True
+    try:                           # SQLite groups by a column of the FROM before an alias of the same name
+        conn.execute(f"{source.format(name)} limit 0", params if params is not None else [])
+    except (sqlite3.Error, ValueError, KeyError, IndexError) as exc:
+        return "no such column" in str(exc)
+    return False
 
 
 def _kind(expression: str) -> tuple[str, int | None] | None:
     """('add' | 'min' | 'max' | 'ask', decimals) for a figure; None for anything else."""
     flat = _outline(expression).strip()
     clean = _unquoted(expression).strip()
-    if _NO_FIGURE_RE.search(clean) or not _AGGREGATE_RE.search(clean) or _NOT_ADDED_RE.search(clean):
+    if _NO_FIGURE_RE.search(clean) or not _aggregates(clean) or _NOT_ADDED_RE.search(clean):
         return None
     decimals = None
     rounded = re.fullmatch(r"round\s*\((.*?)(?:,\s*(\d+)\s*)?\)", clean.strip(), re.I | re.S)
     if rounded and re.fullmatch(r"round\s*\(\s*\)", flat, re.I):
         decimals, clean = int(rounded[2] or 0), rounded[1].strip()
+        if decimals < 2:           # the sum of rounded sums is not the rounded sum
+            return "ask", None
         flat = _outline(clean).strip()
     call = re.fullmatch(r"(count|sum|total|min|max)\s*\(\s*\)(\s*filter\s*\(\s*\))?", flat, re.I)
     if call is None or re.match(r"\w+\s*\(\s*distinct\b", clean, re.I):
@@ -92,12 +137,27 @@ def _combine(kind: str, decimals, values: list):
         return None
     if kind == "add":
         total = sum(values)
-        return round(total, 2 if decimals is None else decimals) if isinstance(total, float) else total
+        return round(total, 6 if decimals is None else decimals) if isinstance(total, float) else total
     return min(values) if kind == "min" else max(values)
 
 
-def _one_currency(whole: str) -> bool:
-    """The statement keeps one currency: a single `moneda = ...` that nothing can undo."""
+def _one_currency(whole: str, outline: str, items: tuple[int, int]) -> bool:
+    """The statement keeps one currency: a single `moneda = ...` that nothing can undo, a condition of the WHERE of the statement or
+    of a CTE or subquery that it reads from."""
+    condition = re.search(r"\b(?:where|and)\s+(?:\w+\.)?moneda\s*=", whole, re.I)
+    if condition is None or items[0] <= condition.start() < items[1]:
+        return False
+    before, depth, level = whole[:condition.end()], 0, []
+    for i in range(len(before) - 1, -1, -1):
+        depth += (before[i] == ")") - (before[i] == "(")
+        if depth < 0:              # a parenthesis around it
+            if not re.search(r"(?:\bas|\bfrom|\bjoin|,)\s*$", before[:i], re.I):
+                return False
+            depth = 0
+            level.append(i)
+    clauses = re.findall(r"\b(?:where|on|having)\b", before[level[0] if level else 0:], re.I)
+    if not clauses or clauses[-1].lower() != "where":
+        return False
     return (len(re.findall(r"\bmoneda\b", whole, re.I)) == 1 and re.search(r"\bmoneda\s*=(?!\s*\w+\.\w)", whole, re.I) is not None
             and re.search(r"\bor\b|\bnot\s*\(|\bnot\s+(?:\w+\.)?moneda\b|\bcase\b|\bfilter\b", whole, re.I) is None)
 
@@ -126,18 +186,26 @@ def of_result(conn, sql: str, params, columns: list[str], rows: list[list], seco
     items = _split(sql, flat, parts.start("items"), parts.end("items"))
     if len(items) != len(columns) or len(set(columns)) != len(columns):
         return {}
-    terms = {_bare(text) for text, _ in _split(sql, flat, parts.start("by"), parts.end("by"))}
+    whole = _unquoted(sql)
+    if re.search(r"\bcollate\b", whole, re.I):              # SQLite joins values that are different here
+        return {}
+    terms = {re.sub(r"\s+", "", text).lower() for text, _ in _split(sql, flat, parts.start("by"), parts.end("by"))}
+    source = (sql[:parts.end("head")] + " ").replace("{", "{{").replace("}", "}}") + "{} " + (
+        sql[parts.start("body"):parts.end("body")].replace("{", "{{").replace("}", "}}"))
     keys, figures = [], {}
     for i, (text, outline) in enumerate(items):
         expression = _expression(text, outline)
-        if str(i + 1) in terms or _bare(expression) in terms or columns[i].lower() in terms:
+        if str(i + 1) in terms or _is_key(conn, expression, columns[i], terms, source, params):
             keys.append(i)
         elif (kind := _kind(expression)) is not None:
             figures[i] = (*kind, text, expression)
-    whole = _unquoted(sql)
     moneda = next((i for i in keys if columns[i].lower() == "moneda" or _bare(_expression(*items[i])) == "moneda"), None)
-    if moneda is None and not _one_currency(whole):        # amounts in several currencies are no figure
-        figures = {i: f for i, f in figures.items() if not _MONEY_RE.search(_unquoted(f[3]))}
+    if moneda is None and not _one_currency(whole, flat, parts.span("items")):        # amounts in several currencies are no figure
+        inner = "".join(a if b == " " else " " for a, b in zip(whole, flat, strict=True))
+        inner = inner[:parts.start("items")] + " " + inner[parts.end("items"):]
+        renamed = re.search(r"\bselect\b", inner, re.I) and _MONEY_RE.search(inner)        # a CTE or subquery may give them another name
+        figures = {i: f for i, f in figures.items() if not _MONEY_RE.search(_unquoted(f[3]))
+                   and (not renamed or re.match(r"count\s*\(", f[3], re.I))}
     if re.search(r"\bv_gasto_observado_motivos\b", whole, re.I):              # an act is in the row of each of its grounds
         figures = {i: f for i, f in figures.items() if f[0] in ("ask", "min", "max")}
     figures = {i: f for i, f in figures.items() if f[0] == "ask" or _plain(f[0], [row[i] for row in rows])}
@@ -180,7 +248,7 @@ def of_result(conn, sql: str, params, columns: list[str], rows: list[list], seco
 def _subtotals(out: dict, ask, columns, rows, keys, figures) -> list[str]:
     """Adds the subtotals of each key and of each pair of keys to `out`; -> what the reader has to know about them."""
     added = {i: f for i, f in figures.items() if f[0] == "add"}
-    distinct = [i for i, f in figures.items() if f[0] == "ask" and _DISTINCT_RE.match(f[3])]
+    distinct = [i for i, f in figures.items() if f[0] == "ask" and re.match(_DISTINCT_RE.pattern + r"|round\s*\(\s*(?:sum|total)\b", f[3], re.I)]
     values = {key: list(dict.fromkeys(row[key] for row in rows)) for key in keys}
     shown = [key for key in keys if 2 <= len(values[key]) <= SUBTOTAL_MAX_VALUES and len(values[key]) < len(rows)]
     subtotals = {}
@@ -235,6 +303,8 @@ def _ask(conn, sql, parts, params, items, figures, by: list[int], seconds, remai
     if seconds > ASK_AGAIN_MAX_SECONDS or remaining <= 0 or any("?" in _unquoted(text) for text in loose):
         return None
     wanted = [i for i, f in figures.items() if f[0] == "ask"]
+    if params and not isinstance(params, dict) and re.search(r"[:@$]\w", _unquoted(sql)):      # a list goes by the order of the names
+        return None
     if any("?" in _unquoted(f[2]) for i, f in figures.items() if i not in wanted):
         return None
     shown = [figures[i][3] for i in wanted] + [_expression(*items[key]) for key in by]
@@ -247,7 +317,9 @@ def _ask(conn, sql, parts, params, items, figures, by: list[int], seconds, remai
         found = {}
         for row in conn.execute(query, params if params is not None else []):
             for n, i in enumerate(wanted):
-                found[tuple(row[len(wanted):]), i] = row[n] if row[n] == row[n] else None
+                if row[n] is not None and not (isinstance(row[n], (int, float)) or isinstance(row[n], str) and len(row[n]) <= 200):
+                    return None
+                found[tuple(row[len(wanted):]), i] = row[n]
         return found
     except (sqlite3.Error, ValueError, OverflowError):       # the result is worth more than its total
         return None

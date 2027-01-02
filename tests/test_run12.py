@@ -4,6 +4,7 @@ import json
 import random
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -113,6 +114,76 @@ def test_pairs_that_do_not_fit_are_left_out_and_the_note_does_not_name_them(caso
     assert "WHOLE query" in result["note"] and "subtotales_cruzados" not in result["note"]
 
 
+@pytest.fixture
+def montos(casos):
+    casos.execute("create table m (tipo text, otro text, moneda text, monto real, altura int)")
+    casos.executemany("insert into m values (?,?,?,?,?)", [
+        (t, o, mon, 0.4 + n, n % 2) for n, (t, o, mon) in enumerate((t, o, mon) for t in "abc" for o in "xyz" for mon in ("UYU", "USD"))])
+    return casos
+
+
+@pytest.mark.parametrize("statement", [
+    "select tipo, sum(moneda = 'UYU') as pesos, sum(monto) as s from m group by 1",
+    "select tipo, sum(monto) as s from m where (moneda = 'UYU') = 0 group by 1",
+    "select tipo, sum(monto) as s from m where tipo in (select tipo from m where moneda = 'UYU') group by 1",
+    "select a.tipo, sum(a.monto) as s from m a left join t b on b.tipo = a.tipo and a.moneda = 'UYU' group by 1",
+    "with x as (select tipo, monto as importe from m) select tipo, sum(importe) as s from x group by 1",
+    """select "tipo", "moneda", sum(monto) as s from m group by "tipo\"""",
+])
+def test_currencies_are_never_added(montos, statement):
+    assert all("s" not in line for line in of(montos, statement).get("totales_de_la_consulta", []))
+
+
+@pytest.mark.parametrize("statement", [
+    "select tipo, sum(monto) as s from m where moneda = 'UYU' group by 1",
+    "select tipo, sum(monto) as s from m where altura >= 0 and moneda = 'UYU' group by 1",
+    "with x as (select tipo, monto from m where moneda = 'UYU') select tipo, sum(monto) as s from x group by 1",
+    "select tipo, sum(monto) as s from (select tipo, monto from m where moneda = 'UYU') group by 1",
+])
+def test_one_currency_is_added(montos, statement):
+    truth = montos.execute("select sum(monto) from m where moneda = 'UYU'").fetchone()[0]
+    assert of(montos, statement)["totales_de_la_consulta"][0]["s"] == pytest.approx(truth)
+
+
+def test_a_column_that_is_not_grouped_is_no_key(montos):
+    c = montos
+    out = of(c, "select a.tipo as ta, b.tipo as tb, a.etapa, count(*) as n from t a join t b on a.caso = b.caso group by a.tipo, a.etapa")
+    assert set(out["subtotales_de_la_consulta"]) == {"ta", "etapa"}
+    out = of(c, "select etapa as tipo, resultado, count(*) as n from t group by tipo, resultado")            # it groups by t.tipo
+    assert set(out.get("subtotales_de_la_consulta", {})) <= {"resultado"}
+    out = of(c, "select coalesce(tipo, '(sin)') as tipo, resultado, count(*) as n from t group by tipo, resultado")
+    assert {line["tipo"]: line["n"] for line in out["subtotales_de_la_consulta"]["tipo"]} == dict(
+        c.execute("select coalesce(tipo, '(sin)'), count(*) from t group by 1").fetchall())
+    out = of(c, "select upper(etapa) as paso, resultado, count(*) as n from t group by paso, resultado")       # an alias
+    assert set(out["subtotales_de_la_consulta"]) == {"paso", "resultado"}
+
+
+def test_expressions_that_are_easy_to_misread(montos):
+    c = montos
+    for key in ("'1' - altura", "(altura) isnull", "(altura) notnull"):
+        out = of(c, f"select {key}, etapa, count(distinct caso) as casos from t group by 1, 2")
+        name = next(iter(out["subtotales_de_la_consulta"]), None) if "subtotales_de_la_consulta" in out else None
+        truth = dict(c.execute(f"select {key}, count(distinct caso) from t group by 1").fetchall())
+        if name and name != "etapa":
+            assert {line[name]: line["casos"] for line in out["subtotales_de_la_consulta"][name]} == truth
+    assert of(c, "select tipo collate nocase as k, etapa, count(*) as n from t group by 1, 2") == {}
+    assert of(c, "select tipo, min(altura, 1) as m from t group by 1") == {}                                  # not an aggregate
+    assert of(c, "select tipo, case when count(*) > 200 then x'01' else 0 end as v from t group by 1") == {}
+    out = of(c, "select tipo, round(sum(monto), 0) as s from m where moneda = 'UYU' group by 1")
+    assert out["totales_de_la_consulta"] == [{"s": c.execute("select round(sum(monto), 0) from m where moneda = 'UYU'").fetchone()[0]}]
+    named = "select coalesce(tipo, :a) as k, etapa, count(distinct case when accion = :b then caso end) as c from t group by 1, 2"
+    truth = dict(c.execute("select coalesce(tipo, '(sin)'), count(distinct case when accion = 'clausura' then caso end) from t group by 1").fetchall())
+    out = of(c, named, params={"a": "(sin)", "b": "clausura"})
+    assert {line["k"]: line["c"] for line in out["subtotales_de_la_consulta"]["k"]} == truth
+
+
+def test_an_unclosed_comment_does_not_take_long():
+    started = time.perf_counter()
+    for text in ("/* " * 16000, "[" * 50000, "'" * 49999, '"' * 49999):
+        assert totals._unquoted(text).strip() == ""
+    assert time.perf_counter() - started < 1
+
+
 # ------------------------------------------------------------------ actors
 
 def _acts(c):
@@ -144,7 +215,12 @@ def test_sole_proprietors_are_told_from_companies(conn):
     assert dict(out["rows"]) == {"empresa": 2, "organizacion": 1}
     assert dict(out["por_actor_clase"]["rows"]) == {"empresa": 1, "unipersonal": 1, "organizacion": 1}
     assert out["por_actor_clase"]["columns"] == ["actor_clase", "n"] and "unipersonal" in out["note"]
-    assert "por_actor_clase" not in ask("select actor_clase, count(*) as n from v_actos group by 1")
+    for other in ("select actor_clase, count(*) as n from v_actos group by 1",
+                  "select actor_tipo, count(*) as n from v_actos where 'empresa' = actor_tipo or numero > '' group by 1",
+                  "select actor_tipo, count(*) as n from v_actos where lower(actor_tipo) <> 'x' group by 1",
+                  "select actor_tipo, count(*) as n from v_actos group by 1 limit 2",
+                  "select actor_tipo, case when substr(actor_tipo, 1, 1) = 'u' then x'01' else 'ok' end as v, count(*) as n from v_actos group by 1"):
+        assert "por_actor_clase" not in ask(other), other
     out = ask("select actor_ranking, count(*) as n from v_actos where actor_tipo = 'empresa' group by 1")
     assert "INSIDE actor_tipo = 'empresa'" in out["note"] and "leaves out organizations" in out["note"]
 
@@ -205,7 +281,7 @@ def test_a_number_outside_the_period_covered(conn):
         return call_tool("get_resolucion", {"numero_or_id": numero})["error"]["message"]
 
     assert "before the period covered (starts 2044-02-01)" in message("0648/44") and "before" in message("12/43/1000")
-    assert "after the period covered (ends 2044-03-01)" in message("0001/45")
+    assert "after the period covered (ends 2044-03-01)" in message("0001/45") and "before" in message("1234/98")
     for numero in ("9999/44", "99/44/4000", "5/44/1000", "2044-1111-98-000001"):       # missing, but not known to be older
         assert "period covered" not in message(numero)
 
