@@ -106,7 +106,7 @@ def test_awards_without_a_rut_are_found_by_the_rut_of_the_actor(conn):
     assert conn.execute("select count(beneficiario_rut) from v_actos").fetchone()[0] == 1              # what the acts print
     for column in ("actor_rut", "rut"):
         assert conn.execute(f"select count(*), sum(monto) from v_adjudicaciones where {column} = ?", (number,)).fetchone()[:] == (2, 3000)
-    assert [row[1] for row in conn.execute("pragma table_info(v_adjudicaciones)")][-3:] == ["actor_rut", "modifica_a", "n_adjudicatarios"]
+    assert [row[1] for row in conn.execute("pragma table_info(v_adjudicaciones)")][-5:-2] == ["actor_rut", "modifica_a", "n_adjudicatarios"]
 
 
 # ------------------------------------------------------------------ what the sanitized copy tells about persons

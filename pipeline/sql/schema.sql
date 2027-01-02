@@ -147,7 +147,8 @@ create table if not exists actores (
                                      -- (the name was matched to the supplier register, no text links the two)
   rut_valido     integer,            -- check digit of rut: 1 right, 0 wrong (a typo of the source, kept as printed)
   rut_estado     text,               -- status of rut in the supplier register, null when it is not there
-  rut_nombre     text                -- official name of rut in the supplier register (not for natural persons)
+  rut_nombre     text,               -- official name of rut in the supplier register (not for natural persons)
+  sigla          text                -- short name that the resolutions use ('CUTCSA'), companies and bodies only. Null when none is known
 );
 create index if not exists actores_rut on actores(rut);
 create index if not exists actores_nombre_norm on actores(nombre_norm);

@@ -477,9 +477,9 @@ ACTOR_NOTE = ("resumen: one row per grupo, rol and moneda (never add different c
 
 
 def _rut_columns(conn) -> tuple[str, ...]:
-    """RUT_COLUMNS, or none in a database `reso aliases` has not touched since they were added."""
+    """RUT_COLUMNS, and the short name; none in a database `reso aliases` has not touched since they were added."""
     present = {row[1] for row in conn.execute("pragma table_info(actores)")}
-    return RUT_COLUMNS if present.issuperset(RUT_COLUMNS) else ()
+    return (*RUT_COLUMNS, *(["sigla"] if "sigla" in present else [])) if present.issuperset(RUT_COLUMNS) else ()
 
 
 def _actor_select(conn) -> str:
@@ -488,7 +488,7 @@ def _actor_select(conn) -> str:
 
 def _rut_info(values) -> dict:
     """The non-null RUT_COLUMNS; rut_valido only when the check digit is wrong."""
-    info = {c: v for c, v in zip(RUT_COLUMNS, values) if v is not None and (c != "rut_valido" or not v)}
+    info = {c: v for c, v in zip((*RUT_COLUMNS, "sigla"), values) if v is not None and (c != "rut_valido" or not v)}
     if "rut_valido" in info:
         info["rut_valido"] = False
     return info
@@ -622,8 +622,11 @@ def _attach_actor(conn, entities: list[dict]) -> None:
         if entity["id"] in found:
             actor_id, nombre, tipo, rut, *info = found[entity["id"]]
             entity.update(actor_id=actor_id, actor_nombre=nombre, actor_tipo=tipo)
+            about = _rut_info(info)
+            if short := about.pop("sigla", None):
+                entity["actor_sigla"] = short
             if rut:
-                entity.update(rut=rut, **_rut_info(info))
+                entity.update(rut=rut, **about)
 
 
 def _marks(values) -> str:

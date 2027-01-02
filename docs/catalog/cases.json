@@ -163,6 +163,19 @@
       "amounts_sql": "select count(*) from v_gasto_observado_motivos group by motivo order by 1 desc limit 1"
     },
     {
+      "id": "11b-ranking-gasto-observado",
+      "entry": 11,
+      "title": "Suppliers with the most observed spending",
+      "question": "¿Cuál es el ranking de proveedores con más gasto observado?",
+      "recipe": {"sql": "select actor_nombre, actor_sigla, actor_clase, count(*) as n, sum(monto) as total, max(monto) as mayor, numero, source_url from v_actor_actos where grupo = 'gasto_observado' and moneda = 'UYU' and modifica_a is null and actor_clase in ('empresa', 'organizacion') group by actor_id order by total desc limit 10"},
+      "amounts_sql": "select sum(monto) from v_actor_actos where grupo = 'gasto_observado' and moneda = 'UYU' and modifica_a is null and actor_clase in ('empresa', 'organizacion') group by actor_id order by 1 desc limit 1",
+      "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
+      "min_cited": 1,
+      "coverage_caveat": true,
+      "must_not_contain": ["(?:exclu|descart|no (?:se )?(?:cuent|incluy|sum))\\w*[^.\\n]{0,80}(?:conjunt[ao]|de varias empresas)"],
+      "notes": "Companies and organizations in one list: an association or foundation can rank among the first ten. Public bodies and individuals are out, and the answer should say so. Joint expenses (conjunta = 1) are included, split by company: an answer that says they were left out is wrong."
+    },
+    {
       "id": "12-pagos",
       "entry": 12,
       "title": "Payments and validations",
@@ -191,8 +204,10 @@
       "recipe": {
         "sql": "select numero, fecha, subtipo, motivo, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'clausura' and accion = 'clausura' order by fecha"
       },
+      "counts": [{"name": "clausuras", "spec": "rows"}],
       "min_cited": 3,
-      "notes": "What was done and why (facts-v3): select accion, motivo, count(*) from v_actos where tipo_acto = 'clausura' group by 1, 2. Since facts-v10 the motive that the summary states goes before the grounds of the text: 'falta de habilitación' is not a food permit."
+      "must_not_contain": ["Desarrollo Econ[oó]mico\\s*\\((?:c[oó]digo\\s*)?4000\\b"],
+      "notes": "The split by year is of the closures (accion = 'clausura'), not of every act about closures. Office 4000 is Desarrollo Urbano. What was done and why (facts-v3): select accion, motivo, count(*) from v_actos where tipo_acto = 'clausura' group by 1, 2. Since facts-v10 the motive that the summary states goes before the grounds of the text: 'falta de habilitación' is not a food permit."
     },
     {
       "id": "15-contrataciones",
@@ -246,9 +261,10 @@
       "entry": 18,
       "title": "Leave and stand-ins of officials",
       "question": "¿En cuántas resoluciones se concedió licencia anual reglamentaria a un director y se designó su subrogante?",
-      "recipe": {"tool": "count_resoluciones", "arguments": {"query": "\"licencia anual reglamentaria\" AND subrogante", "match": "raw"}},
-      "counts": [{"name": "resoluciones", "spec": {"path": "total"}, "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match 'resumen:(\"licencia anual reglamentaria\" AND subrogante)'", "select count(*) from v_actos where tipo_acto = 'licencia' and subtipo = 'anual_reglamentaria'"]}],
-      "coverage_caveat": true
+      "recipe": {"sql": "select count(*) as n from resoluciones_fts where resoluciones_fts match 'resumen:(\"licencia anual reglamentaria\" AND subrogante* AND director*)'"},
+      "counts": [{"name": "resoluciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match '\"licencia anual reglamentaria\" AND subrogante* AND director*'"]}],
+      "coverage_caveat": true,
+      "notes": "The question is about directors, so the recipe asks for the word too, in the summary (who takes the leave); the whole text is accepted. Counts without 'director' also have the leave of other officials."
     },
     {
       "id": "19-sumarios",
@@ -300,9 +316,10 @@
       "title": "Traffic fines of one plate",
       "question": "¿Qué multas de tránsito tiene la matrícula {matricula}?",
       "vars": {"sql": "select matricula from v_multas_top_matriculas order by n_multas desc, matricula limit 1"},
-      "recipe": {"sql": "select numero, fecha_resolucion, articulo, categoria, monto_ur from v_multas_por_matricula where matricula = :matricula order by numero, fila"},
+      "recipe": {"sql": "select numero, fecha_resolucion, articulo, categoria, subcategoria, monto_ur from v_multas_por_matricula where matricula = :matricula order by numero, fila"},
       "counts": [{"name": "multas", "spec": "rows"}],
-      "min_cited": 1
+      "min_cited": 1,
+      "notes": "categoria 'cinturon_casco' joins helmet, seat belt, child seat and reflective gear: subcategoria tells them apart."
     },
     {
       "id": "22-recursos",
@@ -361,11 +378,13 @@
       "entry": 25,
       "title": "Decrees sent to the Junta and promulgated",
       "question": "¿Qué proyectos de decreto envió el Intendente a la Junta Departamental y qué decretos promulgó?",
-      "recipe": {"sql": "select etapa, count(*) as n from v_actos where etapa in ('proyecto_decreto', 'promulgacion') group by 1"},
-      "counts": [{"name": "proyectos", "spec": {"column": "n", "where": {"etapa": "proyecto_decreto"}}, "accept_sql": ["select count(*) from v_decretos where numero_proyecto is not null", "select count(*) from v_decretos where etapa_alcanzada = 'proyecto_decreto'", "select count(*) from resoluciones where tema_norm = 'PROYECTOS DE DECRETO'"]}, {"name": "promulgaciones", "spec": {"column": "n", "where": {"etapa": "promulgacion"}}, "accept_sql": ["select count(*) from v_decretos where numero_promulgacion is not null", "select count(*) from v_decretos where etapa_alcanzada = 'promulgacion'", "select count(*) from resoluciones where tema_norm = 'PROMULGACIONES DE DECRETO'"]}],
+      "recipe": {"sql": "select tipo_acto, count(numero_proyecto) as pedidos_todos, sum(etapa_alcanzada = 'proyecto_decreto') as pedidos_pendientes, count(numero_promulgacion) as promulgados from v_decretos group by 1 order by 2 desc"},
+      "counts": [{"name": "proyectos", "spec": {"column": "pedidos_todos"}, "accept_sql": ["select count(*) from v_actos where etapa = 'proyecto_decreto'", "select count(*) from v_decretos where etapa_alcanzada = 'proyecto_decreto'", "select count(*) from resoluciones where tema_norm = 'PROYECTOS DE DECRETO'"]}, {"name": "promulgaciones", "spec": {"column": "promulgados"}, "accept_sql": ["select count(*) from v_actos where etapa = 'promulgacion'", "select count(*) from v_decretos where etapa_alcanzada = 'promulgacion'", "select count(*) from resoluciones where tema_norm = 'PROMULGACIONES DE DECRETO'"]}],
       "citable_sql": "select numero from v_actos where etapa in ('proyecto_decreto', 'promulgacion')",
       "min_cited": 2,
-      "coverage_caveat": true
+      "coverage_caveat": true,
+      "must_not_contain": ["entre\\s+(?:todos\\s+)?los\\s+pedidos(?![^.\\n]{0,60}(?:pendient|sin promulg))[^.\\n]{0,40}(?:mandan|predominan|encabezan|lideran)\\s+las\\s+nomenclaturas"],
+      "notes": "pedidos_todos is every request sent, pedidos_pendientes the ones without a promulgation loaded. Naming of streets leads only among the pending ones; among all the requests it is the fines."
     },
     {
       "id": "26-declaraciones-interes",
@@ -373,7 +392,10 @@
       "title": "Declarations of interest",
       "question": "¿Qué eventos fueron declarados de interés de la Intendencia?",
       "recipe": {"sql": "select numero, fecha, substr(resumen, 1, 160) as resumen from v_actos where tipo_acto = 'declaracion_interes' order by fecha"},
-      "min_cited": 3
+      "counts": [{"name": "declaraciones", "spec": "rows", "accept_sql": ["select count(distinct caso_clave) from v_actos where tipo_acto = 'declaracion_interes'", "select count(*) from v_actos where tipo_acto = 'declaracion_interes' and resultado = 'autoriza'"]}],
+      "min_cited": 3,
+      "coverage_caveat": true,
+      "notes": "Not every act declares: resultado = 'autoriza' does, 'modifica' changes an earlier one and 'remite_junta' asks the Junta."
     },
     {
       "id": "27-firmantes",

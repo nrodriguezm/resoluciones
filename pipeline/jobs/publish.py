@@ -78,7 +78,7 @@ _PLATE_COLUMNS = {
 }
 # Empty for an actor flagged as a possible natural person, and for an act whose party is one.
 _FLAGGED_COLUMNS = {("actores", c): "posible_persona_fisica = 1" for c in
-                    ("rut", "rut_fuente", "rut_valido", "rut_nombre", "rut_estado")}
+                    ("rut", "rut_fuente", "rut_valido", "rut_nombre", "rut_estado", "sigla")}
 _VEHICLE_HINT = re.compile(r"(?i)padr|90\d|\bID\b")
 _FLAGGED_COLUMNS["actos", "beneficiario_rut"] = "resolucion_id in (select id from temp.flagged_acts)"
 # The RUTs that joined the forms of one name, when the name may be of a person.

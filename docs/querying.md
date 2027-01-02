@@ -30,7 +30,7 @@ but only counts what was crawled: check the date range first.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `describe_schema` | `top_n` | tables, columns, row counts, date range, resolutions per year, departamento / tema values, entity tipos and roles, query-writing notes |
-| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`, and for a whole grouped result `totales_de_la_consulta`, `subtotales_de_la_consulta`; one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
+| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`, and for a whole grouped result `totales_de_la_consulta`, `subtotales_de_la_consulta` (per key; each list covers the whole query) and `subtotales_cruzados` (per pair of keys, when there are three or more: the breakdown of one value), `por_actor_clase` (a result by `actor_tipo`, with sole proprietors apart), `oficinas` (names of the office codes in the numbers); one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
 | `search_resoluciones` | `query`, `mode`, `departamento`, `tema`, `entity`, `date_from`, `date_to`, `limit` | ranked resolutions with snippet and `source_url` (a list, not a total) |
 | `count_resoluciones` | same filters, plus `match` (`all` / `any` / `raw`), `min_similarity`, `top_n` | `total`, `by_year`, `by_departamento`, `by_tema`, `sample`, and `meaning`: what exactly was counted |
 | `get_resolucion` | `numero_or_id`, `max_chars` | the full record: text, entities grouped by tipo, `source_url` |

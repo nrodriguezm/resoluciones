@@ -24,6 +24,7 @@ _ADDED_COLUMNS = (
     ("actores", "rut_valido", "integer"),
     ("actores", "rut_estado", "text"),
     ("actores", "rut_nombre", "text"),
+    ("actores", "sigla", "text"),
 )
 # Indexes over the added columns: they can only be created once the columns exist.
 _POST_SQL = """
