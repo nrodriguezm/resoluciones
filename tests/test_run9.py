@@ -24,6 +24,8 @@ from test_security import HashEmbedder, full, http, remote, served, sql  # noqa:
     ("Se aplica una multa de UR 20 a la empresa Ficticia SA, por transporte no autorizado de pasajeros.", "sanciona"),
     ("No se autoriza la instalación de un kiosco a la empresa Ficticia SA.", "deniega"),
     ("No autorizar la instalación de un kiosco a la empresa Ficticia SA.", "deniega"),
+    ("Se aplica una multa de UR 20 a la empresa Ficticia SA, por uso de un permiso no otorgado.", "sanciona"),
+    ("No se otorga el permiso solicitado por la empresa Ficticia SA para instalar un kiosco.", "deniega"),
 ])
 def test_not_authorised_as_an_adjective_is_not_a_refusal(resumen, resultado):
     assert classify(resumen).resultado == resultado
@@ -131,7 +133,7 @@ def test_other_numbers_are_not_plates(text):
 @pytest.fixture
 def with_persons(full):
     """`full` with a taxi permit (a plate and its holder), a staff act, a person's RUT and a fine list."""
-    texto = "VISTO: la gestión del Sr. Fulano Inventado, titular del vehículo matrícula SZZ 4111; RESUELVE: transferir."
+    texto = "VISTO: la gestión del Sr. Fulano Inventado, titular del vehículo matrícula SZZ 4111; RESUELVE: transferir el permiso sap 4113 a la cooperativa Sueños del Sur 2024."
     with sqlite3.connect(full) as c:
         c.execute("update resoluciones set resumen = 'Se transfiere el permiso SZZ 4111 del Sr. Fulano Inventado.', texto = ? where id = 2", (texto,))
         c.execute("update resoluciones set texto = 'Planilla\n1. SZZ 4111-ART. 1: Exceso-5- No' where id = 4")
@@ -140,9 +142,10 @@ def with_persons(full):
         c.execute("update actos set tipo_acto = 'permiso_transporte', beneficiario_rut = '219999910011', beneficiario_entity_id = 60 where resolucion_id = 2")
         c.execute("insert into entities (id, tipo, valor_norm, nombre) values (60, 'persona', 'FULANO INVENTADO', 'Fulano Inventado')")
         c.execute("insert into entities (id, tipo, valor_norm, nombre) values (61, 'matricula', 'SZZ4111', 'SZZ 4111')")
+        c.executemany("insert into entities (id, tipo, valor_norm, nombre) values (?, 'matricula', ?, ?)", [(66, "SAP4113", "SAP 4113"), (67, "SUR2024", "SUR 2024")])
         c.execute("insert into entities (id, tipo, valor_norm, nombre) values (62, 'matricula', 'SZZ4112', 'SZZ 4112')")
         c.executemany("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) values (?, ?, '', ?, 'test')",
-                      [(2, 60, "Sr. Fulano Inventado, titular del vehículo matrícula SZZ 4111"), (2, 61, "matrícula SZZ 4111"), (4, 62, "SZZ 4112")])
+                      [(2, 60, "Sr. Fulano Inventado, titular del vehículo matrícula SZZ 4111"), (2, 61, "matrícula SZZ 4111"), (2, 66, "permiso sap4113"), (2, 67, "Sur 2024"), (4, 62, "SZZ 4112")])
         for actor, tipo, nombre, number, flag in ((60, "persona_fisica", "Fulano Inventado", "219999910011", 1),
                                                   (70, "empresa", "Hilados Ficticios SA", "219999920018", 0)):
             c.execute("insert into actores (actor_id, tipo, nombre, nombre_norm, rut, rut_fuente, posible_persona_fisica, nombre_ranking) "
@@ -173,7 +176,8 @@ def test_a_plate_cannot_be_joined_to_a_person(copy):
     for statement in ("select resumen || texto from resoluciones where id = 2", "select texto from chunks where resolucion_id = 2 limit 1",
                       "select group_concat(contexto) from resolucion_entities where resolucion_id = 2"):
         text = sql(copy, statement)["rows"][0][0]
-        assert "4111" not in text and "Fulano Inventado" in text, statement
+        assert "4111" not in text and "4113" not in text and "Fulano Inventado" in text, statement
+    assert "Sur 2024" in sql(copy, "select texto from resoluciones where id = 2")["rows"][0][0]
     assert sql(copy, "select count(*) from resoluciones_fts where resoluciones_fts match '\"SZZ 4111\"'")["rows"] == [[1]]      # the list
     for arguments in ({"text": "SZZ 4111"}, {"text": "4111", "tipo": "matricula"}):
         assert "v_multas_por_matricula" in remote(copy, "find_entities", arguments)["note"]
@@ -197,12 +201,12 @@ def test_a_personnel_act_is_not_found_by_its_person(copy):
     assert sql(copy, "select beneficiario_entity_id from actos where resolucion_id = 2")["rows"] == [[60]]
 
 
-@pytest.mark.parametrize("where", ["partes", "actos"])
+@pytest.mark.parametrize("where", ["partes", "beneficiario_entity_id", "beneficiario_nombre"])
 def test_publish_refuses_a_copy_that_still_tells(with_persons, monkeypatch, where):
     if where == "partes":
         monkeypatch.setitem(publish._LEFT_OUT, "acto_partes", "1")
     else:
-        monkeypatch.delitem(publish._FLAGGED_COLUMNS, ("actos", "beneficiario_entity_id"))
+        monkeypatch.delitem(publish._FLAGGED_COLUMNS, ("actos", where))
     with pytest.raises(publish.PublishError, match="personnel act"):
         publish.build(with_persons, public.serve_db_path(), publish.load_key(), processes=1)
 
@@ -240,7 +244,7 @@ def test_a_rut_is_recognised_in_every_spelling_and_only_the_name_before_it_count
         assert publish.ruts_de_personas(c, "main") == {dotted, far, "219999940017"}
 
 
-@pytest.mark.parametrize("cue", ["RUT", "RUT N.º", "RUT Nº", "RUT No.", "con RUT Número", "R.U.T.:", "titular del RUT", "RUT con el N.º"])
+@pytest.mark.parametrize("cue", ["RUT", "RUT N.º", "RUT Nº", "RUT No.", "con RUT Número", "R.U.T.:", "titular del RUT", "RUT con el N.º", "con el número de RUT", "con Nº de RUT"])
 def test_the_name_before_a_rut(cue):
     text = f"Se aplica una multa al Sr. Fulano Inventado, {cue} 219999910011"
     assert publish._name_before(text, text.index("2199")).split()[-4:] == ["AL", "SR", "FULANO", "INVENTADO"]

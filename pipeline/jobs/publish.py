@@ -134,7 +134,7 @@ def _quoted(name: str) -> str:
 
 
 _RUT_RE = re.compile(r"(?<!\d)(?<!\d[ .-])\d(?:[ .-]?\d){11}(?![ .-]?\d)")        # not a part of an expediente
-_RUT_CUE = re.compile(r"[\s,;:(]*(?:\b(?:con|titular del?|cuyo|y)\s+)?(?:\b(?:el|n[uú]mero de)\s+)?\bR\.?U\.?T\b\.?"
+_RUT_CUE = re.compile(r"[\s,;:(]*(?:\b(?:con|titular del?|cuyo|y)\s+)?(?:\bel\s+)?(?:\bn(?:[uú]mero|ro\.?|\.?[º°])\s+de\s+)?\bR\.?U\.?T\b\.?"
                       r"(?:\W|[ºª]|\b(?:n[uú]mero|n[ºª]|n\w{0,2}|con|es|el)\b)*$", re.I)
 _PERSON_BEFORE = re.compile(r"\b(?:C ?I|CEDULA|SR|SRA|DR|DRA|CR|CRA|ARQ|ESC|CIUDADAN[OA]|UNIPERSONAL)\b")
 _ORG_BEFORE = re.compile(r"\b(?:S ?A ?S?|S ?R ?L|COOPERATIVA|ASOCIACION|FUNDACION|CLUB|FEDERACION|SINDICATO|IGLESIA|PARROQUIA"
@@ -241,11 +241,11 @@ class _Builder:
         for resolucion_id, *texts in conn.execute("select id, resumen, texto from src.resoluciones"):
             if resolucion_id not in self.lists and (found := set().union(*map(privacy.cued_plates, filter(None, texts)))):
                 self.cued[resolucion_id] = frozenset(found)
-        # and the ones the extractor found, in any spelling ('Sueños del Sur 2024' is not one)
+        # and the ones the extractor found, in any spelling ('Sueños del Sur 2024' is not one, 'SA 999901' is an act of an inspector)
         for resolucion_id, plate in conn.execute(
                 "select re.resolucion_id, e.valor_norm from src.entities e join src.resolucion_entities re "
                 "on re.entity_id = e.id where e.tipo = 'matricula'"):
-            if resolucion_id not in self.lists and re.fullmatch(r"(?!SUR)[A-S][A-Z]{2}\d{3,4}", plate):
+            if resolucion_id not in self.lists and re.fullmatch(r"(?!SUR|SA\d)[A-Z]{2,3}\d{3,6}", plate):
                 self.cued[resolucion_id] = self.cued.get(resolucion_id, frozenset()) | {plate}
         conn.execute("create temp table flagged_acts (id integer primary key)")
         conn.execute(
@@ -399,7 +399,7 @@ class _Builder:
                 ("the RUT of a possible natural person is in actos",
                  "actos where beneficiario_rut is not null and resolucion_id in (select id from temp.flagged_acts)"),
                 ("a plate is an entity", "entities where tipo = 'matricula'"),
-                ("a personnel act is linked to its person", "actos where beneficiario_entity_id is not null and tipo_acto in "
+                ("a personnel act is linked to its person", "actos where coalesce(beneficiario_entity_id, beneficiario_nombre) is not null and tipo_acto in "
                  f"({', '.join(repr(t) for t in public.PERSONNEL_TIPOS)})"),
                 ("a personnel act is linked to its person", "acto_partes join main.actos using (resolucion_id) where tipo_acto in "
                  f"({', '.join(repr(t) for t in public.PERSONNEL_TIPOS)})")):
