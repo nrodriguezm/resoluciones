@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v10').
+"""Rule-based classification of what a resolution does (extractor 'facts-v11').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v10"
+EXTRACTOR = "facts-v11"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -127,6 +127,8 @@ class Acto:
     conjunta: bool | None = None          # reiteration: one expense of several companies
     reparto: list[tuple[str, str, float, str]] = field(default_factory=list)   # award to several suppliers: (number, text before it, amount, currency)
     reaplica: bool | None = None        # multa: it annuls or amends a fine and applies one in the same act
+    tema_pedido: str | None = None      # acceso_informacion: what is asked for (TEMAS_PEDIDO), by keywords
+    decreto_discrepancia: str | None = None     # promulgacion: the numbers that its parts give, when they are not the same
 
 
 # --------------------------------------------------------------------------- helpers
@@ -1352,6 +1354,64 @@ def motivos_gasto(texto: str | None) -> list[str]:
 
 # --------------------------------------------------------------------------- public API
 
+# What an access-to-information request is about, by the words of the request (the first RESULTANDO: the summary has only the
+# file number). Keywords, not a reading: the subject named first wins; spending only when no other subject is named.
+_TEMAS_PEDIDO = [(name, re.compile(pattern)) for name, pattern in [
+    ("transito_y_transporte", r"\b(?:MULTAS?|INFRACCION\w*|TRANSITO|TRANSPORTE|OMNIBUS|BUS(?:ES)?|TAXI\w*|TAXIMETRO\w*|REMISES?|STM|CICLOVIAS?|BICISENDAS?|"
+                              r"SEMAFORO\w*|RADAR\w*|ESTACIONAMIENTO\w*|VEHICUL\w*|MATRICULAS?|CONDUCIR|PASAJEROS|CAMION\w*|SINIESTRO\w*|MOVILIDAD|PARADAS?|VIAL(?:ES|IDAD)?|PEATONAL\w*|VELOCIDAD|CONDUCTOR\w*)\b"),
+    ("personal_y_cargos", r"\b(?:FUNCIONARI[OA]S?|CARGOS?|CONCURSOS?|SUELDOS?|SALARI\w+|REMUNERACION\w*|TELETRABAJO|JUBILA\w+|SUMARIOS?|ESCALAFON|PASANT\w+|"
+                          r"PASES? EN COMISION|BECARI\w+|HORAS EXTRAS?|VACANTES?|LLAMADOS?|CARRERA|RECURSOS HUMANOS)\b"),
+    ("construccion_y_predios", r"\b(?:PADRON(?:ES)?|INMUEBLES?|CONSTRUCCION(?:ES)?|PLANOS?|EDIFICI\w+|EDIFICACION\w*|OBRAS?|FINCAS?|VIVIENDAS?|PREDIOS?|TERRENOS?|"
+                               r"PROPIEDAD HORIZONTAL|FRACCIONAMIENTO\w*|ASENTAMIENTO\w*|PAVIMENT\w+|VEREDAS?|CONTRALOR DE LA EDIFICACION|ALTURAS?)\b"),
+    ("locales_y_actividades", r"\b(?:HABILITACION(?:ES)?|LOCAL(?:ES)?|ESTABLECIMIENTOS?|COMERCI\w+|RUIDOS?|CLAUSURA\w*|FERIAS?|FERIANTES?|BROMATOLOG\w+|ALIMENT\w+|"
+                              r"RESTAURANT\w*|BOLICHES?|PUBLICIDAD|PUBLICITARI\w+|VENTA AMBULANTE)\b"),
+    ("ambiente_y_limpieza", r"\b(?:RESIDUOS?|LIMPIEZA|BASURA|CONTENEDOR\w*|ARBOL\w*|PODA|SANEAMIENTO|COLECTOR\w*|CONTAMINA\w+|AMBIENTAL\w*|PLAYAS?|ARROYOS?|AGUAS?|EMISION\w*|RECICLA\w+|ANIMALES|FUMIGA\w+|TILOS?)\b"),
+    ("cultura_espacios_y_eventos", r"\b(?:EVENTOS?|CULTURA\w*|TEATROS?|MUSEOS?|CARNAVAL|ESPECTACUL\w+|SHOWS?|PARQUES?|PLAZAS?|ALUMBRADO|LUMINARIAS?|CAMARAS?|DEPORT\w+|ESTADIOS?|VELODROMO|CASINOS?|HOTEL|TURIS\w+|CEMENTERIOS?|NECROPOLIS)\b"),
+    ("tributos_y_deudas", r"\b(?:CONTRIBUCION INMOBILIARIA|PATENTES?|TRIBUT\w+|DEUDAS?|ADEUDOS?|TASAS?|EXONERA\w+|IMPUESTOS?)\b"),
+    ("social_y_salud", r"\b(?:POLICLINICAS?|SALUD|VIOLENCIA|GENERO|DISCAPACIDAD|SITUACION DE CALLE|VULNERABILIDAD|INFANCIA\w*|JUVENTUD\w*|PROGRAMA ABC|PLAN ABC|BECAS?)\b"),
+]]
+_TEMA_GASTO_RE = re.compile(r"\b(?:LICITACION\w*|LICITATORI\w+|CONTRAT\w+|GASTOS?|GASTO|COSTOS?|PRESUPUEST\w+|PROVEEDOR\w*|MONTOS?|PAGOS?|COMPRAS?|ADJUDICA\w+|INGRESOS|RECAUDA\w+|CONVENIOS?|FIDEICOMISOS?|INVERSION\w*)\b")
+_TEMA_DOCUMENTO_RE = re.compile(r"\b(?:EXPEDIENTES?|RESOLUCION(?:ES)?|ACTUACIONES)\b")
+TEMAS_PEDIDO = (*(name for name, _ in _TEMAS_PEDIDO), "compras_y_presupuesto", "un_expediente_o_resolucion", "otros")
+_PEDIDO_RE = re.compile(r"\bRESULTANDO\b(.*?)(?=\s2\W{0,3}[O0]?\W{0,3}\)|\bCONSIDERANDO\b|\bRESUELVE\b|$)", re.S)
+# The office that keeps the file or answers, and who is asked: not what is asked for.
+_PEDIDO_OFICINA_RE = re.compile(r"\b(?:DIVISION|DEPARTAMENTO|DIRECCION|JUNTA|SECRETARIA|PROSECRETARIA)\b"
+                                r"(?: (?!(?:SOBRE|RESPECTO|ACERCA|POR|PARA|EN|QUE|CON|SI|SE|REFERENT\w*|REFERID\w+|RELACIONAD\w+|RELATIV\w+|VINCULAD\w+)\b)[A-Z]+){1,5}")
+
+
+def tema_pedido(texto: str | None) -> str | None:
+    """The class of what an access-to-information request asks for. None when the text has no request."""
+    found = _PEDIDO_RE.search(norm_text(texto or ""))
+    if found is None:
+        return None
+    pedido = _PEDIDO_OFICINA_RE.sub(" ", found.group(1))
+    hits = [(m.start(), name) for name, pattern in _TEMAS_PEDIDO if (m := pattern.search(pedido))]
+    if hits:
+        return min(hits)[1]
+    if _TEMA_GASTO_RE.search(pedido):
+        return "compras_y_presupuesto"
+    return "un_expediente_o_resolucion" if _TEMA_DOCUMENTO_RE.search(pedido) else "otros"
+
+
+def decreto_promulgado(summary: str, texto: str) -> tuple[str | None, str | None]:
+    """(number, disagreement) of the decree that an act promulgates. The summary, the VISTO ('el Decreto N.º ... sancionado por la
+    Junta') and the RESUELVE each print it, and one of them can have a slip. The summary stands when the RESUELVE repeats it; if not,
+    the VISTO rules: in the ten acts found (of 1,382) it was the right one every time, the RESUELVE in six, the summary in three
+    (the other number was of another decree). An act can promulgate two decrees: the summary only has to name one of them."""
+    def numeros(text: str) -> list[str]:
+        return [m.group("n").replace(".", "") for m in _DECRETO_RE.finditer(text)]
+
+    def first(text: str) -> str | None:
+        return next(iter(numeros(text)), None)
+
+    dispone = numeros(norm_text(operativa(texto)))
+    partes = {"resumen": first(summary), "visto": first(norm_text(visto(texto))), "resuelve": dispone[0] if dispone else None}
+    resumen, del_visto, resuelve = partes.values()
+    if not dispone or resumen is None or resumen in dispone:
+        return resumen or first(norm_text(texto[:1500])), None
+    return del_visto or resuelve, "; ".join(f"{parte} {numero}" for parte, numero in partes.items() if numero)
+
+
 def caso_clave(expediente: str | None, decreto: str | None, numero: str | None) -> str:
     """Key shared by every resolution of one real-world case.
 
@@ -1409,6 +1469,8 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
         acto.efecto = _EFECTO_POR_RESULTADO.get(resultado)
         if rule.startswith("res:deja_sin_efecto+autoriza") or resultado in ("deja_sin_efecto", "modifica") and _OTORGA_DE_NUEVO_RE.search(body):
             acto.efecto = "reemplaza"
+    if tipo == "acceso_informacion":
+        acto.tema_pedido = tema_pedido(texto)
     acto.accion = _accion(tipo, body)
     if acto.accion == "otros" and label:    # 'CLAUSURAR EL LOCAL SITO EN BVAR. ...': the verb went into a false label
         acto.accion = _accion(tipo, summary)
@@ -1422,9 +1484,9 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
         acto.motivo = ",".join(acto.motivos)
 
     if etapa == "promulgacion":
-        m = _DECRETO_RE.search(summary) or _DECRETO_RE.search(norm_text(texto[:1500]))
-        if m:
-            acto.decreto_numero = m.group("n").replace(".", "")
+        acto.decreto_numero, acto.decreto_discrepancia = decreto_promulgado(summary, texto)
+        if acto.decreto_discrepancia:
+            reglas.append("decreto:difiere")
         origin = _ORIGEN_PROMULGACION_RE.search(texto) or _ORIGEN_PROMULGACION_RE.search(resumen)
         if origin:
             acto.resolucion_origen = norm_resolucion(origin.group("n"))

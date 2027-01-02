@@ -380,6 +380,11 @@ older rule version.
 - facts-v10. A closure takes its `motivo` from the summary, and from the body only when the summary states none. A promulgation that names no project
   (tacit approval) joins the only pending project of its kind with the same object. `v_excepciones_urbanisticas.beneficiario` names the
   cooperative or organization a case is for, never a natural person.
+- facts-v11. `tema_pedido` (`actos`, `v_acceso_informacion`, counted in `v_acceso_informacion_temas`): what an access-to-information request asks
+  for, by keywords of its text (the first RESULTANDO), the subject named first. Spending only when no other subject is named. `otros` and
+  `un_expediente_o_resolucion` state no subject. It is a class by words, not a reading.
+- facts-v11. `decreto_numero` of a promulgation is checked against the act. When the summary's number is not in the operative part, the one of the
+  VISTO is taken, and `decreto_discrepancia` shows the three (10 of 1,382 acts: the VISTO was right in all, the operative part in 6).
 - `v_expropiaciones_padrones` has one row per case and parcel: parcels are `count(distinct padron)`.
 - `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
   operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
@@ -397,7 +402,14 @@ older rule version.
   `moneda`, `criterio = 'actos'` by number of acts. `puesto_proveedor` is the place among companies and organizations together (of
   `n_proveedores`), `puesto` the place inside `actor_clase` (of `n_en_clase`). Joint expenses are split by company (`n_conjuntas`;
   `n_conjuntas_sin_reparto` = the act states no parts, so the first company has it whole). Natural persons and sole proprietors are one
-  line each, without name, RUT, place or citation; `(sin identificar)` has the acts whose party is not linked.
+  line each, without name, RUT, place or citation; `(sin identificar)` has the acts whose party is not linked. `fila` (`proveedor`,
+  `organismo_publico`, `grupo`) tells them apart, `orden` lists the suppliers first, and `n_proveedores_en_fila` (the same as `actores`) is how
+  many suppliers a line adds up, not acts.
+- `v_partes_por_tipo`: one row per `tipo_acto` and class of party, `sin_parte` included; `n_efectivos` counts the acts that grant or impose.
+- `v_decretos.cita_con_situacion`: `cita` with the stage (`situacion`) in words, so that a request is not quoted as a decree in force.
+  `v_actos.anula_y_otorga`: 1 when the act annuls one and grants in the same text.
+- `sql_query` returns `fechas`, the first and last date of each date column as dd/mm/yyyy (not for grouped queries). Over MCP a result with `•••`
+  has `datos_ocultos`, which says that this service hides the datum.
 - `v_prescripciones_deuda`: prescribed debts by kind, read in the summary. They overlap; `actos_en_total` is the total.
 - `v_expropiaciones_destinos`: the designated parcels by purpose, `padrones` with all of them.
 - `v_decretos.orden_reciente` (1 = the newest of its `etapa_alcanzada`), `v_excepciones_urbanisticas.exoneracion_motivo` (the grounds the
@@ -406,10 +418,10 @@ older rule version.
 - `resto_de_la_lista` in the result of a grouped `sql_query`, next to the totals: what is left after the first k rows of a list in
   descending order, for "and N more". `por_frase` in `count_resoluciones` (`match='raw'`): the count of each alternative of `a OR b`.
 
-Views: `v_actos`, `v_gasto_observado_motivos`, `v_ranking_gasto_observado`, `v_prescripciones_deuda`, `v_expropiaciones_destinos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`, `v_expropiaciones_padrones`,
+Views: `v_actos`, `v_gasto_observado_motivos`, `v_ranking_gasto_observado`, `v_partes_por_tipo`, `v_prescripciones_deuda`, `v_expropiaciones_destinos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`, `v_expropiaciones_padrones`,
 `v_exoneraciones`, `v_exoneraciones_no_tributarias`, `v_adjudicaciones`, `v_recursos`, `v_peticiones`,
 `v_multas` (administrative fines),
-`v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
+`v_acceso_informacion`, `v_acceso_informacion_temas`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
 `v_multas_ranking_mensual`, `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`.
 Actors: `v_actor_actos`, `v_actor_actos_personal` (not in the sanitized copy), `v_actor_resumen`, `v_actor_resumen_anual` (below).
 

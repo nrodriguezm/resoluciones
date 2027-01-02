@@ -42,6 +42,8 @@ _ADDED_COLUMNS = [
     ("actos", "efecto", "text"),
     ("actos", "modifica_id", "integer"),
     ("actos", "conjunta", "integer"),
+    ("actos", "tema_pedido", "text"),
+    ("actos", "decreto_discrepancia", "text"),
     ("acto_partes", "monto", "real"),
     ("acto_partes", "moneda", "text"),
 ]
@@ -110,13 +112,14 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     conn.execute(
         "insert into actos (resolucion_id, organo_emisor, tipo_acto, subtipo, etapa, resultado, decreto_numero, "
         "resolucion_origen, monto, moneda, beneficiario_entity_id, beneficiario_nombre, beneficiario_rut, licitacion, "
-        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica, efecto, conjunta) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica, efecto, conjunta, tema_pedido, decreto_discrepancia) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (rid, acto.organo_emisor, acto.tipo_acto, acto.subtipo, acto.etapa, acto.resultado, acto.decreto_numero,
          acto.resolucion_origen, acto.monto, acto.moneda, entity_id, acto.beneficiario_nombre, acto.beneficiario_rut,
          acto.licitacion, n_personas, acto.caso_clave, acto.confianza, ";".join(acto.reglas), VERSION,
          row["payload_hash"], 0 if has_entities else 1, acto.accion, acto.motivo, acto.n_multas,
-         None if acto.reaplica is None else int(acto.reaplica), acto.efecto, None if acto.conjunta is None else int(acto.conjunta)),
+         None if acto.reaplica is None else int(acto.reaplica), acto.efecto, None if acto.conjunta is None else int(acto.conjunta),
+         acto.tema_pedido, acto.decreto_discrepancia),
     )
     conn.executemany("insert into acto_reparto (resolucion_id, orden, numero, nombre, monto, moneda) values (?, ?, ?, ?, ?, ?)",
                      [(rid, orden, numero, norm_org(nombre), monto, moneda)

@@ -57,6 +57,9 @@ create table if not exists actos (
                                           -- annuls, when it is loaded. It repeats the money of that one (facts.link_modificaciones)
   , conjunta      integer                 -- reiteracion_gasto: 1 = one expense of several companies. The part of
                                           -- each is in acto_partes when the act states it
+  , tema_pedido   text                    -- acceso_informacion: what is asked for, by keywords of the request (acto_classifier.TEMAS_PEDIDO)
+  , decreto_discrepancia text             -- promulgacion: 'resumen 38573; visto 39573; resuelve 39507' when the act prints different numbers
+                                          -- of its decree: decreto_numero is the one of the VISTO. Null when they agree
 );
 create index if not exists actos_tipo on actos(tipo_acto, etapa, resultado);
 create index if not exists actos_caso on actos(caso_clave);
@@ -237,7 +240,10 @@ select a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer
        a.conjunta,      -- 1 = one expense of several companies: counted here once, and split in v_actor_actos when the act states the parts
        case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla,
        case when a.moneda = 'UR' then a.monto end as monto_ur,      -- monto under the name of v_multas
-       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita,
+       -- 1 = annuls or amends an earlier act AND grants in the same one (efecto = 'reemplaza'), 0 = any other act. One with
+       -- resultado = 'deja_sin_efecto' and 0 here only annuls
+       coalesce(a.efecto = 'reemplaza', 0) as anula_y_otorga, a.decreto_discrepancia
 from actos a
 join resoluciones r on r.id = a.resolucion_id
 left join organos o on o.codigo = a.organo_emisor
@@ -338,7 +344,14 @@ select c.caso_clave, c.tipo_acto, c.etapa_alcanzada, c.decreto_numero,
        'Res. ' || pr.numero || ' del ' || strftime('%d/%m/%Y', pr.fecha) || ' (' || pr.source_url || ')' as cita_proyecto,
        -- 1 = the newest of its etapa_alcanzada: "the latest" are the rows with orden_reciente <= N, all of them
        row_number() over (partition by c.etapa_alcanzada order by coalesce(pm.fecha, pr.fecha) desc,
-                          cast(coalesce(c.numero_promulgacion, c.numero_proyecto) as integer) desc) as orden_reciente
+                          cast(coalesce(c.numero_promulgacion, c.numero_proyecto) as integer) desc) as orden_reciente,
+       -- the stage in words, and the citation with it: a request names, exempts or authorises nothing yet
+       case when c.etapa_alcanzada = 'promulgacion' then 'promulgada' else 'solicitud a la Junta, sin promulgación cargada' end as situacion,
+       case when c.etapa_alcanzada = 'promulgacion'
+            then 'Res. ' || pm.numero || ' del ' || strftime('%d/%m/%Y', pm.fecha) || ' (' || pm.source_url || '), promulgada'
+            else 'Res. ' || pr.numero || ' del ' || strftime('%d/%m/%Y', pr.fecha) || ' (' || pr.source_url || '), solicitud a la Junta, sin promulgación cargada'
+            end as cita_con_situacion,
+       (select a.decreto_discrepancia from actos a where a.resolucion_id = c.resolucion_id_promulgacion) as decreto_discrepancia
 from v_casos c
 left join resoluciones pr on pr.id = c.resolucion_id_proyecto
 left join resoluciones pm on pm.id = c.resolucion_id_promulgacion
@@ -745,7 +758,7 @@ where a.tipo_acto = 'multa' and a.duplicado_de is null;
 -- Access-to-information requests, one row per request (expediente).
 create view if not exists v_acceso_informacion as
 with x as (
-  select a.caso_clave, a.resultado, a.resolucion_id, r.numero, r.fecha, r.expediente, r.source_url, r.resumen,
+  select a.caso_clave, a.resultado, a.resolucion_id, r.numero, r.fecha, r.expediente, r.source_url, r.resumen, a.tema_pedido,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last
   from actos a join resoluciones r on r.id = a.resolucion_id
   where a.tipo_acto = 'acceso_informacion' and a.duplicado_de is null
@@ -759,9 +772,19 @@ select caso_clave, cast(substr(max(fecha), 1, 4) as integer) as anio, max(fecha)
        max(case when rn_last = 1 then source_url end) as source_url,
        max(case when rn_last = 1 then expediente end) as expediente,
        max(case when rn_last = 1 then numero end) as numero, max(case when rn_last = 1 then resumen end) as resumen,
-       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita,
+       -- what is asked for, by keywords of the request (the summary has only the file number): of the latest act that names a subject
+       substr(min(case when tema_pedido is not null
+                       then (tema_pedido in ('otros', 'un_expediente_o_resolucion')) || printf('%04d', rn_last) || tema_pedido end), 6) as tema_pedido
 from x
 group by caso_clave;
+
+-- What the access-to-information requests are about: one row per tema_pedido, most requests first. Each request has one.
+create view if not exists v_acceso_informacion_temas as
+select row_number() over (order by count(*) desc, coalesce(tema_pedido, 'otros')) as puesto, coalesce(tema_pedido, 'otros') as tema_pedido, count(*) as n_pedidos,
+       sum(resultado = 'accede') as n_concedidos, sum(resultado = 'parcial') as n_parciales, sum(resultado = 'no_accede') as n_negados,
+       sum(count(*)) over () as pedidos_en_total, substr(max(fecha || cita), 11) as cita
+from v_acceso_informacion group by coalesce(tema_pedido, 'otros');
 
 -- ACTORS. One row per (actor, act): everything the Intendencia decided about a company, body, organization or person,
 -- whatever the spelling of its name. rol = the capacity (adjudicatario, beneficiario, sancionado, exonerado, contraparte,
@@ -882,7 +905,9 @@ group by actor_id, anio, grupo, rol, moneda;
 -- criterio = 'monto': one ranking per moneda, by total. criterio = 'actos': every act, with any currency or none, by n_actos. Filter one.
 -- puesto = place inside actor_clase, of n_en_clase. puesto_proveedor = place among companies and organizations together (n_proveedores),
 -- null for the others. Natural persons are never named: one line for persona_fisica and one for unipersonal, without place, with how
--- many they are (actores). '(sin identificar)': acts whose party is not linked. cita = the largest act (the latest when criterio =
+-- many they are (actores = n_proveedores_en_fila; the acts are n_actos). '(sin identificar)': acts whose party is not linked, no supplier. fila =
+-- proveedor (the ranking) | organismo_publico | grupo (those lines of several or of nobody: never number them). orden = the order to list
+-- them in: the suppliers by puesto_proveedor, then the public bodies, then the groups. cita = the largest act (the latest when criterio =
 -- 'actos'), citas = the three first.
 create view if not exists v_ranking_gasto_observado as
 with a as (
@@ -919,8 +944,26 @@ select criterio, moneda,
        sum(actor_id is not null and actor_clase in ('empresa', 'organizacion')) over (partition by criterio, moneda) as n_proveedores,
        case when actor_id is not null then row_number() over (partition by criterio, moneda, actor_clase order by coalesce(total, n_actos) desc, actor_nombre) end as puesto,
        case when actor_id is not null then count(*) over (partition by criterio, moneda, actor_clase) end as n_en_clase,
-       actor_clase, actor_nombre, actor_sigla, actor_rut, actores, n_actos, n_conjuntas, n_conjuntas_sin_reparto, total, mayor, cita, citas, actor_id
+       actor_clase, actor_nombre, actor_sigla, actor_rut, actores, n_actos, n_conjuntas, n_conjuntas_sin_reparto, total, mayor, cita, citas, actor_id,
+       actores as n_proveedores_en_fila,
+       case when actor_id is null then 'grupo' when actor_clase in ('empresa', 'organizacion') then 'proveedor' else 'organismo_publico' end as fila,
+       row_number() over (partition by criterio, moneda order by actor_id is null, actor_clase not in ('empresa', 'organizacion'),
+                          coalesce(total, n_actos) desc, actor_nombre) as orden
 from g;
+
+-- Who the acts of one kind are about, by class of party: one row per tipo_acto and parte (actor_clase, or 'sin_parte': the act names nobody that
+-- could be linked, which is not 'nobody'). n_partes = different parties. n_efectivos, n_partes_efectivas: the same of the acts that grant or
+-- impose (resultado autoriza | accede | sanciona): the prescriptions declared, the fines applied. Not the personnel acts.
+create view if not exists v_partes_por_tipo as
+with p as (
+  select tipo_acto, coalesce(actor_clase, 'sin_parte') as parte, actor_id, resultado in ('autoriza', 'accede', 'sanciona') as efectivo
+  from v_actos where tipo_acto not in ('designacion', 'asignacion_tareas', 'contratacion', 'compensacion', 'horas_extras', 'extension_horaria',
+                                       'licencia', 'traslado', 'renuncia_baja', 'personal_otros', 'sumario', 'llamado_concurso')
+)
+select tipo_acto, parte, count(*) as n_actos, count(distinct actor_id) as n_partes, sum(efectivo) as n_efectivos,
+       count(distinct case when efectivo then actor_id end) as n_partes_efectivas,
+       sum(count(*)) over (partition by tipo_acto) as actos_en_total, sum(sum(efectivo)) over (partition by tipo_acto) as efectivos_en_total
+from p group by tipo_acto, parte;
 
 -- Debts declared prescribed, or not (tipo_acto = 'prescripcion'), by kind of debt as the summary names it, the one with most acts first
 -- (puesto). An act can be about several, so the rows add up to more than the acts (actos_en_total, the same in every row).

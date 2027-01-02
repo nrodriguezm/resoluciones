@@ -740,4 +740,4 @@ def test_the_ten_tools_answer_over_http(http):
     for name, arguments in calls.items():
         ours, local = remote(http, name, arguments), call_tool(name, arguments)
         assert "error" not in ours, (name, ours)
-        assert ours.keys() == local.keys(), name
+        assert ours.keys() - {"datos_ocultos"} == local.keys(), name      # that key: only where something was hidden

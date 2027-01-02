@@ -358,7 +358,7 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
                 notes.append(note)
             if filed := _filed_note(columns, rows):
                 notes.append(filed)
-            if notes := notes + _reading_notes(sql, rows):
+            if notes := notes + _reading_notes(sql, rows) + _looked_up_notes(conn, sql, columns, rows):
                 result["note"] = ". ".join(notes)
             if offices := _offices(conn, columns, rows):
                 result["oficinas"] = offices
@@ -366,6 +366,9 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
             if citas := _citas(conn, rows, room):
                 result["citas"] = citas
                 chars += len(json.dumps(citas, ensure_ascii=False)) + 10
+        if not result["truncated"] and not re.search(r"\bgroup\s+by\b", sql, re.I) and (fechas := _fechas(columns, rows)):
+            result["fechas"] = fechas
+            chars += len(json.dumps(fechas, ensure_ascii=False)) + 12
         if not result["truncated"] and not cells_truncated and len(rows) > 1:
             _add_totals(conn, result, sql, params, timeout_s, budget - chars if budget else None)
             _add_actor_clase(conn, result, sql, params, timeout_s, budget - chars if budget else None)
@@ -438,7 +441,7 @@ _FTS_NEAR_RE = re.compile(r'fts5: syntax error near "(.*)"', re.S)
 _CODE_COLUMNS = (
     "tipo_acto subtipo etapa etapa_alcanzada resultado motivo procedimiento tipo_recurso decision "
     "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza "
-    "grupo actor_tipo accion efecto"
+    "grupo actor_tipo accion efecto tema_pedido"
 ).split()
 _CODE_WRAPPED_RE = re.compile(
     r"\b(?:reso_norm|upper)\s*\(\s*(?:\w+\.)?(" + "|".join(_CODE_COLUMNS) + r")\s*\)", re.I)
@@ -521,14 +524,75 @@ def _reading_notes(sql: str, rows: list) -> list[str]:
         notes.append("accion = 'transferencia' or 'formalizacion' also has acts that annul a transfer or only ask the Junta: the permits transferred "
                      "are cuenta_como_transferencia = 1. Use that filter in EVERY query, the one by year too, or the parts will not add up")
     if re.search(r"\bv_ranking_gasto_observado\b", sql, re.I):
-        notes.append("joint expenses are split by company (n_conjuntas). Say which actor_clase the list has and which it leaves out, with their row's figures")
+        notes.append("joint expenses are split by company (n_conjuntas). Number ONLY the rows with puesto_proveedor, with that number (order by orden); the "
+                     "others have no place and go apart, with their figures: public bodies, and the lines '(unipersonales)', '(personas físicas)' and "
+                     "'(sin identificar)' (acts without a known supplier, not a supplier). actores = n_proveedores_en_fila = how many suppliers a line adds "
+                     "up; the acts are n_actos")
         if not re.search(r"\bcriterio\b", sql, re.I):
             notes.append("filter criterio = 'monto' and one moneda, or criterio = 'actos': without it the same acts are in several rows")
     if re.search(r"\bv_prescripciones_deuda\b", sql, re.I):
-        notes.append("an act can be about several debts: never add n_actos, the total is actos_en_total")
+        notes.append("an act can be about several debts: never add n_actos, the total is actos_en_total. Who asked: v_partes_por_tipo where tipo_acto = 'prescripcion'")
+    if re.search(r"\bv_(?:decretos|casos)\b", sql, re.I) and any(value == "proyecto_decreto" for row in rows for value in row) and not re.search(
+            r"\bgroup\s+by\b|\bcita_con_situacion\b", sql, re.I):
+        notes.append("etapa_alcanzada = 'proyecto_decreto' is a request still at the Junta: it names, exempts or authorises nothing yet. Never cite one as done; "
+                     "in v_decretos cita_con_situacion is the citation with its stage")
+    if re.search(r"\bv_acceso_informacion\b", sql, re.I) and re.search(r"\b(?:resumen|departamento\w*)\b", sql, re.I) and not re.search(r"\btema_pedido\b", sql, re.I):
+        notes.append("resumen has only the file number: what the requests ask for, counted, is in v_acceso_informacion_temas (tema_pedido)")
     if re.search(r"\bnumero_proyecto\b", sql, re.I) and not re.search(r"\bsource_url_proyecto\b|\bcita_proyecto\b|\bgroup\s+by\b|\bcount\s*\(|\*", sql, re.I):
         notes.append("source_url is not the link of numero_proyecto: cite it with cita_proyecto")
     return notes
+
+
+_ANULA_RE = re.compile(r"'(?:deja_sin_efecto|revoca)'", re.I)
+_ONE_ACTOR_RE = re.compile(r"\bactor_(?:id|rut|nombre|ranking)\s*(?:=|in\b|like\b)|\bmotivo\s*(?:=|in\b|like\b)", re.I)
+
+
+def _looked_up_notes(conn, sql: str, columns: list[str], rows: list) -> list[str]:
+    """Notes with figures of the database, for what an answer said of rows that did not show it."""
+    notes = []
+    try:
+        if _ANULA_RE.search(sql) and not re.search(r"\b(?:efecto|anula_y_otorga)\b", sql, re.I) and "numero" in columns:
+            at = columns.index("numero")
+            numeros = list(dict.fromkeys(row[at] for row in rows if isinstance(row[at], str)))
+            if len(numeros) > CITAS_MAX:
+                numeros = []
+                notes.append("some acts with this resultado annul and grant again in the same text (efecto = 'reemplaza', anula_y_otorga = 1): select it "
+                             "before saying that they only annul")
+            found = conn.execute(f"select numero, efecto, resultado from v_actos where numero in ({', '.join('?' * len(numeros))}) and resultado in "
+                                 "('deja_sin_efecto', 'revoca', 'modifica') order by fecha desc", numeros).fetchall()
+            grants = [row[0] for row in found if row[1] == "reemplaza"]
+            if grants:
+                only = [row[0] for row in found if row[1] == "deja_sin_efecto" or (row[1] is None and row[2] != "modifica")]
+                notes.append(f"of these rows, annul an earlier act AND grant again in the same one (efecto = 'reemplaza'): {', '.join(grants)}"
+                             + (f"; only annul: {', '.join(only)}" if only else ""))
+        if re.search(r"\bcount\s*\(", sql, re.I) and not re.search(r"\bv_partes_por_tipo\b", sql, re.I) and not _ONE_ACTOR_RE.search(sql):
+            applied = any("multa" in row and "sanciona" in row for row in rows) or re.search(r"\bv_multas\b", sql, re.I)
+            for tipo, name in (("multa", "administrative fines applied"), ("prescripcion", "prescriptions declared")):
+                if not (applied if tipo == "multa" else re.search(r"'prescripcion'", sql, re.I)):
+                    continue
+                parts = conn.execute("select parte, n_efectivos, n_partes_efectivas from v_partes_por_tipo where tipo_acto = ? and n_efectivos > 0 "
+                                     "order by 2 desc", (tipo,)).fetchall()
+                if parts:
+                    notes.append(f"{name}, by class of party in the whole database, acts (different parties): " + ", ".join(
+                        f"{parte} {n}" + (f" ({who})" if who else "") for parte, n, who in parts)
+                        + ". sin_parte = nobody could be linked: a group of its own, never added to the bodies and companies")
+    except sqlite3.Error:            # a database without the facts tier, or of an earlier version
+        pass
+    return notes
+
+
+_ISO_DATE_RE = re.compile(r"(?:19|20)\d\d-[01]\d-[0-3]\d")
+
+
+def _fechas(columns: list[str], rows: list) -> dict:
+    """{column: {"desde", "hasta"}} as dd/mm/yyyy, the first and last date of each column of dates: an answer copies them."""
+    out = {}
+    for i, column in enumerate(columns):
+        values = [row[i] for row in rows if row[i] is not None]
+        if values and len(out) < 4 and all(isinstance(value, str) and _ISO_DATE_RE.fullmatch(value) for value in values):
+            first, last = ("/".join(reversed(value.split("-"))) for value in (min(values), max(values)))
+            out[column] = {"desde": first, "hasta": last} if first != last else first
+    return out
 
 
 _NUMERO_OFICINA_RE = re.compile(r"\d{1,5}/\d\d/(\d{4})")
@@ -620,7 +684,7 @@ def _add_actor_clase(conn, result: dict, sql: str, params, timeout_s: float, roo
     if re.search(r"\bactor_tipo\b", others, re.I):
         return
     used = sum(len(json.dumps(result[key], ensure_ascii=False)) for key in (
-        "totales_de_la_consulta", "subtotales_de_la_consulta", "subtotales_cruzados", "resto_de_la_lista", "oficinas", "note") if key in result)
+        "totales_de_la_consulta", "subtotales_de_la_consulta", "subtotales_cruzados", "resto_de_la_lista", "oficinas", "note", "fechas") if key in result)
     if (result["query_ms"] > 1000 * totals.ASK_AGAIN_MAX_SECONDS or len(result["rows"]) > 30
             or not any("empresa" in row for row in result["rows"]) or not re.search(r"\bgroup\s+by\b", flat, re.I)
             or not re.search(r"\bactor_tipo\b", flat, re.I) or re.search(r"\bactor_clase\b|\bposible_persona_fisica\b", flat, re.I)
@@ -657,6 +721,18 @@ def _parentheses_hint(sql: str) -> str | None:
             return (f"there is one ')' more than '(': the count goes below zero at \"... {around}\". The extra one may be earlier, where a "
                     "clause is closed too soon, e.g. over (partition by case ... end) order by ...): write over (partition by case ... end order by ...)")
     return f"{depth} '(' never closed: add the missing ')'" if depth else None
+
+
+_AND_NOT_RE = re.compile(r"\bAND\s+NOT\b")
+
+
+def _fts_corrected(expressions: list[str]) -> str:
+    """The expression that had `AND NOT`, written as FTS5 reads it."""
+    wrong = next((text for text in expressions if _AND_NOT_RE.search(re.sub(r'"[^"]*"', " ", text))), None)
+    if wrong is None:
+        return ""
+    fixed = "".join(part if part.startswith('"') else _AND_NOT_RE.sub("NOT", part) for part in re.split(r'("[^"]*")', wrong))
+    return f". Yours, corrected: resoluciones_fts match '{fixed}'"
 
 
 def _fts_hint(message: str, text: str) -> str:
@@ -813,6 +889,15 @@ def _column_hint(conn, sql: str, column: str) -> str | None:
             part += ("; it has no date: the one of each fine is in v_multas_por_matricula (fecha_resolucion), the "
                      "totals and the dates that have lists in v_multas_totales")
         parts.append(part + f". Its columns: {', '.join(columns)}")
+    if parts and len(parts) == len(names):           # none of the query's has it: does another view?
+        owners = [name for name in _relations(conn) if name.startswith("v_") and name not in names
+                  and bare in (row[1].lower() for row in conn.execute(f'pragma table_info("{name}")'))]
+        if owners:
+            owners.sort(key=lambda name: (name != "v_actos", name))
+            mine = {row[1] for row in conn.execute(f'pragma table_info("{names[0]}")')}
+            join = (f": join {owners[0]} x on x.resolucion_id = {names[0]}.resolucion_id, or select from {owners[0]}"
+                    if "resolucion_id" in mine and "resolucion_id" in {row[1] for row in conn.execute(f'pragma table_info("{owners[0]}")')} else "")
+            parts.insert(0, f"{bare} is a column of {', '.join(owners[:3])}{join}")
     return ". ".join(parts) if parts else None
 
 
@@ -853,6 +938,8 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
     hint = None
     if "fts5: syntax error" in low:
         hint = _fts_hint(message, text)
+        if hint == _FTS_NOT_HINT:
+            hint += _fts_corrected([*re.findall(r"'((?:[^']|'')*)'", sql or ""), *(value for value in values if isinstance(value, str))])
     elif "fts5" in low or "unterminated string" in low or fts:
         hint = _FTS_SYNTAX_HINT
     elif "unable to use function match" in low:
@@ -1295,10 +1382,10 @@ _PER_RES = "One row per resolution"
 _PER_CASE = ("One row per case (caso_clave); numero_ultimo, resolucion_id_ultimo and source_url are "
              "the latest resolution of the case (cite that one), numeros lists them all")
 _VIEW_NOTES = {
-    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos. accion = what a closure or transport-permit act does (tipo_acto = 'clausura': clausura | levantamiento ...; 'permiso_transporte': transferencia | formalizacion | revocacion ...); motivo = why (closure reason; fine motive; grounds of an observed expense joined with ','). Taxi or remise permits transferred: cuenta_como_transferencia = 1 (annulments and requests are 0). conjunta = 1: one observed expense of several companies, INCLUDED in counts and totals, split by company in v_actor_actos. actor_clase (in every view with actor_tipo) = actor_tipo with sole proprietors apart as 'unipersonal'; actor_sigla = its short name, null if unknown: never make one up. modifica_a (also in v_adjudicaciones, v_actor_actos) = numero of the award or payment that the act amends or annuls: it states that money again, so count and sum with modifica_a is null. anio is an integer in every view. cita (last column of every view with a numero) = number, date and link, ready to copy.",
+    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos. accion = what a closure or transport-permit act does (tipo_acto = 'clausura': clausura | levantamiento ...; 'permiso_transporte': transferencia | formalizacion | revocacion ...); motivo = why (closure reason; fine motive; grounds of an observed expense joined with ','). Taxi or remise permits transferred: cuenta_como_transferencia = 1 (annulments and requests are 0). anula_y_otorga = 1: annuls one act and grants in the same one (else 0). conjunta = 1: one observed expense of several companies, INCLUDED in counts and totals, split by company in v_actor_actos. actor_clase (in every view with actor_tipo) = actor_tipo with sole proprietors apart as 'unipersonal'; actor_sigla = its short name, null if unknown: never make one up. modifica_a (also in v_adjudicaciones, v_actor_actos) = numero of the award or payment that the act amends or annuls: it states that money again, so count and sum with modifica_a is null. anio is an integer in every view. cita (last column of every view with a numero) = number, date and link, ready to copy.",
     "v_gasto_observado_motivos": "Why spending was observed: one row per reiteration and legal ground (motivo: tocaf_33 procedimiento, tocaf_13 ejercicio, tocaf_15 disponibilidad, constitucion_86, constitucion_211_ejecucion ...). select motivo, count(*) from v_gasto_observado_motivos group by 1. An act can state several, so the counts overlap; count(distinct resolucion_id) = acts. conjunta = 1: included, one expense of several companies (partes): the part of each is in v_actor_actos.monto.",
     "v_casos": f"{_PER_CASE}. fecha = fecha_fin, numero = numero_ultimo.",
-    "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project. Requests: count(numero_proyecto) = all, etapa_alcanzada = 'proyecto_decreto' = still pending. The latest: orden_reciente <= 5 (1 = newest of its etapa_alcanzada).",
+    "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project. Requests: count(numero_proyecto) = all, etapa_alcanzada = 'proyecto_decreto' = still pending. The latest: orden_reciente <= 5 (1 = newest of its etapa_alcanzada). cita_con_situacion = cita with its stage (situacion). decreto_discrepancia: the act prints different decree numbers.",
     "v_expropiaciones": "Expropriations, one row per case. tramite = designacion | modificacion | indemnizacion | desafectacion; padrones, destino. Parcels are counted in v_expropiaciones_padrones: count(distinct padron), never sum(n_padrones). Still at the Junta: tramite = 'designacion' and etapa_alcanzada = 'proyecto_decreto'.",
     "v_expropiaciones_padrones": "One row per case and parcel; a parcel designated twice has two.",
     "v_expropiaciones_destinos": "What parcels are expropriated for: one row per destino, largest first; padrones = all its parcels, to copy.",
@@ -1310,13 +1397,15 @@ _VIEW_NOTES = {
     "v_recursos": f"Appeals proper. {_PER_RES}; decision = rechazado | acogido | acogido_parcial | otro.",
     "v_peticiones": f"Administrative petitions (not appeals). {_PER_RES}.",
     "v_multas": f"Administrative fines (not traffic). {_PER_RES}. monto_ur is the total of the act (n_multas fines; null = none applied, or not stated). reaplica = 1: the act annuls or changes one fine and applies another, and is not counted as applied.",
-    "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero, resumen, source_url = its latest resolution. The subject is in resumen: departamento is who answered, not a topic.",
+    "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero, resumen, source_url = its latest resolution. The subject is tema_pedido (resumen has only the file number; departamento is who answered).",
+    "v_acceso_informacion_temas": "What the requests ask for: one row per tema_pedido, classes by keywords (say so).",
+    "v_partes_por_tipo": "Who the acts of a kind are about, per tipo_acto and parte (actor_clase, or sin_parte = nobody linked). n_efectivos, n_partes_efectivas: only acts that grant or impose (prescriptions declared, fines applied).",
     "v_multas_por_matricula": "One row per traffic fine; fecha = fecha_resolucion, the only date. Filter matricula = 'ABC1234'. subcategoria splits cinturon_casco: casco, cinturon, menores, reflectivos.",
     "v_actor_actos": "One row per (actor, act): everything decided about a company, body, organization or person under any spelling. Filter actor_id (from find_entities) or actor_rut = '216605180015' (null for natural persons, in every view). Fines applied: tipo_acto = 'multa' and resultado = 'sanciona'. grupo = compras | pagos | gasto_observado | sanciones | exoneraciones | convenios | permisos | recursos | judicial | otros; rol = its capacity; monto in moneda (its part when an award has several suppliers). No personnel acts, no traffic fines.",
     "v_actor_actos_personal": "Personnel acts of a person, same columns as v_actor_actos with grupo = 'personal'. Sensitive, and not in the public copy.",
     "v_actor_resumen": "One row per actor, grupo, rol and moneda: n_actos, n_con_monto, total (in that moneda; null moneda = acts without amount), primera_fecha, ultima_fecha. For rankings group by actor_ranking within one grupo and one moneda, and say which actor_clase you left out. Fines: n_sanciones_aplicadas, total_sanciones_aplicadas with moneda = 'UR' (n_actos and total include drafts sent to the Junta).",
     "v_actor_resumen_anual": "v_actor_resumen per year (anio).",
-    "v_ranking_gasto_observado": "THE ranking of who observed expenses were for, joint ones split by company. Filter criterio = 'monto' and a moneda (by total) or criterio = 'actos' (by n_actos). puesto_proveedor = place among companies and organizations (of n_proveedores), puesto = place in its actor_clase (of n_en_clase). Individuals, sole proprietors and '(sin identificar)' are one line each, without place. cita = largest act, citas = three.",
+    "v_ranking_gasto_observado": "THE ranking of who observed expenses were for, joint ones split by company. Filter criterio = 'monto' and a moneda (by total) or criterio = 'actos' (by n_actos). puesto_proveedor = place among companies and organizations (of n_proveedores): number only those rows. The rest have none: fila = organismo_publico | grupo (individuals, sole proprietors, '(sin identificar)': one line each). order by orden. n_proveedores_en_fila (= actores) is suppliers, not acts (n_actos). cita = largest act, citas = three.",
     "v_prescripciones_deuda": "Debts declared prescribed by kind (deuda), most acts first; they overlap: the total is actos_en_total.",
 }
 

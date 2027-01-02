@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -177,6 +178,19 @@ def _matches(row: dict, where: dict | None) -> bool:
     return True
 
 
+def _citable(sql: str, params: dict) -> list[str]:
+    """The resolution numbers of a query of the case file, all of them."""
+    conn = core.connect_ro()
+    try:
+        cur = conn.execute(sql, params)
+        columns = [d[0] for d in cur.description]
+        return _numeros_in([dict(zip(columns, row)) for row in cur])
+    except sqlite3.Error as exc:
+        raise CaseError(f"citable_sql: {exc}") from None
+    finally:
+        conn.close()
+
+
 def _count(spec, result: dict, rows: list[dict]):
     """A number out of a recipe result. spec: 'rows' | {'path': 'total'} | {'column': 'n', 'where': {...}}
     (sum of the column over matching rows) | {'where': {...}} (matching rows)."""
@@ -257,15 +271,16 @@ def run_recipe(case: dict, known: dict[str, str] | None = None) -> Truth:
         for extra in ("citable_sql", "amounts_sql"):
             if not case.get(extra):
                 continue
+            if extra == "citable_sql":          # every one: sql_query stops at 2,000 rows, and a right citation past them failed
+                truth.citable = list(dict.fromkeys([*truth.citable, *_citable(
+                    _sql(case[extra]), {k: v for k, v in truth.variables.items() if f":{k}" in _sql(case[extra])})]))
+                continue
             more = core.call_tool("sql_query", {"sql": _sql(case[extra]), "max_rows": core.SQL_MAX_ROWS_HARD,
                                                 "params": {k: v for k, v in truth.variables.items()
                                                            if f":{k}" in _sql(case[extra])}})
             if "error" in more:
                 raise CaseError(f"{extra}: {more['error']['message']}")
-            if extra == "citable_sql":
-                truth.citable += [n for n in _numeros_in(_rows(more)) if n not in truth.citable]
-            else:
-                truth.amounts = [float(v) for row in more["rows"] for v in row if isinstance(v, (int, float))]
+            truth.amounts = [float(v) for row in more["rows"] for v in row if isinstance(v, (int, float))]
         for item in case.get("counts") or []:
             value = _count(item["spec"], result, rows)
             accept = []
@@ -275,6 +290,8 @@ def run_recipe(case: dict, known: dict[str, str] | None = None) -> Truth:
                     raise CaseError(f"accept_sql: {other['error']['message']}")
                 accept += [row[0] for row in other["rows"][:1] if isinstance(row[0], (int, float))]
             truth.counts[item["name"]] = {"value": value, "accept": accept}
+            if item.get("accept_parts"):        # the figure given in parts, all of them
+                truth.counts[item["name"]]["parts"] = [_count(spec, result, rows) for spec in item["accept_parts"]]
             if value is None:
                 truth.problems.append(f"count {item['name']!r} could not be read from the recipe result")
         expects_evidence = case.get("evidence", True)
@@ -323,8 +340,16 @@ def number_present(value, answer: str) -> bool:
     return bool(words and re.search(r"\b(?:" + "|".join(words) + r")\b", answer, re.I))
 
 
+_MILLIONS = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,3}))?\s+mill(?:ones|[oó]n)\b", re.I)
+
+
 def amount_present(value: float, answer: str) -> bool:
-    return re.search(rf"(?<!\d){int(value)}(?!\d)", _digits(answer)) is not None
+    """The amount, cut or rounded to the unit, or in millions as rounded in the answer ('3.060 millones', '333,5 millones')."""
+    if any(re.search(rf"(?<!\d){number}(?!\d|\s+mill(?:ones|[oó]n)\b)", _digits(answer)) for number in {int(value), round(value)}):
+        return True
+    return value >= 1e6 and any(
+        abs(float(f"{whole.replace('.', '')}.{decimals or 0}") - value / 1e6) <= 0.5 * 10 ** -len(decimals or "") + 1e-9
+        for whole, decimals in _MILLIONS.findall(answer))
 
 
 def coverage_stated(answer: str, corpus: dict) -> bool:
@@ -347,6 +372,9 @@ def grade(case: dict, truth: Truth, answer: str, known: dict[str, str], corpus: 
     for name, item in truth.counts.items():
         accepted = [item["value"], *item["accept"]]
         found = [value for value in accepted if number_present(value, answer)]
+        parts = item.get("parts") or []
+        if not found and parts and all(value is not None and number_present(value, answer) for value in parts):
+            found = [" + ".join(str(value) for value in parts)]
         checks[f"count:{name}"] = {
             "ok": bool(found),
             "detail": f"expected {item['value']}" + (f" (or {item['accept']})" if item["accept"] else "")
