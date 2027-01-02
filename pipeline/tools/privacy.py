@@ -164,7 +164,7 @@ _NO_PLATE = frozenset("""DEL RUT FIT CUO DGH DTI LOS LAS EXP CON DSI ISO NOV POR
 _PLATE_TRUCK = re.compile(r"(?<![\w/.-])([BD]) ?\d{5,6}(?![\w/]|[.,-]\d)")
 _NOT_A_TRUCK = re.compile(r"(?i)factura|compra|orden|licitaci|pedido")
 _VEHICLE = re.compile(r"(?i)veh[ií]culo|cami[oó]n|remolque|zorra|tractor")
-# The rest of a list, next to another plate: 'SZZ 4111, SZZ 41 (actual SZZ 4112), 411222 y SAP 4111'.
+# The rest of a list, next to another plate: 'SZZ 4111, SZZ 41 (actual SZZ 4112), 411222 y SAP 4113'.
 _PLATE_NEXT = re.compile(rf"({MASK}(?: \((?:actual|anterior) {MASK}\))?(?:,| y| e) |{MASK} \((?:actual|anterior) )"
                          r"(?:[A-Z]{2,3} ?\d{2,4}|\d{5,6})(?![\d\w/]|[.,-]\d)")
 _PLATE_CUE = re.compile(

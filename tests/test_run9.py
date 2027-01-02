@@ -115,7 +115,7 @@ def test_awards_without_a_rut_are_found_by_the_rut_of_the_actor(conn):
     "titular del vehículo matrícula SZZ 4111 y", "matrícula Nº SZZ4111", "al vehículo SZZ-4111, conducido", "matrícula 411 222 del",
     "camión matrícula B 411222", "motocicleta SZZ 411 del", "(matrícula actual: SZZ 4111)", "MATRICULA NRO. SZZ 4111-", "chapa SZZ 4111",
     "matrículas SZZ 411, SZZ 41, B411222 y SZZ 42", "matrícula SZZ 41, hasta el", "matrículas SZZ 4111, D41122 del",
-    "matrículas SZZ 4111, 411222 (actual SZZ 4112), SAP 4111 y 41122.", "matrícula actual Nº 411222", "camión D41122",
+    "matrículas SZZ 4111, 411222 (actual SZZ 4112), SAP 4113 y 41122.", "matrícula actual Nº 411222", "camión D41122",
 ])
 def test_plates_are_masked(text):
     out = privacy.mask_plates(f"Sr. Fulano Inventado, {text} fin")
