@@ -310,6 +310,15 @@ def test_digest_general_section_and_formats(conn):
         digest_mod.render(digest, "pdf")
 
 
+def test_digest_counts_an_act_published_twice_once(conn):
+    add_all(conn)
+    before = digest_mod.run(conn, *JUNE, "md", record=False)[0]["general"]
+    award = conn.execute("select resolucion_id from actos where tipo_acto = 'adjudicacion'").fetchone()[0]
+    conn.execute("update actos set duplicado_de = 1 where resolucion_id = ?", (award,))
+    after = digest_mod.run(conn, *JUNE, "md", record=False)[0]["general"]
+    assert (before["awards_count"], after["awards_count"]) == (1, 0) and "adjudicacion" not in dict(after["by_tipo"])
+
+
 def test_digest_says_so_when_the_period_is_empty_and_period_arithmetic(conn):
     _digest, text = digest_mod.run(conn, "2042-01-01", "2042-01-07", "md", record=False)
     assert "Sin resoluciones aprobadas en el período: puede ser que todavía no se hayan publicado" in text

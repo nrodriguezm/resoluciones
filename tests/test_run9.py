@@ -32,6 +32,8 @@ def test_not_authorised_as_an_adjective_is_not_a_refusal(resumen, resultado):
 def test_a_delegation_to_fine_fines_nobody():
     acto = classify("Delegar en los Directores de División la facultad de aplicar multas de hasta 10 UR.")
     assert (acto.tipo_acto, acto.monto) == ("otros", None)
+    acto = classify("En ejercicio de la facultad delegada de aplicar multas, se aplica una multa de UR 10 a la empresa Ficticia SA.")
+    assert (acto.tipo_acto, acto.monto) == ("multa", 10)
 
 
 @pytest.mark.parametrize("resumen, n, monto", [
@@ -39,10 +41,25 @@ def test_a_delegation_to_fine_fines_nobody():
     ("Se aplican tres multas de UR 20 cada una a la empresa Ficticia SA, por falta de habilitación.", 3, 60),
     ("Se aplican 2 (dos) multas de UR 20,5 a la empresa Ficticia SA, por falta de habilitación.", 2, 41),
     ("Se aplican multas de UR 20 a varias empresas, por falta de habilitación.", None, 20),
+    ("Se aplican a la empresa Ficticia SA varias multas de UR 20, por falta de habilitación.", None, 20),
+    ("Se aplican dos multas de UR 20 y UR 20 a la empresa Ficticia SA, por falta de habilitación.", 2, 40),
+    ("Se aplican dos multas de UR 20 y de UR 30 a la empresa Ficticia SA, por falta de habilitación.", None, 20),
+    ("Se aplican tres multas de UR 20 en total a la empresa Ficticia SA, por falta de habilitación.", None, 20),
 ])
 def test_an_act_with_several_fines_adds_them(resumen, n, monto):
     acto = classify(resumen)
     assert (acto.tipo_acto, acto.n_multas, acto.monto) == ("multa", n, monto)
+
+
+@pytest.mark.parametrize("resumen, flag", [
+    ("Se modifica la Resolución Nº 41/44 y se le aplica una multa de UR 20 a la empresa Ficticia SA.", True),
+    ("Se deja sin efecto la multa de UR 20 aplicada a la empresa Ficticia SA y aplicarla a la empresa Otra Inventada SA.", True),
+    ("Se deja sin efecto la multa de UR 20 aplicada a la empresa Ficticia SA y se aplica un apercibimiento.", False),
+    ("Se deja sin efecto la multa de UR 20 aplicada a la empresa Ficticia SA.", False),
+])
+def test_what_counts_as_applying_a_fine_again(resumen, flag):
+    acto = classify(resumen)
+    assert acto.tipo_acto == "multa" and acto.reaplica is flag
 
 
 def test_a_fine_moved_to_somebody_else_is_marked_and_not_counted(conn):
@@ -94,6 +111,7 @@ def test_awards_without_a_rut_are_found_by_the_rut_of_the_actor(conn):
     "titular del vehículo matrícula SZZ 4111 y", "matrícula Nº SZZ4111", "al vehículo SZZ-4111, conducido", "matrícula 411 222 del",
     "camión matrícula B 411222", "motocicleta SZZ 411 del", "(matrícula actual: SZZ 4111)", "MATRICULA NRO. SZZ 4111-", "chapa SZZ 4111",
     "matrículas SZZ 411, SZZ 41, B411222 y SZZ 42", "matrícula SZZ 41, hasta el", "matrículas SZZ 4111, D41122 del",
+    "matrículas SZZ 4111, 411222 (actual SZZ 4112), SAP 4111 y 41122.", "camión D41122",
 ])
 def test_plates_are_masked(text):
     out = privacy.mask_plates(f"Sr. Fulano Inventado, {text} fin")
@@ -129,6 +147,10 @@ def with_persons(full):
                       "values (?, ?, ?, upper(?), ?, 'texto', ?, 'x')", (actor, tipo, nombre, nombre, number, flag))
         c.execute("insert into actor_entities values (60, 60, 'x')")
         c.execute("update chunks set texto = ? where resolucion_id = 2", (texto,))
+        c.execute("insert into entities (id, tipo, valor_norm, nombre) values (63, 'rut', '219999910011', 'RUT 219999910011')")
+        c.execute("insert into actor_entities values (63, 60, 'rut_entidad')")
+        c.execute("insert into resolucion_entities (resolucion_id, entity_id, rol, contexto, extractor) values (3, 60, 'funcionario', 'x', 'test')")
+        c.execute("insert into rut_registro values ('219999910011', 'x', 'ACTIVO', 'x')")        # kept in the texts, not in the actor
         c.executemany("insert into acto_partes (resolucion_id, entity_id, rol, fuente, principal) values (?, 60, 'titular', 'x', 1)", [(2,), (3,)])
     return full
 
@@ -159,6 +181,14 @@ def test_the_rut_of_a_possible_person_is_nowhere(copy):
     assert sql(copy, "select rut, rut_fuente from actores where actor_id = 60")["rows"] == [[None, None]]
     assert sql(copy, "select rut from actores where actor_id = 70")["rows"] == [["219999920018"]]
     assert sql(copy, "select count(beneficiario_rut) from actos")["rows"] == [[0]]
+    joined = "select count(*) from actor_entities ae join entities e on e.id = ae.entity_id where ae.actor_id = 60 and e.tipo = 'rut'"
+    assert sql(copy, joined)["rows"] == [[0]]
+
+
+def test_publish_refuses_a_copy_that_still_tells(with_persons, monkeypatch):
+    monkeypatch.setitem(publish._LEFT_OUT, "acto_partes", "1")
+    with pytest.raises(publish.PublishError, match="personnel act"):
+        publish.build(with_persons, public.serve_db_path(), publish.load_key(), processes=1)
 
 
 def test_personnel_acts_are_not_listed_by_person(copy, with_persons):
@@ -167,6 +197,7 @@ def test_personnel_acts_are_not_listed_by_person(copy, with_persons):
     assert "v_actor_actos_personal" not in remote(copy, "describe_schema", {})["views"]
     assert [row[0] for row in sql(copy, "select resolucion_id from acto_partes")["rows"]] == [2]
     answer = remote(copy, "entity_resolutions", {"name": "Fulano Inventado", "incluir_personal": True})
+    assert [row["numero"] for row in answer["resoluciones"]] == ["2/41"]
     assert "incluir_personal" in answer["note"] and "sumario" not in json.dumps(answer["actor"]) and "personal" not in answer["actor"]
     # the same call on the local database, by the owner, still answers
     assert call_tool("entity_resolutions", {"name": "Fulano Inventado", "incluir_personal": True})["actor"]["personal"]["por_tipo"]
@@ -187,6 +218,17 @@ def test_a_rut_is_recognised_in_every_spelling_and_only_the_name_before_it_count
         c.execute("update resoluciones set texto = texto || ? where id = 1",
                   (f" al Sr. Solares del Campo, RUT 21 999991 0011; cuenta en el Banco Inventado, a la Sra. Mengana Ficticia, RUT {far}.",))
         assert publish.ruts_de_personas(c, "main") == {dotted, far}
+        # a number that no party has, after a person; the same after a company; and the digits of an expediente
+        c.execute("update resoluciones set texto = texto || ? where id = 2",
+                  (" al Zutano Inventado, C.I. 41112220, RUT 219999940017; a la Sociedad Inventada SA, RUT 219999950010; del Sr. Zutano, 2199-9996-00-13000041",))
+        assert publish.ruts_de_personas(c, "main") == {dotted, far, "219999940017"}
+
+
+def test_a_plate_called_so_in_one_text_is_masked_in_the_others():
+    cued = {2: frozenset(privacy.cued_plates("vehículo matrícula 411 222"))}
+    rows = publish._mask_rows([(2, "el vehículo 411222 del Sr. Fulano"), (4, "el padrón 411222")], [False, True], 0, {}, False,
+                              plates=frozenset({1}), cued=cued)
+    assert rows == [(2, f"el vehículo {privacy.MASK} del Sr. Fulano"), (4, "el padrón 411222")]
 
 
 @pytest.mark.parametrize("row", ["411222 | Inventada, Fulana | D9130", "411222 9 | FULANA INVENTADA | x", "4111222 9 | x", "| 411222 | Fulana Inventada |"])

@@ -32,7 +32,7 @@ import secrets
 import sqlite3
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from functools import lru_cache
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
@@ -76,10 +76,19 @@ _PLATE_COLUMNS = {
 _FLAGGED_COLUMNS = {("actores", c): "posible_persona_fisica = 1" for c in
                     ("rut", "rut_fuente", "rut_valido", "rut_nombre", "rut_estado")}
 _FLAGGED_COLUMNS["actos", "beneficiario_rut"] = "resolucion_id in (select id from temp.flagged_acts)"
+# The RUTs that joined the forms of one name, when the name may be of a person.
+_FLAGGED_COLUMNS["entity_aliases", "evidence"] = (
+    "method = 'rut' and canonical_id in (select id from src.entities where posible_persona_fisica = 1)")
+_PERSONNEL = ("(select resolucion_id from src.actos where tipo_acto in "
+              f"({', '.join(repr(t) for t in public.PERSONNEL_TIPOS)}))")
 _LEFT_OUT = {
-    "resolucion_entities": "rol not like '\\_%' escape '\\' and entity_id not in (select id from src.entities where tipo = 'matricula')",
-    "acto_partes": "resolucion_id not in (select resolucion_id from src.actos where tipo_acto in "
-                   f"({', '.join(repr(t) for t in public.PERSONNEL_TIPOS)}))",
+    # the signer stays: an official in the official role
+    "resolucion_entities": "rol not like '\\_%' escape '\\' and entity_id not in (select id from src.entities where tipo = 'matricula') "
+                           f"and not (rol <> 'firmante' and resolucion_id in {_PERSONNEL} "
+                           "and entity_id in (select id from src.entities where tipo in ('persona', 'ci')))",
+    "acto_partes": f"resolucion_id not in {_PERSONNEL}",
+    "actor_entities": "not (entity_id in (select id from src.entities where tipo = 'rut') "
+                      "and actor_id in (select actor_id from src.actores where posible_persona_fisica = 1))",
 }
 EMBED_BATCH = 256
 COPY_BATCH = 500
@@ -120,15 +129,16 @@ def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-_RUT_RE = re.compile(r"(?<!\d)\d(?:[ .-]?\d){11}(?!\d)")
+_RUT_RE = re.compile(r"(?<!\d)(?<!\d[ .-])\d(?:[ .-]?\d){11}(?![ .-]?\d)")        # not a part of an expediente
 _RUT_CUE = re.compile(r"[\s,;:(]*\bR\.?U\.?T\.?\W*(?:N\w{0,2}\W*)?$", re.I)
+_PERSON_BEFORE = re.compile(r"\b(?:C ?I|CEDULA|SR|SRA|DR|DRA|CR|CRA|ARQ|ESC|CIUDADAN[OA]|UNIPERSONAL)\b")
 _ORG_BEFORE = re.compile(r"\b(?:S ?A ?S?|S ?R ?L|COOPERATIVA|ASOCIACION|FUNDACION|CLUB|FEDERACION|SINDICATO|IGLESIA|PARROQUIA"
                          r"|FIDEICOMISO|CONSORCIO|COLEGIO|ESCUELA|LICEO|INSTITUTO|BANCO|OBRA SOCIAL|%s)\b" % "|".join(sorted(pf.LEGAL_SUFFIXES)))
 
 
 def _name_before(text: str, start: int) -> str:
     """The name printed right before a RUT, normalized: '..., al Sr. Fulano Inventado, RUT' -> 'AL SR FULANO INVENTADO'."""
-    before = _RUT_CUE.sub("", re.split(r"\d{6,}", text[max(0, start - 90):start])[-1])
+    before = _RUT_CUE.sub("", re.split(r"\d{9,}", text[max(0, start - 90):start])[-1])
     parts = [part for part in re.split(r"[,;|()\n]", before) if part.strip()]
     return norm(parts[-1]).replace(".", " ") if parts else ""
 
@@ -138,9 +148,12 @@ def ruts_de_personas(conn, schema: str = "src") -> frozenset:
 
     Those of a party flagged as a possible natural person (pipeline/transforms/persona_fisica.py), unless something says
     that the number is of a company: a party that is not flagged has it, it is in the supplier register (which has no
-    natural persons), or a text prints it right after a name with a company form or an organization word. The last sign
+    natural persons), or most texts print it right after a name with a company form or an organization word. The last sign
     is not heard for a `persona_fisica`: the name there can be of the company the person acts for. Without any sign the
-    number is masked: hiding too much is the safe side."""
+    number is masked: hiding too much is the safe side.
+
+    And those that no named party has, when a text prints one right after a C.I., 'Sr.' or 'unipersonal': the holder of a
+    permit or the author of an appeal is not always linked to the number."""
     flagged: set[str] = set()
     persons: set[str] = set()
     companies: set[str] = set()
@@ -158,17 +171,22 @@ def ruts_de_personas(conn, schema: str = "src") -> frozenset:
     if ("rut_registro",) in conn.execute(f"select name from {schema}.sqlite_master where type = 'table'").fetchall():
         companies.update(row[0] for row in conn.execute(f"select rut from {schema}.rut_registro"))
     candidates = flagged - companies
-    if not candidates:
-        return frozenset()
-    organizations: set[str] = set()
+    printed: Counter = Counter()
+    as_company: Counter = Counter()
     for row in conn.execute(f"select resumen, texto from {schema}.resoluciones"):
         for text in filter(None, row):
             for match in _RUT_RE.finditer(text):
                 rut = re.sub(r"\D", "", match.group())
-                if rut in candidates and rut not in persons:
-                    if _ORG_BEFORE.search(_name_before(text, match.start())):
-                        organizations.add(rut)
-    return frozenset(candidates - organizations)
+                if rut in companies or rut in persons:
+                    continue
+                name = _name_before(text, match.start())
+                company = bool(_ORG_BEFORE.search(name))
+                if rut in candidates:
+                    printed[rut] += bool(name)
+                    as_company[rut] += company
+                elif not company and _PERSON_BEFORE.search(name):
+                    persons.add(rut)
+    return frozenset(persons - companies | {rut for rut in candidates if as_company[rut] * 2 <= printed[rut]})
 
 
 _pool_known: frozenset = frozenset()
@@ -182,13 +200,14 @@ def _pool_init(known: frozenset, ruts: frozenset = frozenset()) -> None:
 
 def _mask_rows(rows: list[tuple], masked: list[bool], resolucion: int | None, short: dict,
                names: bool, ruts: frozenset = frozenset(), plates: frozenset = frozenset(),
-               lists: frozenset = frozenset()) -> list[tuple]:
+               lists: frozenset = frozenset(), cued: dict | None = None) -> list[tuple]:
     """`ruts`: positions of the columns that hold a RUT. `plates`: those where plates are masked, except in the
-    resolutions of `lists`, the traffic-fine lists."""
+    resolutions of `lists`, the traffic-fine lists. `cued`: resolution -> the plates that its texts call so."""
     out = []
     for row in rows:
         if plates and not (resolucion is not None and row[resolucion] in lists):
-            row = tuple(privacy.mask_plates(value) if i in plates and isinstance(value, str) else value
+            here = (cued or {}).get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
+            row = tuple(privacy.mask_plates(value, here) if i in plates and isinstance(value, str) else value
                         for i, value in enumerate(row))
         mine = _pool_known if names else short.get(row[resolucion], frozenset()) if resolucion is not None else frozenset()
         out.append(tuple(
@@ -213,6 +232,10 @@ class _Builder:
         self.ruts = ruts_de_personas(conn)
         self.lists = frozenset(row[0] for row in conn.execute(
             "select resolucion_id from src.actos where tipo_acto = 'multas_transito_lote'"))
+        self.cued: dict[int, frozenset] = {}
+        for resolucion_id, *texts in conn.execute("select id, resumen, texto from src.resoluciones"):
+            if resolucion_id not in self.lists and (found := set().union(*map(privacy.cued_plates, filter(None, texts)))):
+                self.cued[resolucion_id] = frozenset(found)
         conn.execute("create temp table flagged_acts (id integer primary key)")
         conn.execute(
             "insert or ignore into flagged_acts select a.resolucion_id from src.actos a "
@@ -263,8 +286,10 @@ class _Builder:
                 short = {row[resolucion]: self.short[row[resolucion]] for row in batch
                          if row[resolucion] in self.short} if resolucion is not None else {}
                 lists = frozenset(row[resolucion] for row in batch) & self.lists if resolucion is not None else frozenset()
+                cued = {row[resolucion]: self.cued[row[resolucion]] for row in batch if row[resolucion] in self.cued} \
+                    if plates and resolucion is not None else {}
                 waiting.append(pool.apply_async(
-                    _mask_rows, (batch, masked, resolucion, short, table in _NAMES, ruts, plates, lists)))
+                    _mask_rows, (batch, masked, resolucion, short, table in _NAMES, ruts, plates, lists, cued)))
             while waiting and (not batch or len(waiting) >= 32):
                 result = waiting.popleft().get()
                 self.conn.executemany(insert, result)
@@ -357,6 +382,11 @@ class _Builder:
                 raise PublishError(f"the RUT of a natural person is in {source.split()[0]}")
         for what, source in (
                 ("the RUT of a possible natural person is in actores", "actores where posible_persona_fisica = 1 and rut is not null"),
+                ("the RUT of a possible natural person is linked to its actor",
+                 "actor_entities ae join main.actores using (actor_id) join main.entities e on e.id = ae.entity_id "
+                 "where actores.posible_persona_fisica = 1 and e.tipo = 'rut'"),
+                ("the RUT of a possible natural person is in actos",
+                 "actos where beneficiario_rut is not null and resolucion_id in (select id from temp.flagged_acts)"),
                 ("a plate is an entity", "entities where tipo = 'matricula'"),
                 ("a personnel act is linked to its person", "acto_partes join main.actos using (resolucion_id) where tipo_acto in "
                  f"({', '.join(repr(t) for t in public.PERSONNEL_TIPOS)})")):

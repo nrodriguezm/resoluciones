@@ -163,38 +163,37 @@ _NO_PLATE = frozenset("""DEL RUT FIT CUO DGH DTI LOS LAS EXP CON DSI ISO NOV POR
 # Trucks and trailers, 'B 999901', 'D 99901': an electronic invoice and a direct purchase are numbered the same way.
 _PLATE_TRUCK = re.compile(r"(?<![\w/.-])([BD]) ?\d{5,6}(?![\w/]|[.,-]\d)")
 _NOT_A_TRUCK = re.compile(r"(?i)factura|compra|orden|licitaci|pedido")
-# The short ones of a list, next to another plate: 'SZZ 411, SZZ 41 y ...'.
-_PLATE_SHORT = re.compile(rf"({MASK}(?:,| y| e)? )[A-Z]{{3}} ?\d{{2}}(?![\d/.,-]\d|[\w/])")
+_VEHICLE = re.compile(r"(?i)veh[ií]culo|cami[oó]n|remolque|zorra|tractor")
+# The rest of a list, next to another plate: 'SZZ 4111, SZZ 41 (actual SZZ 4112), 411222 y SAP 4111'.
+_PLATE_NEXT = re.compile(rf"({MASK}(?: \((?:actual|anterior) {MASK}\))?(?:,| y| e) |{MASK} \((?:actual|anterior) )"
+                         r"(?:[A-Z]{2,3} ?\d{2,4}|\d{5,6})(?![\d\w/]|[.,-]\d)")
 _PLATE_CUE = re.compile(
     r"(?i)(\b(?:matr[ií]culas?|chapas?)\b[^\w\n]{0,4}(?:(?:n(?:ros?|[uú]meros?|os?)?\b[.º°ª]{0,2}|n[.º°ª]{1,2}|actual\w*|anterior\w*)[^\w\n]{0,4})?)"
     r"([a-z]{0,4}[ .-]?\d[\d. ]{1,7}\d|[a-z]{3}[ -]?\d{2})(?![\d/])")
 _YEAR = re.compile(r"(?:19|20)\d\d")
 
 
-def mask_plates(text: str) -> str:
-    """Mask every vehicle plate. The ones found after the word 'matrícula' also where the text repeats them alone."""
+def cued_plates(text: str) -> set[str]:
+    """The plates given by the word 'matrícula', without separators. Short ones are not told apart from other numbers."""
+    plates = (re.sub(r"[^0-9A-Za-z]", "", m.group(2)).upper() for m in _PLATE_CUE.finditer(text))
+    return {plate for plate in plates if len(plate) >= 5}
+
+
+def mask_plates(text: str, known: frozenset = frozenset()) -> str:
+    """Mask every vehicle plate. `known`: plates of the same resolution (cued_plates), masked also where they stand alone."""
     if not any(ch.isdigit() for ch in text):
         return text
-    repeated: set[str] = set()
-
-    def cue(match: re.Match) -> str:
-        plate = re.sub(r"[^0-9A-Za-z]", "", match.group(2)).upper()
-        if _YEAR.fullmatch(plate):
-            return match.group(0)
-        if len(plate) >= 5:
-            repeated.add(plate)
-        return match.group(1) + MASK
-
-    text = _PLATE_CUE.sub(cue, text)
+    repeated = cued_plates(text) | known
+    text = _PLATE_CUE.sub(lambda m: m.group(0) if _YEAR.fullmatch(m.group(2).strip()) else m.group(1) + MASK, text)
     text = _PLATE.sub(lambda m: m.group(0) if m.group(1) in _NO_PLATE else MASK, text)
 
     def truck(match: re.Match) -> str:
         before = text[max(0, match.start() - 60):match.start()]
-        plate = not _NOT_A_TRUCK.search(before) and (match.group(1) == "B" or MASK in before)
+        plate = not _NOT_A_TRUCK.search(before) and (match.group(1) == "B" or MASK in before or _VEHICLE.search(before))
         return MASK if plate else match.group(0)
 
     text = _PLATE_TRUCK.sub(truck, text)
-    while (shorter := _PLATE_SHORT.sub(lambda m: m.group(1) + MASK, text)) != text:
+    while (shorter := _PLATE_NEXT.sub(lambda m: m.group(1) + MASK, text)) != text:
         text = shorter
     for plate in repeated:
         text = re.sub(r"(?i)(?<![\w/])" + r"[ .-]?".join(plate) + r"(?![\w/])", MASK, text)

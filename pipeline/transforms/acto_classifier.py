@@ -111,7 +111,7 @@ class Acto:
     accion: str | None = None           # what is done to the closure / the transport permit (ACCIONES)
     motivo: str | None = None           # why: closure reason, fine motive, grounds of an observed expense (joined)
     motivos: list[str] = field(default_factory=list)    # reiteracion_gasto: one code per ground (MOTIVOS_GASTO)
-    n_multas: int | None = None         # multa: how many fines it applies, `monto` is their sum; None = not applied or not stated
+    n_multas: int | None = None         # multa: how many fines it applies or asks the Junta for, `monto` is their sum; None = none, or not stated
     reaplica: bool | None = None        # multa: it annuls or amends a fine and applies one in the same act
 
 
@@ -545,15 +545,16 @@ _AMPLIA_ACCESO_RE = re.compile(r"^(?:SE )?AMPLIAR?\b.{0,20}\bSOLICITUD DE ACCESO
 # A fine whose summary puts something between the verb and the fine ('Aplicar al permiso ..., una multa de 35 UR'), counts
 # them ('Aplicar tres multas') or has a typing slip ('Se aplica unta multa', 'SE PLICA'): the operative part says what it does.
 # 'Delegar en los Directores ... la facultad de aplicar multas de hasta 10 U.R.': nobody is fined.
-_DELEGA_MULTAS_RE = re.compile(r"\bDELEGA\w*\b.{0,400}?\bFACULTAD\w* DE (?:APLICAR|IMPONER) MULTAS\b")
+_DELEGA_MULTAS_RE = re.compile(r"^(?:[^:]{0,60}: ?)?(?:SE )?DELEGA\w*\b.{0,400}?\bFACULTAD\w* DE (?:APLICAR|IMPONER) MULTAS\b")
 # 'Dejar sin efecto la multa aplicada al vehículo X ... y aplicarla al Sr. Y', '... y se aplica una multa de UR 20 a Z'.
-_REAPLICA_RE = re.compile(r"\bY (?:SE )?APLICA(?:R|RLAS?|RLES?|N)?\b")
+_REAPLICA_RE = re.compile(r"\bY (?:SE (?:LES? )?)?APLICA(?:R|RLAS?|RLES?|N)?\b"
+                          r"(?! (?:UNA? |EL |LA |LO |LAS |LOS )?(?:APERCIB|OBSERVA|DESCUENT|DISPUEST|DECRETO|NORMA|SANCION))")
 # 'Se aplican nueve multas de UR 50', '2 (dos) multas de UR 50 cada una', 'dos multas de UR 75 y UR 75'.
 _NUMEROS = {n: i for i, n in enumerate("DOS TRES CUATRO CINCO SEIS SIETE OCHO NUEVE DIEZ ONCE DOCE".split(), start=2)}
 _VARIAS_MULTAS_RE = re.compile(
     rf"\bAPLICA\w* (?:DE )?(?P<n>\d{{1,2}}|{'|'.join(_NUMEROS)})(?: \(\w+\))? MULTAS DE (?:UR|U\.R\.?) ?(?P<ur>\d+(?:,\d+)?)\b"
-    r"(?P<otra>(?: \([^)]*\))? Y (?:UR|U\.R\.?) ?(?P<ur2>\d+(?:,\d+)?))?")
-_MULTAS_SIN_NUMERO_RE = re.compile(r"\b(?:APLICA\w*|IMPONE\w*) (?:LAS )?MULTAS\b")
+    r"(?P<otra>(?: \([^)]*\))?(?:,| Y)(?: (?:DE|OTRA))* (?:UR|U\.R\.?) ?(?P<ur2>\d+(?:,\d+)?))?(?P<total>(?: \([^)]*\))?,? EN TOTAL\b)?")
+_MULTAS_SIN_NUMERO_RE = re.compile(r"\b(?:APLICA\w*|IMPONE\w*)\b[^.;]{0,60}?\bMULTAS\b")
 
 
 def _varias_multas(summary: str) -> tuple[int, float] | None:
@@ -562,7 +563,7 @@ def _varias_multas(summary: str) -> tuple[int, float] | None:
     if m is None:
         return None
     n = int(m.group("n")) if m.group("n").isdigit() else _NUMEROS[m.group("n")]
-    if n < 2 or (m.group("otra") and (n != 2 or m.group("ur2") != m.group("ur"))):
+    if n < 2 or m.group("total") or (m.group("otra") and (n != 2 or m.group("ur2") != m.group("ur"))):
         return None
     return n, round(n * float(m.group("ur").replace(",", ".")), 2)
 
@@ -1268,13 +1269,13 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
 
     etapa = _etapa(summary, tema_n, organo, "" if has_fines_table else norm_text(operativa(texto)))
     tipo, subtipo, rule, source = _tipo(summary, label, tema_n, has_fines_table)
+    if tipo == "multa" and _DELEGA_MULTAS_RE.search(summary):
+        tipo, subtipo, rule, source = "otros", None, "tipo:delega_multas", ""
     if tipo == "otros" and etapa in ("proyecto_decreto", "promulgacion"):
         tipo, rule, source = etapa, f"tipo:etapa:{etapa}", "resumen"
     if (tipo in ("proyecto_decreto", "promulgacion") or (tipo == "urbanismo_otros" and etapa in ("proyecto_decreto", "promulgacion"))) \
             and _URBANISTICA_CUERPO_RE.search(norm_text(f"{visto(texto)}\n{operativa(texto)}")):
         tipo, subtipo, rule, source = "excepcion_urbanistica", None, "tipo:cuerpo:urbanistica", "cuerpo"
-    if tipo == "multa" and _DELEGA_MULTAS_RE.search(summary):
-        tipo, subtipo, rule, source = "otros", None, "tipo:delega_multas", ""
     reglas.append(rule)
     if tipo == "multas_transito_lote":
         etapa = "delegada" if organo != "INTENDENTE" else "directa"
@@ -1350,7 +1351,7 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
             acto.monto, acto.moneda = found
             reglas.append(tag)
     if tipo == "multa":
-        if acto.n_multas is None and resultado == "sanciona" and not _MULTAS_SIN_NUMERO_RE.search(summary):
+        if acto.n_multas is None and resultado in ("sanciona", "remite_junta") and not _MULTAS_SIN_NUMERO_RE.search(summary):
             acto.n_multas = 1
         acto.reaplica = resultado in ("deja_sin_efecto", "modifica") and bool(_REAPLICA_RE.search(summary))
     if tipo in ("adjudicacion", "multa", "reiteracion_gasto", "pago", "recurso"):

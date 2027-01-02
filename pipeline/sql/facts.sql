@@ -46,7 +46,7 @@ create table if not exists actos (
   duplicado_de    integer                 -- null, or the resolucion_id of the copy that counts: the source publishes some
                                           -- resolutions twice (same numero, date, summary and text under another document id).
                                           -- The lowest id counts. Every view leaves the other copies out (facts.link)
-  , n_multas      integer                 -- multa: fines the act applies ('nueve multas de UR 50'), monto is their sum,
+  , n_multas      integer                 -- multa: fines the act applies or asks the Junta for ('nueve multas'), monto is their sum,
                                           -- null when it applies none or says 'multas' without how many
   , reaplica      integer                 -- multa: 1 = annuls or amends a fine and applies one in the same act, often the
                                           -- same fine moved from a vehicle to its owner. resultado is the annulment

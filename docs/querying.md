@@ -342,7 +342,7 @@ older rule version.
   exemption views, is the printed number, else the one of the actor; `v_actos.beneficiario_rut` is always what the act
   prints. They can differ: an act that prints the RUT of a consortium member, or a misprint.
   `v_recursos` and `v_peticiones` have no RUT: join `v_actos` on `resolucion_id`.
-- facts-v8. In `v_multas`, `monto_ur` is the total of the act and `n_multas` how many fines it adds ("tres multas de UR 20" =
+- facts-v8. In `v_multas`, `monto_ur` is the total of the act and `n_multas` how many fines it adds (applied, or asked to the Junta) ("tres multas de UR 20" =
   60, 3). `n_multas` is null when the act applies none or does not say how many. Two acts keep one amount, read their text:
   82/24/4000 applies two fines of different amounts (the view has the first) and 249/26/1500 fines several drivers without saying how many.
 - facts-v8. `v_multas.reaplica = 1`: the act annuls or changes one fine and applies another, often the same one moved from a
@@ -542,13 +542,13 @@ the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the
   (`CI:` and 16 letters, a keyed hash, the same in every build) and `nombre` is `C.I. •••`;
 - `actores.rut` (with its `rut_*` columns) and `actos.beneficiario_rut` are null for every party flagged
   `posible_persona_fisica`. In the texts the RUT of a flagged party is masked too, unless something says it is of a
-  company: a party that is not flagged has it, the supplier register lists it, or a company form or organization word is
-  printed right before it (`publish.ruts_de_personas`). A few companies with a person-like name lose their RUT this way;
+  company: a party that is not flagged has it, the supplier register lists it, or most texts print a company form or
+  organization word right before it (`publish.ruts_de_personas`). So is one that no named party has, printed after a C.I. or "Sr.". A few companies with a person-like name lose their RUT this way;
 - plates are only in the fine lists, which name nobody: `multas_transito`, the `v_multas_*` views and the texts of the
   lists. Every other text has them masked, and there are no `matricula` entities, because their links would join a plate to
   the persons of the same resolution. A plate is looked up in `v_multas_por_matricula`, not with `find_entities`;
 - personnel acts are not listed by person: no `v_actor_actos_personal`, no links from those acts to their person in
-  `acto_partes`, and `entity_resolutions(incluir_personal=True)` answers without them, with a `note`. The acts themselves
+  `acto_partes` or `resolucion_entities` (the signer stays), and `entity_resolutions(incluir_personal=True)` answers without them, with a `note`. The acts themselves
   and their counts stay (`v_actos`, full text);
 - C.I. numbers are masked in every text column, and the full-text and trigram indexes are built from that text;
 - the passages that changed get a new vector, computed from the masked text (cached in `.serve-vectors.db`);
