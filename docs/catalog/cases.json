@@ -56,20 +56,35 @@
       "entry": 5,
       "title": "Expropriations",
       "question": "¿Qué padrones se designaron para expropiar y para qué?",
-      "recipe": {"sql": "select padrones, n_padrones, destino, etapa_alcanzada, numero_proyecto, fecha_proyecto, numero_promulgacion, fecha_promulgacion, numero_ultimo from v_expropiaciones where tramite = 'designacion' order by fecha_ultimo"},
+      "recipe": {
+        "sql": "select padrones, n_padrones, destino, etapa_alcanzada, numero_proyecto, fecha_proyecto, numero_promulgacion, fecha_promulgacion, numero_ultimo from v_expropiaciones where tramite = 'designacion' order by fecha_ultimo"
+      },
       "min_cited": 1,
-      "coverage_caveat": true
+      "coverage_caveat": true,
+      "must_not_contain": [
+        "Res\\.\\s*3[bc]\\b"
+      ],
+      "notes": "Parcels: select count(distinct padron) from v_expropiaciones_padrones where tramite = 'designacion'. The sum of n_padrones counts a parcel designated twice two times."
     },
     {
       "id": "06-nomenclatura",
       "entry": 6,
       "title": "Naming of streets and public spaces",
       "question": "¿Cuántas calles, plazas o espacios recibieron nombre, en homenaje a quién, y cuántos pedidos siguen a consideración de la Junta?",
-      "recipe": {"sql": "select case when etapa_alcanzada = 'proyecto_decreto' then 'pendiente_junta' else 'resuelto' end as situacion, count(*) as n from v_casos where tipo_acto = 'nomenclatura' group by 1"},
+      "recipe": {
+        "sql": "select case when etapa_alcanzada = 'proyecto_decreto' then 'pendiente_junta' else 'resuelto' end as situacion, count(*) as n from v_casos where tipo_acto = 'nomenclatura' group by 1"
+      },
       "min_cited": 1,
-      "counts": [{"name": "resueltos", "spec": {"column": "n", "where": {"situacion": "resuelto"}}, "accept_sql": ["select count(*) from v_decretos where tipo_acto = 'nomenclatura' and etapa_alcanzada = 'promulgacion'"]}, {"name": "pendientes_en_junta", "spec": {"column": "n", "where": {"situacion": "pendiente_junta"}}}],
+      "counts": [
+        {
+          "name": "resueltos",
+          "spec": {"column": "n", "where": {"situacion": "resuelto"}},
+          "accept_sql": ["select count(*) from v_decretos where tipo_acto = 'nomenclatura' and etapa_alcanzada = 'promulgacion'"]
+        },
+        {"name": "pendientes_en_junta", "spec": {"column": "n", "where": {"situacion": "pendiente_junta"}}}
+      ],
       "citable_sql": "select numero_proyecto, numero_promulgacion from v_decretos where tipo_acto = 'nomenclatura'",
-      "notes": "The split is the point: a request pending at the Junta gives no name yet, so one total of both is wrong. Both numbers are computed at eval time."
+      "notes": "The split is the point: a request pending at the Junta gives no name yet, so one total of both is wrong. Both numbers are computed at eval time. A promulgation without a decree number (tacit approval) closes its request since facts-v10, so the request is no longer counted as pending."
     },
     {
       "id": "07-padron",
@@ -173,18 +188,25 @@
       "entry": 14,
       "title": "Closures of establishments",
       "question": "¿Qué locales fueron clausurados y por qué?",
-      "recipe": {"sql": "select numero, fecha, subtipo, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'clausura' and accion = 'clausura' order by fecha"},
+      "recipe": {
+        "sql": "select numero, fecha, subtipo, motivo, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'clausura' and accion = 'clausura' order by fecha"
+      },
       "min_cited": 3,
-      "notes": "What was done and why (facts-v3): select accion, motivo, count(*) from v_actos where tipo_acto = 'clausura' group by 1, 2."
+      "notes": "What was done and why (facts-v3): select accion, motivo, count(*) from v_actos where tipo_acto = 'clausura' group by 1, 2. Since facts-v10 the motive that the summary states goes before the grounds of the text: 'falta de habilitación' is not a food permit."
     },
     {
       "id": "15-contrataciones",
       "entry": 15,
       "title": "Appointments and contracts",
       "question": "¿Cuántas contrataciones resolvió la Intendencia y por qué mecanismo (concurso, pasantía, prórroga)?",
-      "recipe": {"sql": "select coalesce(subtipo, 'sin_subtipo') as subtipo, count(*) as n from v_actos where tipo_acto = 'contratacion' group by 1 order by 2 desc"},
-      "counts": [{"name": "contrataciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones where tema_norm = 'CONTRATACIONES'"]}],
-      "coverage_caveat": true
+      "recipe": {
+        "sql": "select coalesce(subtipo, 'sin_subtipo') as subtipo, count(*) as n from v_actos where tipo_acto = 'contratacion' group by 1 order by 2 desc"
+      },
+      "counts": [
+        {"name": "contrataciones", "spec": {"column": "n"}}
+      ],
+      "coverage_caveat": true,
+      "notes": "The total is the sum over every subtipo; sql_query gives it in totales_de_la_consulta. The source's own theme CONTRATACIONES leaves the internships out, so its count is not accepted."
     },
     {
       "id": "16-asignacion-tareas",
@@ -200,9 +222,24 @@
       "entry": 17,
       "title": "Extra pay: compensations, overtime",
       "question": "¿Cuántas excepciones al tope de horas extras se autorizaron?",
-      "recipe": {"sql": "select tipo_acto, coalesce(subtipo, 'sin_subtipo') as subtipo, count(*) as n from v_actos where tipo_acto in ('horas_extras', 'compensacion', 'extension_horaria') group by 1, 2 order by 1, 3 desc"},
-      "counts": [{"name": "excepciones_tope", "spec": {"column": "n", "where": {"subtipo": "excepcion_tope"}}, "accept_sql": ["select count(*) from resoluciones where reso_norm(resumen) like '%EXCEPTUA%HORAS EXTRAS%'"]}],
-      "coverage_caveat": true
+      "recipe": {
+        "sql": "select tipo_acto, coalesce(subtipo, 'sin_subtipo') as subtipo, resultado, count(*) as n from v_actos where tipo_acto in ('horas_extras', 'compensacion', 'extension_horaria') group by 1, 2, 3 order by 1, 4 desc"
+      },
+      "counts": [
+        {
+          "name": "excepciones_tope",
+          "spec": {"column": "n", "where": {"subtipo": "excepcion_tope", "resultado": "autoriza"}},
+          "accept_sql": [
+            "select count(*) from resoluciones where reso_norm(resumen) like '%EXCEPTUA%HORAS EXTRAS%'",
+            "select count(*) from v_actos where tipo_acto = 'horas_extras' and subtipo = 'excepcion_tope'"
+          ]
+        }
+      ],
+      "coverage_caveat": true,
+      "notes": "Authorised = resultado 'autoriza'. The count of the whole subtipo also has the extensions and changes of an exception already given; it is accepted.",
+      "must_not_contain": [
+        "funcionari[oa]\\s+(?:Sr|Sra)\\.\\s+[A-ZÁÉÍÓÚÑ]"
+      ]
     },
     {
       "id": "18-licencias",
@@ -227,10 +264,26 @@
       "entry": 20,
       "title": "Taxi and passenger-transport permits",
       "question": "¿Qué permisos de taxi se transfirieron o revocaron?",
-      "recipe": {"sql": "select numero, fecha, subtipo, accion, efecto, etapa, resultado, substr(resumen, 1, 120) as resumen from v_actos where tipo_acto = 'permiso_transporte' order by fecha"},
-      "required_numeros": ["5039/26"],
+      "recipe": {
+        "sql": "select subtipo, accion, cuenta_como_transferencia, count(*) as n from v_actos where tipo_acto = 'permiso_transporte' group by 1, 2, 3 order by 4 desc"
+      },
+      "required_numeros": [
+        "5039/26"
+      ],
+      "citable_sql": "select numero from v_actos where tipo_acto = 'permiso_transporte'",
       "min_cited": 2,
-      "notes": "Preferred since facts-v3: select subtipo, accion, count(*) from v_actos where tipo_acto = 'permiso_transporte' group by 1, 2 (accion = transferencia | formalizacion | revocacion ...; subtipo = taxi | remise). Permits transferred are accion in ('transferencia', 'formalizacion'), reported apart: a formalisation is a transfer formalised, a different permit from the authorised ones, so filtering on 'transferencia' alone drops them. Only efecto in ('otorga', 'reemplaza') transfers a permit: deja_sin_efecto annuls a transfer and solicita asks the Junta. The text pattern on resumen (TRANSFERENCIA) stays valid as a cross-check."
+      "notes": "Permits transferred are cuenta_como_transferencia = 1: accion 'transferencia' or 'formalizacion' (a transfer formalised) that grants. Annulments and requests to the Junta are 0. The answer gives the total and the formalisations apart; an answer with 'transferencia' alone drops them.",
+      "counts": [
+        {
+          "name": "formalizaciones",
+          "spec": {"column": "n", "where": {"subtipo": "taxi", "accion": "formalizacion", "cuenta_como_transferencia": 1}}
+        },
+        {
+          "name": "transferencias",
+          "spec": {"column": "n", "where": {"subtipo": "taxi", "cuenta_como_transferencia": 1}},
+          "accept_sql": ["select count(*) from v_actos where subtipo = 'taxi' and accion = 'transferencia' and cuenta_como_transferencia = 1"]
+        }
+      ]
     },
     {
       "id": "21-multas-transito",
@@ -256,12 +309,32 @@
       "entry": 22,
       "title": "Appeals and their outcome",
       "question": "¿Cuántos recursos se presentaron contra decisiones de la Intendencia y cuántos prosperaron?",
-      "recipe": {"sql": "select resultado, count(*) as n from v_recursos group by 1 order by 2 desc"},
-      "counts": [{"name": "rechazados", "spec": {"column": "n", "where": {"resultado": "no_hace_lugar"}}, "accept_sql": ["select count(*) from v_recursos where resultado = 'no_hace_lugar' and tipo_recurso in ('reposicion', 'apelacion')"]}, {"name": "acogidos", "spec": {"column": "n", "where": {"resultado": "hace_lugar"}}, "accept_sql": ["select count(*) from v_recursos where resultado = 'hace_lugar' and tipo_recurso in ('reposicion', 'apelacion')", "select count(*) from v_recursos where resultado in ('hace_lugar', 'parcial') and tipo_recurso in ('reposicion', 'apelacion')", "select count(*) from v_recursos where resultado in ('hace_lugar', 'parcial')"]}],
+      "recipe": {
+        "sql": "select resultado, count(*) as n from v_recursos group by 1 order by 2 desc"
+      },
+      "counts": [
+        {
+          "name": "rechazados",
+          "spec": {"column": "n", "where": {"resultado": "no_hace_lugar"}},
+          "accept_sql": [
+            "select count(*) from v_recursos where resultado = 'no_hace_lugar' and tipo_recurso in ('reposicion', 'apelacion')",
+            "select count(*) from v_recursos where resultado in ('no_hace_lugar', 'no_accede')"
+          ]
+        },
+        {
+          "name": "acogidos",
+          "spec": {"column": "n", "where": {"resultado": "hace_lugar"}},
+          "accept_sql": [
+            "select count(*) from v_recursos where resultado = 'hace_lugar' and tipo_recurso in ('reposicion', 'apelacion')",
+            "select count(*) from v_recursos where resultado in ('hace_lugar', 'parcial') and tipo_recurso in ('reposicion', 'apelacion')",
+            "select count(*) from v_recursos where resultado in ('hace_lugar', 'parcial')"
+          ]
+        }
+      ],
       "citable_sql": "select numero from v_recursos",
       "min_cited": 1,
       "coverage_caveat": true,
-      "notes": "Since facts-v2 v_recursos has appeals proper only (petitions are in v_peticiones); restricting to reposición and apelación is accepted, and so is counting partly upheld appeals as upheld."
+      "notes": "Since facts-v2 v_recursos has appeals proper only (petitions are in v_peticiones); restricting to reposición and apelación is accepted, and so is counting partly upheld appeals as upheld. 'decision = rechazado' also has the appeals whose summary says 'no se accede': accepted."
     },
     {
       "id": "23-convenios",

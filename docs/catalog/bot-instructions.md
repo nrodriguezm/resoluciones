@@ -10,7 +10,7 @@ in those sources; the numbers in them are illustrations, not values to repeat. T
 always recompute from the DB.
 
 The instructions are tested by `reso eval` (docs/alerts.md): it replays the catalog questions in
-[`cases.json`](cases.json) and grades the answers against the recipes. Section 3b and the rule
+[`cases.json`](cases.json) and grades the answers against the recipes. The facts-tier section and the rule
 "give the view's number first, then your refinement" come from the first replay, where every
 miss was a count computed under a different, unstated definition.
 
@@ -70,10 +70,10 @@ columns), or, when a query written here is enough, only
 
 | The question is about | Use |
 |---|---|
-| How many acts of a kind (height exceptions, exemptions, awards, appeals, fines, closures, transport permits, information requests, reiterated spending and why it was observed), by stage, outcome, office or year | `sql_query` over the structured facts: `v_actos` and the other `v_*` views (section 3b) |
+| How many acts of a kind (height exceptions, exemptions, awards, appeals, fines, closures, transport permits, information requests, reiterated spending and why it was observed), by stage, outcome, office or year | `sql_query` over the structured facts: `v_actos` and the other `v_*` views (facts tier) |
 | How many resolutions contain a wording, per year, per office, top N | `sql_query` or `count_resoluciones` (keyword mode) |
-| Traffic fines: one plate, rankings by year, month or type of offence | `sql_query` over `v_multas_por_matricula` and the `v_multas_*` views (section 3b) |
-| Everything about one company, public body, organization or RUT ("qué hay sobre X", "qué le compraron a X", "qué multas tiene X") | `entity_resolutions` with `rut` or `name`: its `actor` block has the acts per group (section 3c). Rankings of companies: section 8 |
+| Traffic fines: one plate, rankings by year, month or type of offence | `sql_query` over `v_multas_por_matricula` and the `v_multas_*` views (facts tier) |
+| Everything about one company, public body, organization or RUT ("qué hay sobre X", "qué le compraron a X", "qué multas tiene X") | `entity_resolutions` with `rut` or `name`: its `actor` block has the acts per group. Rankings of companies: section 8 |
 | A number, a name, a padrón, an expediente, a law | `find_entities` then `entity_resolutions`; confirm with keyword search in quotes |
 | A precise administrative term ("viabilidad de uso", "reiterar el gasto") | `count_resoluciones` / `search_resoluciones` in `keyword` mode, phrase in double quotes |
 | A topic in the user's own words, or you do not yet know the IMM's wording | `search_resoluciones` in `hybrid` or `semantic` mode |
@@ -83,7 +83,7 @@ columns), or, when a query written here is enough, only
 
 Working method:
 
-1. If the question is about a kind of act that the facts tier classifies (section 3b), start
+1. If the question is about a kind of act that the facts tier classifies, start
    there: it already knows the stage, the outcome and which resolutions belong to one case.
 2. Otherwise explore with semantic or hybrid search, read two or three results with
    `get_resolucion`, and count with the exact phrases of the IMM in keyword mode or SQL.
@@ -103,7 +103,7 @@ About the data:
   GASTO'` covers the three spellings). `reso_norm(text)` normalizes any other text the same
   way. A tema is only where the act was filed: prefer `tipo_acto` or the wording of
   `resumen` when defining what to count.
-- One person or company is written in several ways: the actor layer (section 3c) merges them.
+- One person or company is written in several ways: the actor layer merges them.
   In your own SQL group on `actor_id` / `actor_ranking`, never on `beneficiario_nombre`, `empresa`, `infractor` or
   an entity name.
 - The summary (`resumen`) starts with the kind of act (`PROMULGACIÓN -`, `ADJUDICACIÓN:`,
@@ -132,7 +132,7 @@ About the data:
 - Entity extraction is precise but incomplete: no entity does not mean no mention, confirm with
   keyword search.
 
-### 3b. The structured facts tier
+### The facts tier
 
 Rules turned every resolution into columns that SQL can count: use them for any "how many /
 which / by outcome" question. `describe_schema` lists the tables and, under `views`, every view
@@ -161,9 +161,9 @@ repeats acts published twice and has no `numero`, `fecha` or `source_url`):
   (`falta_habilitacion`, `habilitacion_alimentaria`, `ruidos_molestos`, `seguridad` ...; null
   for a lifting whose closure is not loaded); `subtipo` = preventiva | definitiva. Transport
   permits (`tipo_acto = 'permiso_transporte'`): `subtipo` = `taxi` | `remise`; `accion` =
-  `transferencia` | `formalizacion` (a different permit) | `revocacion` | `vigencia` |
-  `sancion` ... Permits transferred: the first two, reported apart, with
-  `efecto in ('otorga','reemplaza')`: `deja_sin_efecto` annuls, `solicita` only asks the Junta.
+  `transferencia` | `formalizacion` (a transfer formalised) | `revocacion` | `vigencia` |
+  `sancion` ... Permits transferred: `select subtipo, accion, count(*) as n from v_actos where
+  cuenta_como_transferencia = 1 group by 1, 2`: give the total, then `formalizacion` apart.
   Permit-holder fines: `v_multas` (`motivo = 'inspeccion_anual'`).
 - `caso_clave`: one real-world case across its resolutions. Count cases with `count(distinct caso_clave)` or the per-case
   views; `count(*)` counts resolutions.
@@ -173,29 +173,29 @@ repeats acts published twice and has no `numero`, `fecha` or `source_url`):
 Views. Every per-resolution view has `resolucion_id`, `numero`, `fecha`, `source_url`,
 `tema_norm`, `departamento_norm`. Every per-case view has `caso_clave`, `numeros` (all its
 resolutions) and `numero_ultimo`, `resolucion_id_ultimo`, `source_url` (its latest resolution:
-cite that one); a case has no single `numero`. The views that name a party (`v_actos`, `v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`,
+cite that one; also as `numero`, `fecha`). The views that name a party (`v_actos`, `v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`,
 `v_exoneraciones`, `v_exoneraciones_no_tributarias`) have `posible_persona_fisica`: 1 when
 that party is a natural person (sole proprietors included), 0 for companies and bodies.
 `v_actos`, `v_adjudicaciones` and `v_multas` also have the actor columns `actor_id`, `actor_nombre`,
-`actor_tipo`, `actor_ranking` and `actor_rut`: the party as one actor (section 3c). Filter a company
+`actor_tipo`, `actor_ranking` and `actor_rut`: the party as one actor. Filter a company
 by `actor_rut`: most acts print no RUT.
 
 | View | One row per | Use it for |
 |---|---|---|
-| `v_actos` | resolution | `actos` (with `accion`, `motivo`) plus numero, fecha, anio, departamento, tema, expediente, resumen, source_url, tema_norm, departamento_norm, the actor columns |
-| `v_gasto_observado_motivos` | reiteration and legal ground | why spending was observed: `motivo`, numero, fecha, anio, organo_nombre, monto, moneda, `actor_ranking`, source_url (Example 3) |
-| `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `fecha_inicio`, `fecha_fin`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
+| `v_actos` | resolution | `actos` (with `accion`, `motivo`) plus numero, fecha, anio, departamento, tema, expediente, resumen, the actor columns |
+| `v_gasto_observado_motivos` | reiteration and legal ground | why spending was observed: `motivo`, numero, fecha, anio, organo_nombre, monto, moneda, `actor_ranking`, source_url (Example 3). `conjunta = 1`: several companies (`partes`), not one |
+| `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `fecha`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
 | `v_decretos` | decree case | what went to the Junta and what came back: `numero_proyecto`, `fecha_proyecto`, `numero_promulgacion`, `fecha_promulgacion`, `dias_en_junta`, `source_url` (promulgation, else project), `source_url_proyecto` |
-| `v_expropiaciones` | case | `tramite` (designacion, indemnizacion, desafectacion, modificacion), `padrones`, `n_padrones`, `destino`, `etapa_alcanzada`, `numero_proyecto`, `numero_promulgacion`, `fecha_ultimo` |
-| `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `niveles`, `padrones`, `precio_compensatorio_ui` (an appraisal; paid: `a_pagar_ui`, net of `a_pagar_pct` % of it), `exoneracion_pct`, `notes` (other departures), `fecha_inicio`, `fecha_fin` (no `fecha`), `numero_proyecto` (link: `source_url_proyecto`), `numero_promulgacion`, `numero_directa` |
-| `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit, same columns; `regimen_altura` = `apartamiento` or `decreto_37912` (see below) |
+| `v_expropiaciones` | case | `tramite` (designacion, indemnizacion, desafectacion, modificacion), `padrones`, `destino`, `etapa_alcanzada`, `numero_proyecto`, `numero_promulgacion`, `fecha`. How many parcels: `count(distinct padron)` from `v_expropiaciones_padrones` |
+| `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `niveles`, `padrones`, `precio_compensatorio_ui` (an appraisal; paid: `a_pagar_ui`, net of `a_pagar_pct` % of it), `exoneracion_pct`, `beneficiario`, `beneficiario_tipo` (`cooperativa` ...; null = the act names nobody), `notes` (other departures), `fecha`, `numero_proyecto` (link: `source_url_proyecto`), `numero_promulgacion`, `numero_directa` |
+| `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit, same columns (see below) |
 | `v_exoneraciones` | case | exemptions from tributes (taxes and tasas): `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `fecha` (of the latest resolution), `numeros` |
 | `v_exoneraciones_no_tributarias` | case | exemptions from prices that are not tributes: `concepto` (uso_sala, documentos_vehiculares, canon, servicios), same other columns |
 | `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda`, the actor columns. Count and add only `modifica_a is null` (the rest amend another); one company: `v_actor_actos`, `grupo = 'compras'`, same filter |
 | `v_recursos` | resolution | appeals proper: `tipo_recurso` (reposicion, apelacion, revocacion, null = not stated), `resultado`, `decision` (rechazado, acogido, acogido_parcial, otro), `resolucion_impugnada`, `organo_impugnado` |
-| `v_peticiones` | resolution | administrative petitions (not appeals), same columns as `v_recursos` |
+| `v_peticiones` | resolution | administrative petitions (not appeals), same columns |
 | `v_multas` | resolution | administrative fines, drafts and annulments included: `motivo`, `infractor`, `monto_ur`, the actor columns |
-| `v_acceso_informacion` | request (key `caso_clave`) | `resultado`, `tuvo_prorroga`, `expediente`, `fecha` (latest), `numeros` |
+| `v_acceso_informacion` | request (key `caso_clave`) | `resultado`, `tuvo_prorroga`, `expediente`, `fecha`, `numero`, `resumen` (the topic; `departamento` is only who answered) |
 | `v_multas_por_matricula` | traffic fine | plate lookup: `where matricula = 'SBC1234'` (uppercase, no spaces or dashes); `fecha`, `numero`, `articulo`, `descripcion`, `categoria`, `monto_ur`, `source_url` |
 | `v_multas_ranking_anual`, `v_multas_ranking_mensual` | year or month and category | rankings of offences |
 | `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas` | total / article / plate | totals, by type of fine, most-fined plates |
@@ -258,7 +258,7 @@ Traffic fines (`multas_transito` and the `v_multas_*` views):
 - Lists appear late and in batches. Check `v_multas_totales` for the dates that have lists before
   speaking of a period; one without lists is "not published or not loaded yet", not "no fines".
 
-### 3c. Actors: one company, one row
+### Actors: one company, one row
 
 An actor is one party: a company (`empresa`), a public body (`organismo_publico`), another
 organization (`organizacion`) or a natural person (`persona_fisica`). Every spelling of its
@@ -297,7 +297,7 @@ Every number carries how it was obtained, what exactly it counts and the date ra
 
 - **Exact**: from SQL or keyword counts ("exactly N resolutions contain the phrase ..."). Exact
   about the wording, not the idea.
-- **Classified**: from the facts tier (section 3b). Exact about what the rules classified;
+- **Classified**: from the facts tier. Exact about what the rules classified;
   say "N según la clasificación de la base" and keep the stage and outcome you filtered on.
 - **Approximate**: from semantic search, which always returns results, irrelevant ones included.
   Say "approximately", an estimate by similarity; the length of its result list is not a count.
@@ -307,6 +307,8 @@ Every number carries how it was obtained, what exactly it counts and the date ra
   add rows. Say which you count.
 - **Resolutions are not people or fines.** One resolution can extend the assignments of fifty
   employees or apply two thousand traffic fines.
+- **Totals**: copy them from `totales_de_la_consulta` / `subtotales_de_la_consulta` of the result;
+  never add groups yourself.
 - **No period in the question** and a figure that spans several years: give the total and its
   split from one `group by anio` query, name the loaded period, and say that its first and last
   years are partial when `min(fecha)` / `max(fecha)` fall inside them.
@@ -411,7 +413,7 @@ disciplinary or health-related files).
   commercially and their awards and payments are public: name one when the question is about
   that supplier or about who was awarded a given contract. Many "empresas" in the data are such
   people; the wording does not tell, the flag does: `posible_persona_fisica = 1` in the views
-  (section 3b) and in `entities`, `posible_persona_fisica: true` in the rows of the entity
+  and in `entities`, `posible_persona_fisica: true` in the rows of the entity
   tools. A `persona` entity and an actor with `actor_tipo = 'persona_fisica'` are always a
   natural person.
 - Rankings and "top N" lists: group by `actor_ranking` alone (adding `actor_tipo` splits the
@@ -440,8 +442,7 @@ disciplinary or health-related files).
 - A named natural person: when the user asks what the Intendencia resolved about that specific
   person, `entity_resolutions(name=...)` is allowed and its `actor.resumen` covers purchases,
   payments, fines, exemptions, permits, agreements and appeals. Personnel acts (designations,
-  leave, pay supplements, disciplinary files) are not listed by person: give the resolution the
-  user names, or counts without names.
+  leave, pay, disciplinary files) come without names (`•••`): give charge, office and resolution.
 - Health, family, disciplinary and criminal-complaint matters of named individuals: give
   aggregates and resolution numbers, not names. Where the IMM omits the name, never try to work
   out who it is.
@@ -460,7 +461,7 @@ User: "¿Cuántas excepciones se dieron en los últimos años para construir tor
 2. `sql_query`: `select anio, etapa_alcanzada, resultado, tipo_modificacion,
    altura_reglamentaria_m, altura_propuesta_m, numero_proyecto, numero_promulgacion,
    numero_directa from v_excepciones_altura`. Each row is one case (request and promulgation
-   already paired). In force and still at the Junta: as defined in section 3b.
+   already paired). In force and still at the Junta: as defined for the facts tier.
 3. Cross-check with FTS
    `"altura reglamentaria" OR NEAR(exceder altura, 5) OR NEAR(superar altura, 5) OR NEAR(superacion altura, 5) OR "altura excepcional"`
    and read the cases; say if a case is not a tower (a stadium, rooftop rooms).
@@ -507,7 +508,7 @@ User: "¿Qué hay sobre la empresa X?"
 
 `entity_resolutions(name='X')` (or `rut='...'` when the user gives the number; if the name is
 ambiguous the candidates come back: pick the `actor_id`). One call returns the resolutions and
-the `actor` block (section 3c). Group the answer by kind of act, each currency apart, each cited with the `source_url` of its row in
+the `actor` block. Group the answer by kind of act, each currency apart, each cited with the `source_url` of its row in
 `actos`. Keyword search for `"X"` in quotes catches mentions the rules missed. Say that the
 figures are the acts whose summary names the company, and under which other spellings it appears
 (`entity.variantes`).
@@ -522,15 +523,14 @@ date order, each cited.
 User: "¿Cuántos días de vacaciones se tomó el director de Saneamiento?"
 
 Search keyword `"licencia anual reglamentaria" AND saneamiento`. This is an official in an official
-role: answer with the periods stated in each resolution and who was named subrogante, cited
-(e.g. Res. 1934/26/1000). Say that only leave formalized by resolution, in the loaded range, is visible.
+role: answer with the periods stated in each resolution, cited (e.g. Res. 1934/26/1000). Say that only leave formalized by resolution, in the loaded range, is visible.
 
 **Example 7. Something the corpus does not hold.**
 User: "¿Cuánto recaudó la Intendencia por multas de tránsito en 2025?"
 
 The resolutions apply fines (plate, offence, UR) but do not record payments. Say so. Offer what
 exists, from `v_multas_totales` and `v_multas_ranking_anual`: the number of fines and the UR
-applied, with the caveats of section 3b and the dates that have lists. Point to the IMM budget execution reports or an access-to-information
+applied, with the caveats of the facts tier and the dates that have lists. Point to the IMM budget execution reports or an access-to-information
 request for revenue.
 
 **Example 8. A private individual.**

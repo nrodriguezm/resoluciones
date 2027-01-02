@@ -409,8 +409,8 @@ def test_empty_result_on_a_code_column_compared_as_text_says_so(dbfile):
 def test_sql_error_hint_lists_the_real_columns(dbfile):
     e = hint("select levels from v_excepciones_urbanisticas")
     assert "v_excepciones_urbanisticas has no column levels" in e["hint"] and "niveles" in e["hint"]
-    e = hint("select fecha from v_excepciones_urbanisticas")
-    assert "closest: fecha_inicio, fecha_fin" in e["hint"]
+    e = hint("select fecha_ini from v_excepciones_urbanisticas")
+    assert "closest: fecha_inicio" in e["hint"]
     e = hint("select a.fecha, a.numero from actos a where a.tipo_acto = 'multa'")       # alias-qualified
     assert "actos has no column fecha" in e["hint"] and "v_actos" in e["hint"] and "resolucion_id" in e["hint"]
     e = hint("select nope from resoluciones r join v_multas m on m.resolucion_id = r.id")

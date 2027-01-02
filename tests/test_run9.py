@@ -87,8 +87,8 @@ def test_both_parts_of_a_price_and_a_number_before_its_unit(conn):
     _insert(conn, [("4100/44", "2044-02-01", "2044-9999-98-000001", EXCEPCION, "RESUELVE: " + resuelve)])
     job.run_facts(conn)
     cursor = conn.execute("select * from v_excepciones_urbanisticas")
-    assert [c[0] for c in cursor.description][-2:] == ["precio_compensatorio_2_ui", "a_pagar_pct_2"]
-    assert tuple(cursor.fetchone())[-2:] == (1000000, 15)
+    assert [c[0] for c in cursor.description][-6:-4] == ["precio_compensatorio_2_ui", "a_pagar_pct_2"]
+    assert tuple(cursor.fetchone())[-6:-4] == (1000000, 15)
 
 
 # ------------------------------------------------------------------ a company whose awards do not print its RUT

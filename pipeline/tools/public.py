@@ -31,7 +31,7 @@ PERSONNEL_TIPOS = (
 # Marks a file as written by `reso publish`; the HTTP server opens nothing else. SANITIZER_VERSION goes up when the
 # masking improves, so that a server with the new rules does not serve a copy made with the old ones.
 APPLICATION_ID = 0x5245534F          # 'RESO'
-SANITIZER_VERSION = 4
+SANITIZER_VERSION = 5
 
 
 def serve_db_path() -> Path:

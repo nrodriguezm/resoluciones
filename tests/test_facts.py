@@ -346,7 +346,8 @@ def test_views_carry_the_id_and_link_of_the_resolution_to_cite(conn):
     # a height case links both of its resolutions: the latest one and the project that states the figures
     for view in ("v_excepciones_altura", "v_excepciones_urbanisticas"):
         case = conn.execute(f"select * from {view} where numero_proyecto = '4101/26'").fetchone()
-        assert case["source_url_proyecto"] == "https://example.invalid/f1" and case.keys()[-5:] == ["source_url_proyecto", "a_pagar_pct", "a_pagar_ui", "precio_compensatorio_2_ui", "a_pagar_pct_2"]
+        assert case["source_url_proyecto"] == "https://example.invalid/f1" and case.keys()[-9:] == [
+            "source_url_proyecto", "a_pagar_pct", "a_pagar_ui", "precio_compensatorio_2_ui", "a_pagar_pct_2", "numero", "fecha", "beneficiario", "beneficiario_tipo"]
         assert conn.execute(f"select count(*) from {view} where numero_proyecto is null "
                             "and source_url_proyecto is not null").fetchone()[0] == 0
 

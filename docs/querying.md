@@ -30,7 +30,7 @@ but only counts what was crawled: check the date range first.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `describe_schema` | `top_n` | tables, columns, row counts, date range, resolutions per year, departamento / tema values, entity tipos and roles, query-writing notes |
-| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`; one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
+| `sql_query` | `sql`, `params`, `max_rows` | `columns`, `rows`, `truncated`, `cells_truncated`, and for a whole grouped result `totales_de_la_consulta`, `subtotales_de_la_consulta`; one read-only statement, ~10 s, 200 rows, cells cut at 2000 chars |
 | `search_resoluciones` | `query`, `mode`, `departamento`, `tema`, `entity`, `date_from`, `date_to`, `limit` | ranked resolutions with snippet and `source_url` (a list, not a total) |
 | `count_resoluciones` | same filters, plus `match` (`all` / `any` / `raw`), `min_similarity`, `top_n` | `total`, `by_year`, `by_departamento`, `by_tema`, `sample`, and `meaning`: what exactly was counted |
 | `get_resolucion` | `numero_or_id`, `max_chars` | the full record: text, entities grouped by tipo, `source_url` |
@@ -229,6 +229,10 @@ uv run reso sql "select c.resolucion_id, round(1 - knn.distance, 3) as similitud
 
 ## What `sql_query` allows
 
+A grouped result that is complete carries its totals (`pipeline/tools/totals.py`): counts and sums are added from the rows, and a
+`count(distinct ...)` or an average is asked again without the groups, only after a query of less than 1 s. Amounts are totalled per
+`moneda`, or not at all when the query does not fix it. `totales_ms` is the time it took. No totals with `having`, `union`, or a `limit` that was reached.
+
 One statement, reading only. Enforced in layers, each sufficient for the main database:
 
 1. the file is opened `file:...?mode=ro` (a separate connection per call);
@@ -369,6 +373,14 @@ older rule version.
   the sum (`monto:suma_de_adjudicatarios`) and `n_adjudicatarios` in `v_adjudicaciones` how many. Parts that do not add up to the printed total, mixed
   currencies and consortia are left as one amount.
 - facts-v9. `v_expropiaciones.n_padrones` counts the parcels of the list. `get_resolucion` returns these facts in `hechos`, before the text.
+- facts-v10. `v_actos.cuenta_como_transferencia`: 1 when a transport-permit act transfers the permit, a formalised transfer included.
+- facts-v10. `conjunta` = 1: a reiteration of one expense of several companies. The part of each comes from the text, the RESULTANDO or the
+  detail table, when the parts read; then `v_actor_actos` has one row per company and `v_gasto_observado_motivos.partes` lists them. "Las sumas
+  de $ A y $ B" is the sum of them all (`monto:varias_sumas`).
+- facts-v10. A closure takes its `motivo` from the summary, and from the body only when the summary states none. A promulgation that names no project
+  (tacit approval) joins the only pending project of its kind with the same object. `v_excepciones_urbanisticas.beneficiario` names the
+  cooperative or organization a case is for, never a natural person.
+- `v_expropiaciones_padrones` has one row per case and parcel: parcels are `count(distinct padron)`.
 - `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
   operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
   an exemption ("con el tope de UI 30.000 anuales") is a condition, not an amount: `monto` stays null.
@@ -377,7 +389,7 @@ older rule version.
 - `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
   `anio = '2026'` both match.
 
-Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`,
+Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`, `v_expropiaciones_padrones`,
 `v_exoneraciones`, `v_exoneraciones_no_tributarias`, `v_adjudicaciones`, `v_recursos`, `v_peticiones`,
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
@@ -560,6 +572,9 @@ the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the
 - personnel acts are not listed by person: no `v_actor_actos_personal`, no links from those acts to their person in
   `acto_partes` or `resolucion_entities` (the signer stays), `beneficiario_entity_id` and `beneficiario_nombre` empty, and `entity_resolutions(incluir_personal=True)` answers without them, with a `note`. The acts themselves
   and their counts stay (`v_actos`, full text);
+- the texts of a personnel act (summary, full text, passages, snippets of its entities) do not name the persons: the ones the extractor
+  linked, whoever is called Sr., Sra., funcionario or funcionaria, and the names printed next to an identity number. The charge, the office and who signs stay;
+- the number of a municipal "cuenta corriente" (sanitation, taxes) is masked in the acts whose party is, or may be, a natural person;
 - C.I. numbers are masked in every text column, and the full-text and trigram indexes are built from that text;
 - the passages that changed get a new vector, computed from the masked text (cached in `.serve-vectors.db`);
 - bookkeeping tables, page hashes and `multas_transito.raw_line` are left out.
@@ -571,6 +586,10 @@ Since version 4 the copy also hides the supplier number ("PROVEEDOR Nº ...", "a
 SAP id) unless the texts show that it belongs to a company, passport numbers, and the register number ("padrón") of a vehicle next to its
 plate or in nine digits. The padrón of a parcel stays. `reso publish` refuses a copy where one of them is left, and reports
 `actos_con_proveedor_oculto` and `actos_con_padron_de_vehiculo_oculto`. Some companies without that evidence lose their number too.
+
+Since version 5 it hides the names in personnel acts and the municipal accounts of natural persons (the two rules above), and refuses a copy
+where one is left. The report has `actos_de_personal` and `actos_con_cuenta_oculta`. Limits: a name without Sr., Sra., a charge or a number next to
+it, that the extractor did not link, stays; and the charge alone can tell who somebody is.
 
 What masking cannot find stays: a number printed with no label, no check digit that matches, no dots, not in the
 entity index and not in the first cell of a table row; a plate printed without its letters and away from the word
