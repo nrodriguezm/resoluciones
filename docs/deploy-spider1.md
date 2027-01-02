@@ -1,7 +1,8 @@
 # Deploying to spider1: study
 
-Status (2026-12-31): **the retrieval worker is installed and running on spider1**; everything else
-in this document (MCP server, gateway, Telegram) is still a study and has not been executed.
+Status (2027-01-01): **the retrieval worker (`resoluciones-loop`) and the query server (`resoluciones-mcp`) are
+installed and running on spider1**, from `deploy/spider1/docker-compose.yml`. The OpenClaw gateway and Telegram, from
+"What is on spider1 today" on, are a study of 2026-12-31 that was not executed.
 
 ## Installed: retrieval worker
 
@@ -12,6 +13,8 @@ in this document (MCP server, gateway, Telegram) is still a study and has not be
 | Container | `resoluciones-loop`, image `resoluciones:local`, compose project `resoluciones` (`deploy/spider1/docker-compose.yml`), `restart: unless-stopped`, 8 CPUs |
 | What it does | `scripts/backfill.sh 2022 50`: months backwards to 2022 through every stage, then keeps current (schedule below) |
 | State files | `.crawl.lock`, `.backfill-heartbeat`, `.backfill-next-month`, `.blocked-until`, `.keep-last-recent`, `.keep-last-late`, `.keep-last-digest`, `.publish.lock`, all in the data directory |
+| Switch | `.embed-enabled` in the data directory: the loop runs `embed` and `classify` only if this (empty) file exists. Without it semantic search and topic labels stop at the last resolution embedded |
+| When a stage fails | the loop publishes nothing, advances no state file, and runs the local stages again every 15 minutes, without crawling (`logs/backfill.log`) |
 
 Also installed (2026-12-31): `resoluciones-mcp`, the query tools over MCP with a bearer token, C.I.
 masking and a result cap (`docs/querying.md`, and "The copy that the query server reads" below). It is published on spider1's loopback only
@@ -181,7 +184,10 @@ allowlist. Its `openclaw.json` has this shape:
 }
 ```
 
-## Target layout
+## Target layout (study, not executed)
+
+What runs today differs: both services are in the compose project `resoluciones`, and `reso-mcp` has a token, reads only
+the sanitized copy and is published on the host's loopback ("Installed" above).
 
 Everything for this project lives in the one compose project `openclaw-resoluciones`:
 
@@ -197,12 +203,12 @@ openclaw-resoluciones (compose project, one private network)
 ```
 
 - One image `resoluciones:local`, built from this repo (`python:3.12-slim` + `uv sync --frozen`),
-  used by both new services. The repo has no Dockerfile yet.
+  used by both new services (`Dockerfile`).
 - `reso-loop` mounts `~/resoluciones-data` read-write. `reso-mcp` mounts the same directory; it must
   also be writable at the filesystem level because SQLite WAL readers need the `-shm` file, but the
   tools open the database with `mode=ro` and `query_only`.
-- `reso-mcp` publishes **no host port**. The HTTP server has no authentication, so it must only be
-  reachable from the gateway over the compose network.
+- `reso-mcp` publishes **no host port**. It needs `RESO_MCP_TOKEN` also on the
+  compose network.
 - The web explorer (`reso web`) is optional: a third service bound to `127.0.0.1:8787`, reached with
   an SSH tunnel. It must not be published on the LAN as it is (it has no login, and `/consulta` and
   `/api/tool/*` can return ID-card numbers).
@@ -213,7 +219,7 @@ openclaw-resoluciones (compose project, one private network)
 2. **Copy the data**: `rsync -a ~/claw/resoluciones/data/ spider1:~/resoluciones-data/` (about 1 GB
    now, about 8 GB when the backfill is complete). Raw HTML is the source of truth; the database can
    also be rebuilt from it.
-3. **Clone the repo** on spider1 and add a `Dockerfile`; build `resoluciones:local`.
+3. **Clone the repo** on spider1 and build `resoluciones:local`.
 4. **Add `reso-mcp` and `reso-loop`** to `~/openclaw-resoluciones/docker-compose.yml`; `docker compose
    up -d reso-mcp reso-loop`. Check `reso stats` inside the container and the last lines of
    `~/resoluciones-data/logs/backfill.log`.

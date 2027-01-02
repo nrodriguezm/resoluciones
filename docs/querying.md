@@ -337,14 +337,28 @@ older rule version.
   `exoneracion_pct` is also 100 when the act exempts in words ("le corresponde la exoneración del pago de precio
   compensatorio", "le alcanza lo establecido en el Art. D.223.40.7 ... no le corresponde el pago"), as every act did
   before 2026; null where no price was due because nothing extra is built, and where the act also fixes a price.
+- facts-v8. `actor_rut` is the last or one of the last columns of every view that has a RUT. Filter a company by it: only some
+  acts print the RUT (17 % of the awards). `rut` in `v_adjudicaciones` and `v_multas`, and `beneficiario_rut` in the two
+  exemption views, is the printed number, else the one of the actor; `v_actos.beneficiario_rut` is always what the act
+  prints. They can differ: an act that prints the RUT of a consortium member, or a misprint.
+  `v_recursos` and `v_peticiones` have no RUT: join `v_actos` on `resolucion_id`.
+- facts-v8. In `v_multas`, `monto_ur` is the total of the act and `n_multas` how many fines it adds (applied, or asked to the Junta) ("tres multas de UR 20" =
+  60, 3). `n_multas` is null when the act applies none or does not say how many. Two acts keep one amount, read their text:
+  82/24/4000 applies two fines of different amounts (the view has the first) and 249/26/1500 fines several drivers without saying how many.
+- facts-v8. `v_multas.reaplica = 1`: the act annuls or changes one fine and applies another, often the same one moved from a
+  vehicle to its owner. Its `resultado` is `deja_sin_efecto` or `modifica`, so it is not among the applied fines; 50 acts and
+  714 UR on 2027-01-01. Count them apart: adding them would count twice the ones whose first fine is loaded.
+- facts-v8. "No autorizado" as an adjective ("transporte no autorizado") no longer makes an act a refusal, and a delegation
+  of the power to fine is not a fine.
 - facts-v7. `precio_compensatorio` is an appraisal ("... debiendo los solicitantes realizar el pago correspondiente del 10% de la
   suma indicada, equivalente a U.I. ..."). `acto_urbanismo.a_pagar_pct` and `a_pagar_ui` have the percentage and the amount as
   printed; when an act orders two (mayor aprovechamiento at 10 %, retorno de valorización at 15 %) the percentage is that of
   `precio_compensatorio` and the amount adds both. In `v_excepciones_urbanisticas`, `a_pagar_ui` is already less `exoneracion_pct`,
   which now also reads "una reducción del precio compensatorio del 50%". Null when the act states no percentage.
+  facts-v8 adds the second appraisal and percentage (`precio_compensatorio_2_ui`, `a_pagar_pct_2`) and reads "2.873.200 UI", the number first.
   The outcome of a fine that its summary does not settle ("Aplicar al permiso ..., una multa de 35 UR", "Aplicar tres multas") is
   read in the operative part (`res:cuerpo:...`): before, some 70 applied fines were `autoriza` or `otros`. `monto` of "tres multas de
-  UR 50 cada una" is still the amount of one.
+  UR 50 cada una" was the amount of one until facts-v8.
 - `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
   operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
   an exemption ("con el tope de UI 30.000 anuales") is a condition, not an amount: `monto` stays null.
@@ -358,7 +372,7 @@ Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excep
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,
 `v_multas_ranking_mensual`, `v_multas_totales`, `v_multas_por_tipo`, `v_multas_top_matriculas`.
-Actors: `v_actor_actos`, `v_actor_actos_personal`, `v_actor_resumen`, `v_actor_resumen_anual` (below).
+Actors: `v_actor_actos`, `v_actor_actos_personal` (not in the sanitized copy), `v_actor_resumen`, `v_actor_resumen_anual` (below).
 
 `v_actos`, `v_adjudicaciones`, `v_multas`, `v_recursos`, `v_peticiones`, `v_exoneraciones` and
 `v_exoneraciones_no_tributarias` carry `posible_persona_fisica` (1 = the beneficiary, supplier,
@@ -430,15 +444,15 @@ beneficiary of the act, else the RUT the act states, else the only organization 
 | View | One row per | Columns |
 |---|---|---|
 | `v_actor_actos` | actor and act | `actor_id`, `actor_nombre`, `actor_tipo`, `actor_rut`, `posible_persona_fisica`, `actor_ranking`, `rol`, `principal`, `grupo`, `tipo_acto`, `subtipo`, `resultado`, `etapa`, `monto`, `moneda`, `fecha`, `anio`, `numero`, `resumen`, `caso_clave`, `fuente`, `resolucion_id`, `source_url`, `tema_norm`, `departamento_norm`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`, `licitacion` |
-| `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive |
+| `v_actor_actos_personal` | actor and personnel act | same columns, `grupo = 'personal'`; kept apart because it is sensitive, and not in the sanitized copy |
 | `v_actor_resumen` | actor, `grupo`, `rol`, `moneda` | `n_actos`, `n_con_monto`, `total`, `primera_fecha`, `ultima_fecha`, `actor_rut_fuente`, `actor_rut_estado`, `actor_rut_nombre`, `n_sanciones_aplicadas`, `total_sanciones_aplicadas` (only the acts that impose a sanction: `n_actos` also counts the drafts sent to the Junta). The fines of a company are those, never `n_actos` or `total` |
 | `v_actor_resumen_anual` | the same and `anio` | the same |
 
 `v_actos`, `v_adjudicaciones` and `v_multas` carry `actor_id`, `actor_nombre`, `actor_tipo`,
 `actor_ranking` (`actor_ranking` = the canonical name, or `(personas físicas)` for every natural
-person); `v_actos` ends with `actor_rut`. In every view `actor_rut` and `actor_rut_fuente` are null for a possible
+person) and `actor_rut`. In every view `actor_rut` and `actor_rut_fuente` are null for a possible
 natural person (`posible_persona_fisica = 1`): filter those by `actor_id`. `entity_resolutions(rut = ...)` finds them in the
-full database, and in the published copy only if their RUT was not masked. Amounts are per `moneda` and are never added across currencies.
+full database, not in the published copy. Amounts are per `moneda` and are never added across currencies.
 
 ```bash
 uv run reso tool entity_resolutions '{"rut": "216605180015", "limit": 5}'
@@ -526,20 +540,26 @@ the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the
 
 - C.I. entities keep their id, so joins and counts do not change, but `valor_norm` is an opaque token
   (`CI:` and 16 letters, a keyed hash, the same in every build) and `nombre` is `C.I. •••`;
-- the RUT of a natural person (a sole proprietor) is masked in the texts, and null in `actores.rut` and
-  `beneficiario_rut`. Which ones: `publish.ruts_de_personas`. It needs proof on both sides: nothing says the RUT is of a
-  company (a party that is not flagged, the supplier register, a company form printed before it) and something says it is of a person (the
-  name, a C.I., "Sr.", "unipersonal"). A flagged party without that proof keeps its RUT in the texts, and
-  `actor_rut` is null for it all the same;
+- `actores.rut` (with its `rut_*` columns) and `actos.beneficiario_rut` are null for every party flagged
+  `posible_persona_fisica`. In the texts the RUT of a flagged party is masked too, unless something says it is of a
+  company: a party that is not flagged has it, the supplier register lists it, or most texts print a company form or
+  organization word right before it (`publish.ruts_de_personas`). So is one that no named party has, printed after a C.I. or "Sr.". A few companies with a person-like name lose their RUT this way;
+- plates are only in the fine lists, which name nobody: `multas_transito`, the `v_multas_*` views and the texts of the
+  lists. Every other text has them masked, and there are no `matricula` entities, because their links would join a plate to
+  the persons of the same resolution. A plate is looked up in `v_multas_por_matricula`, not with `find_entities`;
+- personnel acts are not listed by person: no `v_actor_actos_personal`, no links from those acts to their person in
+  `acto_partes` or `resolucion_entities` (the signer stays), `beneficiario_entity_id` and `beneficiario_nombre` empty, and `entity_resolutions(incluir_personal=True)` answers without them, with a `note`. The acts themselves
+  and their counts stay (`v_actos`, full text);
 - C.I. numbers are masked in every text column, and the full-text and trigram indexes are built from that text;
 - the passages that changed get a new vector, computed from the masked text (cached in `.serve-vectors.db`);
-- bookkeeping tables, page hashes and `multas_transito.raw_line` are left out. Plates stay.
+- bookkeeping tables, page hashes and `multas_transito.raw_line` are left out.
 
 The shell, stdio and the web explorer keep using the full database. The server refuses a file that is not such a copy,
 or one made with older masking rules (`SANITIZER_VERSION`): every tool then answers `no_database` until the next `reso publish`.
 
-What masking cannot find stays: a number printed with no label, no check digit that matches, no dots and not
-in the entity index. And `source_url` leads to the public page, which shows everything.
+What masking cannot find stays: a number printed with no label, no check digit that matches, no dots, not in the
+entity index and not in the first cell of a table row; a plate printed without its letters and away from the word
+"matrícula"; the register number ("padrón") of a vehicle. And `source_url` leads to the public page, which shows everything.
 
 | Setting | Effect |
 |---|---|

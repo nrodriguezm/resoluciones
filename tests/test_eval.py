@@ -235,7 +235,7 @@ def test_case_file_errors(dbfile, tmp_path, capsys):
 
 def test_the_shipped_catalog_cases_are_well_formed():
     cases = ev.load_cases()
-    assert len(cases) == 29 and {case["entry"] for case in cases} == set(range(1, 29))
+    assert len(cases) == 30 and {case["entry"] for case in cases} == set(range(1, 29))
     for case in cases:
         assert case["recipe"]["tool"] in core.TOOLS_BY_NAME and case["question"].endswith(("?", "."))
         text = json.dumps(case, ensure_ascii=False)

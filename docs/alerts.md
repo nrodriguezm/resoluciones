@@ -121,7 +121,7 @@ uv run reso eval --only 01,22,21b-matricula     # ask the chat engine and grade
 uv run reso eval --limit 5 --engine claude-cli
 ```
 
-`docs/catalog/cases.json` has one case per catalog entry (29: entry 21 has two). A case holds
+`docs/catalog/cases.json` has one case per catalog entry (30: entries 10 and 21 have two). A case holds
 the question, the authoritative recipe (a tool call, updated to the facts tier), and what a
 correct answer must contain. The ground truth is whatever the recipe returns when the eval
 runs, never a number stored in the file.

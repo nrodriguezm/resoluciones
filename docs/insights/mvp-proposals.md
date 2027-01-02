@@ -1,5 +1,9 @@
 # MVP proposals, ranked by value over effort
 
+> **Snapshot of 2026-12-31**, written with 1,264 resolutions loaded, kept as the record of that analysis. Several gaps
+> described here are fixed since then (the backfill that reported empty months, kinds of act, the plate parser, amounts
+> and roles) and the figures are not current: query the database, and see `docs/querying.md` and issue #37 for the state.
+
 Based on `findings.md` (December 2026, 2026-12-01 to 2026-12-30, 1,041 resolutions, complete; plus
 the November index and the single day 2026-08-06). Finding numbers in brackets refer to that file.
 `docs/catalog/use-cases.md` already lists twelve use cases; this file ranks what to build first, given

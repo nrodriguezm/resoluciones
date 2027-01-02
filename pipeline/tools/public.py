@@ -20,11 +20,18 @@ PRIVATE_TABLES = (
     "cls_gold", "cls_llm_labels", "cls_clusters", "watches", "watch_hits", "eval_runs",
 )
 VIEW_PREFIX = "v_"
+# About the staff as persons (designations, leave, disciplinary files): no remote caller reads them by person. The view is
+# not created in the copy, and the links between these acts and their person are left out of acto_partes.
+PRIVATE_VIEWS = ("v_actor_actos_personal",)
+PERSONNEL_TIPOS = (
+    "designacion", "asignacion_tareas", "contratacion", "compensacion", "horas_extras", "extension_horaria", "licencia",
+    "traslado", "renuncia_baja", "personal_otros", "sumario", "llamado_concurso",
+)
 
 # Marks a file as written by `reso publish`; the HTTP server opens nothing else. SANITIZER_VERSION goes up when the
 # masking improves, so that a server with the new rules does not serve a copy made with the old ones.
 APPLICATION_ID = 0x5245534F          # 'RESO'
-SANITIZER_VERSION = 2
+SANITIZER_VERSION = 3
 
 
 def serve_db_path() -> Path:

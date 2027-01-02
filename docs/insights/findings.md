@@ -1,5 +1,9 @@
 # Findings: what the corpus says (December 2026)
 
+> **Snapshot of 2026-12-31**, written with 1,264 resolutions loaded, kept as the record of that analysis. Several gaps
+> described here are fixed since then (the backfill that reported empty months, kinds of act, the plate parser, amounts
+> and roles) and the figures are not current: query the database, and see `docs/querying.md` and issue #37 for the state.
+
 ## Coverage (read this first)
 
 - Checked with `uv run reso stats` at the start and at the end of the analysis (2026-12-31): both times

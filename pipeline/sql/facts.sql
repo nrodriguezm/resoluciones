@@ -46,6 +46,10 @@ create table if not exists actos (
   duplicado_de    integer                 -- null, or the resolucion_id of the copy that counts: the source publishes some
                                           -- resolutions twice (same numero, date, summary and text under another document id).
                                           -- The lowest id counts. Every view leaves the other copies out (facts.link)
+  , n_multas      integer                 -- multa: fines the act applies or asks the Junta for ('nueve multas'), monto is their sum,
+                                          -- null when it applies none or says 'multas' without how many
+  , reaplica      integer                 -- multa: 1 = annuls or amends a fine and applies one in the same act, often the
+                                          -- same fine moved from a vehicle to its owner. resultado is the annulment
 );
 create index if not exists actos_tipo on actos(tipo_acto, etapa, resultado);
 create index if not exists actos_caso on actos(caso_clave);
@@ -81,6 +85,8 @@ create table if not exists acto_urbanismo (
                                     -- the decree allows against payment, no departure declared)
   a_pagar_pct            real,      -- % of precio_compensatorio that the act orders to pay (10 or 15 in most)
   a_pagar_ui             real       -- UI to pay as printed, before exoneracion_pct; two concepts (10 % and 15 %) added
+  , precio_compensatorio_2 real     -- UI: the appraisal of the second concept (retorno de valorización), when there are two
+  , a_pagar_pct_2        real       -- % of it that the act orders to pay
 );
 
 -- Expropriations (tipo_acto = 'expropiacion'). Read them per case through v_expropiaciones.
@@ -175,6 +181,10 @@ create unique index if not exists acto_partes_principal on acto_partes(resolucio
 --  * actor_id, actor_nombre, actor_tipo, actor_ranking (appended to v_actos, v_adjudicaciones, v_multas): the party of
 --    the act as ONE actor whatever the spelling (tables actores / acto_partes). actor_ranking is the actor's name, or
 --    '(personas físicas)' for every natural person: rankings group on it. Null when the act has no linked party.
+--  * actor_rut = the RUT of that actor, null for a possible natural person: the column to filter on. Most acts print a
+--    supplier number or only the name. `rut` (v_adjudicaciones, v_multas) and `beneficiario_rut` (v_exoneraciones,
+--    v_exoneraciones_no_tributarias) are the RUT the act prints, else the actor's. Only v_actos.beneficiario_rut is
+--    strictly what the act prints.
 --  * anio is an INTEGER (cast of the year of fecha): anio = 2026 and anio = '2026' both match.
 
 create view if not exists v_actos as
@@ -208,7 +218,7 @@ create view if not exists v_gasto_observado_motivos as
 select m.motivo, a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio,
        a.organo_emisor, o.nombre as organo_nombre, a.motivo as motivos, a.monto, a.moneda,
        ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
-       r.resumen, r.source_url, r.tema_norm, r.departamento_norm
+       r.resumen, r.source_url, r.tema_norm, r.departamento_norm, case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
 from acto_motivos m
 join actos a on a.resolucion_id = m.resolucion_id
 join resoluciones r on r.id = a.resolucion_id
@@ -345,7 +355,7 @@ with d as (
          r.numero, r.fecha, r.resumen, r.source_url,
          u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
          u.supera_altura, u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
-         u.a_pagar_pct, u.a_pagar_ui,
+         u.a_pagar_pct, u.a_pagar_ui, u.precio_compensatorio_2, u.a_pagar_pct_2,
          max(case when a.etapa = 'promulgacion' then r.fecha end) over (partition by a.caso_clave) as f_prom
   from actos a
   join resoluciones r on r.id = a.resolucion_id
@@ -398,7 +408,9 @@ select caso_clave,
        -- precio_compensatorio_ui is an appraisal. What is paid: a percentage of it (and of a second concept when the act
        -- has two), less the exemption. Null when the act does not say the percentage.
        max(a_pagar_pct) as a_pagar_pct,
-       round(max(a_pagar_ui) * (1 - coalesce(max(exoneracion_pct), 0) / 100), 2) as a_pagar_ui
+       round(max(a_pagar_ui) * (1 - coalesce(max(exoneracion_pct), 0) / 100), 2) as a_pagar_ui,
+       -- the second concept, already added in a_pagar_ui
+       max(precio_compensatorio_2) as precio_compensatorio_2_ui, max(a_pagar_pct_2) as a_pagar_pct_2
 from x
 group by caso_clave;
 
@@ -424,9 +436,13 @@ create view if not exists v_exoneraciones as
 with x as (
   select a.*, r.numero, r.fecha, r.resumen, r.source_url,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
-         case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as persona_fisica
+         case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as persona_fisica,
+         case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
   from actos a join resoluciones r on r.id = a.resolucion_id
   left join entities be on be.id = a.beneficiario_entity_id
+  left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+  left join actor_entities ae on ae.entity_id = ap.entity_id
+  left join actores ac on ac.actor_id = ae.actor_id
   where a.tipo_acto = 'exoneracion'
     and (a.subtipo is null or a.subtipo not in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa'))
     and a.duplicado_de is null
@@ -442,7 +458,7 @@ select caso_clave,
        max(case when rn_last = 1 then resultado end) as resultado,
        max(case when rn_last = 1 then subtipo end) as tributo,
        max(beneficiario_nombre) as beneficiario,
-       max(beneficiario_rut) as beneficiario_rut,
+       coalesce(max(beneficiario_rut), max(actor_rut)) as beneficiario_rut,
        max(monto) as monto_estimado,      -- "dejará de percibir la suma aproximada de", when the summary states it
        max(case when monto is not null then moneda end) as moneda,
        max(decreto_numero) as decreto_numero,
@@ -452,7 +468,7 @@ select caso_clave,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
-       max(persona_fisica) as posible_persona_fisica
+       max(persona_fisica) as posible_persona_fisica, max(actor_rut) as actor_rut
 from x
 group by caso_clave;
 
@@ -464,9 +480,13 @@ create view if not exists v_exoneraciones_no_tributarias as
 with x as (
   select a.*, r.numero, r.fecha, r.resumen, r.source_url,
          row_number() over (partition by a.caso_clave order by r.fecha desc, r.id desc) as rn_last,
-         case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as persona_fisica
+         case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as persona_fisica,
+         case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
   from actos a join resoluciones r on r.id = a.resolucion_id
   left join entities be on be.id = a.beneficiario_entity_id
+  left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
+  left join actor_entities ae on ae.entity_id = ap.entity_id
+  left join actores ac on ac.actor_id = ae.actor_id
   where a.tipo_acto = 'exoneracion'
     and a.subtipo in ('uso_sala', 'documentos_vehiculares', 'canon', 'servicios', 'precio_compensatorio', 'multa')
     and a.duplicado_de is null
@@ -482,7 +502,7 @@ select caso_clave,
        max(case when rn_last = 1 then resultado end) as resultado,
        max(case when rn_last = 1 then subtipo end) as concepto,
        max(beneficiario_nombre) as beneficiario,
-       max(beneficiario_rut) as beneficiario_rut,
+       coalesce(max(beneficiario_rut), max(actor_rut)) as beneficiario_rut,
        max(monto) as monto_estimado,
        max(case when monto is not null then moneda end) as moneda,
        max(decreto_numero) as decreto_numero,
@@ -492,18 +512,20 @@ select caso_clave,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
-       max(persona_fisica) as posible_persona_fisica
+       max(persona_fisica) as posible_persona_fisica, max(actor_rut) as actor_rut
 from x
 group by caso_clave;
 
 -- Awards and their extensions, one row per resolution.
 create view if not exists v_adjudicaciones as
 select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.organo_emisor, a.subtipo as procedimiento,
-       a.resultado, a.beneficiario_nombre as empresa, a.beneficiario_rut as rut, a.beneficiario_entity_id,
+       a.resultado, a.beneficiario_nombre as empresa,
+       coalesce(a.beneficiario_rut, case when ac.posible_persona_fisica = 0 then ac.rut end) as rut, a.beneficiario_entity_id,
        a.licitacion, a.monto, a.moneda, a.resolucion_origen, a.caso_clave, a.confianza, r.resumen,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
        case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
-       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
+       case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
@@ -555,14 +577,19 @@ from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'recurso' and a.subtipo = 'peticion' and a.duplicado_de is null;
 
--- Administrative fines (not traffic), one row per resolution.
+-- Administrative fines (not traffic), one row per resolution. n_multas = how many fines the act applies, monto_ur their
+-- sum. reaplica = 1: the act annuls or amends a fine and applies one, often the same one moved from a vehicle to its owner.
+-- It keeps the resultado of the annulment, so resultado = 'sanciona' leaves it out.
 create view if not exists v_multas as
 select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.organo_emisor, a.etapa, a.resultado,
-       a.subtipo as motivo, a.beneficiario_nombre as infractor, a.beneficiario_rut as rut,
+       a.subtipo as motivo, a.beneficiario_nombre as infractor,
+       coalesce(a.beneficiario_rut, case when ac.posible_persona_fisica = 0 then ac.rut end) as rut,
        a.monto as monto_ur, a.moneda, a.decreto_numero, a.caso_clave, r.resumen,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
        case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
-       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking
+       ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
+       case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut,
+       a.n_multas, a.reaplica
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1

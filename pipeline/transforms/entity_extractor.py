@@ -432,7 +432,7 @@ _PERSON_CUE_RE = re.compile(
 _PERSON_TITLE_RE = re.compile(rf"(?<![\w.])(?P<title>{_TITLE}|{_TITLE_WORD})[ ]*{_TITLE_EXTRA}(?P<name>{_NAME})")
 _NAME_BEFORE_RE = re.compile(rf"(?P<name>{_NAME})[ ]*,?[ ]*(?:titular[ ]de[ ]la[ ]+)?$")
 _TABLE_ROW_RE = re.compile(
-    rf"(?:^|\|[ ])(?P<ci>\d\.\d{{3}}\.\d{{3}}|\d{{7,8}})(?:-\d)?[ ]\|[ ](?P<name>{_UC}(?:[ ]+{_UC}){{0,5}})"
+    rf"(?:^|\|[ ])(?P<ci>\d\.\d{{3}}\.\d{{3}}|\d{{6,8}})(?:[ -]\d)?[ ]\|[ ](?P<name>{_UC}(?:[ ]+{_UC}){{0,5}})"
     rf"(?:[ ]\|[ ](?P<name2>{_UC}(?:[ ]+{_UC}){{0,2}})(?=[ ]\|[ ]\d|$))?(?=[ ]\||$)",
     re.M,
 )

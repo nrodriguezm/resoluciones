@@ -405,6 +405,14 @@ def test_keep_current_checks_once_and_logs_what_was_late(loop):
     assert sum(c.startswith("digest") for c in loop.lines("calls")) == 1                  # once a day
 
 
+def test_a_failed_stage_publishes_nothing_and_advances_nothing(loop):
+    (loop.data / ".backfill-next-month").write_text(month_back(2) + "\n")
+    loop.run(THIS_YEAR - 1, RESO_NOW="2027-01-02 10:00", FAKE_FAILS="facts", STOP_AFTER="4")      # naps are cut in 5 minutes
+    calls = [c.split()[0] for c in loop.lines("calls")]
+    assert calls == ["crawl", "parse", "entities", "aliases", "facts", "parse", "entities", "aliases", "facts"]   # never crawled again
+    assert loop.read(".backfill-next-month") == month_back(2) and "nothing published" in loop.log
+
+
 def test_failed_digest_is_tried_again_with_the_next_check(loop):
     at_floor(loop)
     loop.run(THIS_YEAR - 1, RESO_NOW="2027-01-04 10:00", FAKE_FAILS="digest")

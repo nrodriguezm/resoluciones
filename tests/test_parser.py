@@ -228,6 +228,18 @@ def test_job_insert_skip_update_and_fts(env, capsys):
     assert (m["parsed"], m["updated"]) == (0, 2)
     assert conn.execute("select id from resoluciones where unid = ?", ("a" * 32,)).fetchone()[0] == id_a
 
+    # the same page read differently: facts and label are marked stale, the act keeps its row
+    conn.execute("create table if not exists cls_labels (resolucion_id integer, x text)")
+    for rid in (id_a, id_a + 1):
+        conn.execute("insert into actos (resolucion_id, organo_emisor, tipo_acto, etapa, resultado, caso_clave, confianza, reglas, extractor) "
+                     "values (?, 'INTENDENTE', 'otros', 'directa', 'otros', 'x', 'alta', '', 'facts-v0')", (rid,))
+        conn.execute("insert into cls_labels (resolucion_id) values (?)", (rid,))
+    conn.execute("update resoluciones set texto = 'leído mal' where id = ?", (id_a,))
+    conn.commit()
+    _run(reparse=True)
+    assert dict(conn.execute("select resolucion_id, extractor from actos")) == {id_a: "facts-v0?", id_a + 1: "facts-v0"}
+    assert [row[0] for row in conn.execute("select resolucion_id from cls_labels")] == [id_a + 1]
+
     # --limit
     _run(reparse=True, limit=1)
     assert _last_metrics(conn)["updated"] == 1

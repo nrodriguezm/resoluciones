@@ -134,7 +134,7 @@ def connect_ro(db_path=None) -> sqlite3.Connection:
                 raise ToolError("no_database", "the database is not available now", "tell the user to try again later")
             conn.allowed = frozenset({*public.PUBLIC_TABLES, *public.PUBLIC_VIRTUAL, *(
                 row[0].lower() for row in conn.execute("select name from sqlite_master where type = 'view'")
-                if row[0].startswith(public.VIEW_PREFIX))})
+                if row[0].startswith(public.VIEW_PREFIX))} - {*public.PRIVATE_VIEWS})
             _limit_resources(conn)
             _set_deadline(conn, PUBLIC_TIMEOUT_SECONDS)
     except BaseException:
@@ -565,6 +565,9 @@ def _column_hint(conn, sql: str, column: str) -> str | None:
         if name == "actos" and bare in _RESOLUCION_ONLY:
             part += ("; actos has no numero / fecha / resumen / source_url: select from v_actos, or "
                      "join resoluciones r on r.id = actos.resolucion_id")
+        if name == "multas_transito" and bare in _LISTA_ONLY:
+            part += ("; it has no date: the one of each fine is in v_multas_por_matricula (fecha_resolucion), the "
+                     "totals and the dates that have lists in v_multas_totales")
         parts.append(part + f". Its columns: {', '.join(columns)}")
     return ". ".join(parts) if parts else None
 
@@ -573,6 +576,9 @@ _RESOLUCION_ONLY = frozenset(
     "numero fecha anio resumen source_url texto expediente departamento tema departamento_norm "
     "tema_norm firmante".split()
 )
+
+
+_LISTA_ONLY = frozenset("fecha fecha_resolucion anio anio_resolucion mes mes_resolucion numero source_url".split())
 
 
 def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | None = None,
@@ -1015,18 +1021,18 @@ _VIEW_NOTES = {
     "v_casos": f"{_PER_CASE}. Dates: fecha_inicio / fecha_fin (no fecha).",
     "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project.",
     "v_expropiaciones": "Expropriations, one row per case. tramite = designacion | modificacion | indemnizacion | desafectacion; padrones, destino. Still at the Junta: tramite = 'designacion' and etapa_alcanzada = 'proyecto_decreto'.",
-    "v_excepciones_urbanisticas": f"Building-parameter departures. {_PER_CASE}. No numero / fecha: use numero_proyecto / numero_promulgacion / numero_directa and fecha_inicio / fecha_fin. Levels = niveles. precio_compensatorio_ui is an appraisal: what is paid is a_pagar_pct % of it, a_pagar_ui (less exoneracion_pct; a second concept included).",
+    "v_excepciones_urbanisticas": f"Building-parameter departures. {_PER_CASE}. No numero / fecha: use numero_proyecto / numero_promulgacion / numero_directa and fecha_inicio / fecha_fin. Levels = niveles. precio_compensatorio_ui is an appraisal: what is paid is a_pagar_pct % of it, a_pagar_ui (less exoneracion_pct; a second concept included: its appraisal and share are precio_compensatorio_2_ui, a_pagar_pct_2).",
     "v_excepciones_altura": "The rows of v_excepciones_urbanisticas with supera_altura = 1 (same columns); split by regimen_altura.",
     "v_exoneraciones": f"Exemptions from taxes and tasas. {_PER_CASE}. fecha = date of the latest resolution. No numero: numeros / numero_ultimo.",
     "v_exoneraciones_no_tributarias": "Exemptions from charges that are not tributes (concepto); same columns as v_exoneraciones.",
-    "v_adjudicaciones": f"Awards. {_PER_RES}.",
+    "v_adjudicaciones": f"Awards. {_PER_RES}. Filter a company by actor_rut: most awards do not print the RUT (rut = the printed one, else the actor's).",
     "v_recursos": f"Appeals proper. {_PER_RES}; decision = rechazado | acogido | acogido_parcial | otro.",
     "v_peticiones": f"Administrative petitions (not appeals). {_PER_RES}; same columns as v_recursos.",
-    "v_multas": f"Administrative fines (not traffic). {_PER_RES}.",
+    "v_multas": f"Administrative fines (not traffic). {_PER_RES}. monto_ur is the total of the act (n_multas fines; null = none applied, or not stated). reaplica = 1: the act annuls or changes one fine and applies another, and is not counted as applied.",
     "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero_ultimo, source_url = its latest resolution.",
     "v_multas_por_matricula": "One row per traffic fine; fecha = fecha_resolucion, the only date. Filter matricula = 'ABC1234'.",
     "v_actor_actos": "One row per (actor, act): everything decided about a company, body, organization or person under any spelling. Filter actor_id (from find_entities) or actor_rut = '216605180015' (null for natural persons, in every view). Fines applied: tipo_acto = 'multa' and resultado = 'sanciona'. grupo = compras | pagos | gasto_observado | sanciones | exoneraciones | convenios | permisos | recursos | judicial | otros; rol = its capacity; monto in moneda. No personnel acts, no traffic fines.",
-    "v_actor_actos_personal": "Personnel acts of a person (designations, leave, disciplinary files...), same columns as v_actor_actos with grupo = 'personal'. Sensitive: only for a question about the personnel acts of one named person, or aggregates without names.",
+    "v_actor_actos_personal": "Personnel acts of a person, same columns as v_actor_actos with grupo = 'personal'. Sensitive, and not in the public copy.",
     "v_actor_resumen": "One row per actor, grupo, rol and moneda: n_actos, n_con_monto, total (in that moneda; null moneda = acts without amount), primera_fecha, ultima_fecha. For rankings group by actor_ranking within one grupo and one moneda. Fines: n_sanciones_aplicadas, total_sanciones_aplicadas with moneda = 'UR' (n_actos and total include drafts sent to the Junta).",
     "v_actor_resumen_anual": "v_actor_resumen per year (anio).",
 }
@@ -1037,18 +1043,18 @@ _QUERY_NOTES = [
     "Keyword search in SQL: select r.id, r.numero, r.fecha, snippet(resoluciones_fts, 3, '[', ']', ' … ', 24) from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match ? order by bm25(resoluciones_fts) limit 20. Never use LIKE over texto when MATCH can do it.",
     "FTS5 MATCH syntax: tokenizer unicode61 remove_diacritics, so case and accents do not matter ('exoneracion' finds 'Exoneración'). Words separated by spaces are AND-ed; OR and NOT must be uppercase; \"exact phrase\" in double quotes; prefix with * (exonera* finds exonerar, exoneración; there is no stemming, so use prefixes for plurals/conjugations); NEAR(altura excepcion, 15) for proximity; restrict to a column with resumen: term or {resumen tema}: term. Tokens with punctuation (925/26, 2026-0513-98-000166) must go inside double quotes.",
     "Counting by keyword: select count(*) from resoluciones_fts where resoluciones_fts match ?. With filters join resoluciones on rowid = id.",
-    "MATCH rule 1: always write `resoluciones_fts match`, never an alias, a column or `resoluciones` (`f match`, `r.texto match` fail). OK: select count(*) from resoluciones_fts where resoluciones_fts match 'multa'.",
+    "MATCH rule 1: always write `resoluciones_fts match`, never an alias, a column or `resoluciones` (`f match`, `r.texto match` fail).",
     "MATCH rule 2: MATCH only in the WHERE of a query selecting FROM resoluciones_fts, never in the SELECT list or a CASE. For several conditions use one subquery per condition: select sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'multa')) as multa, sum(r.id in (select rowid from resoluciones_fts where resoluciones_fts match 'clausura')) as clausura from resoluciones r where r.fecha >= '2026-01-01'.",
-    "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen. OK: select r.numero, r.fecha, r.resumen, r.source_url from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match '\"reiterar el gasto\"' limit 5.",
+    "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen.",
     "Joins: join on resolucion_id = resoluciones.id, never on numero (not unique; views count exact copies once). Every per-resolution view carries resolucion_id; per-case views carry resolucion_id_ultimo.",
     "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. One person or company can be several entities: group on actor_id (actor_entities), or use the entity tools, which do it.",
     "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in v_actos, v_adjudicaciones, v_multas, v_recursos, v_peticiones, v_exoneraciones, v_exoneraciones_no_tributarias, the v_actor_* views, entities, actores and the entity tools' rows. In a ranking or top-N list never name them: group by actor_ranking, which is the actor's canonical name for companies and bodies and the single label '(personas físicas)' for every individual; a ranking of companies leaves them out (posible_persona_fisica = 0). Name such a person only when the user asked about that specific person or supplier.",
-    "Actors and rankings: one company appears under several spellings (Difer SRL, DIFER S.R.L.), so NEVER group on beneficiario_nombre / empresa / infractor: group on actor_ranking (or actor_id). v_actos, v_adjudicaciones and v_multas end with actor_id, actor_nombre, actor_tipo, actor_ranking. Most reiterated suppliers: select actor_ranking as quien, count(distinct actor_id) as actores, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20. With amounts, one currency at a time: select actor_ranking, sum(n_actos) as n, sum(total) as total from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by 1 order by total desc limit 20. Everything about one company or RUT: entity_resolutions(rut = ...) or select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'. actor_id null = not linked, never 'no company': say how many were left out.",
-    "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender). Tipos starting with '_' are reserved for internal use (none exist now).",
+    "Actors and rankings: one company appears under several spellings (Difer SRL, DIFER S.R.L.), so NEVER group on beneficiario_nombre / empresa / infractor: group on actor_ranking (or actor_id). v_actos, v_adjudicaciones and v_multas have actor_id, actor_nombre, actor_tipo, actor_ranking, actor_rut. Most reiterated suppliers: select actor_ranking, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20. With amounts, one currency at a time: sum(total) from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by actor_ranking. Everything about one company or RUT: entity_resolutions(rut = ...) or select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'. actor_id null = not linked, never 'no company': say how many were left out.",
+    "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate; not in the public copy), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender).",
     "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
     "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
     "Counts are only as complete as the crawl: check resoluciones.fecha_min / fecha_max and by_year before stating that something covers 'the last N years'.",
-    "Counting acts ('how many exemptions / awards / appeals / height exceptions'): use the structured facts, not keyword counts: v_actos and the view of that kind of act (see `views`). Example: select decision, count(*) from v_recursos group by 1.",
+    "Counting acts ('how many exemptions / awards / appeals / height exceptions'): use the structured facts, not keyword counts: v_actos and the view of that kind of act (see `views`).",
     "caso_clave groups the resolutions of one case: a decree project sent to the Junta Departamental and its later promulgation share it (same expediente), so count(distinct caso_clave) or the v_casos / v_excepciones_* views count each case once; count(*) over actos would count it twice. etapa_alcanzada = 'proyecto_decreto' means not yet promulgated within the crawled dates.",
     "actos is rule-based: tipo_acto = 'otros' and confianza <> 'alta' mark what the rules could not settle; resultado reflects the main verb of the summary. State the crawled date range with any count.",
     "Traffic fines by plate: select * from v_multas_por_matricula where matricula = 'ABC1234' (uppercase, no spaces or dashes) returns every fine row with numero, fecha_resolucion and source_url. Rankings: v_multas_ranking_anual, v_multas_ranking_mensual, v_multas_totales, v_multas_por_tipo (by categoria and articulo), v_multas_top_matriculas. Their dates are the date the list was approved (fecha_resolucion), never the date of the offence, which the source does not publish; monto_ur is null for unpaid-patente rows (categoria 'patente_deuda'). multas_transito.regimen (also in v_multas_por_matricula and v_multas_por_tipo) is 'transito' for offences against the traffic ordinance and 'sucive_patente' for those unpaid-patente fines, which are a tax-enforcement fine and the largest group: report the two apart. Never join plates to person names or C.I.",
@@ -1170,7 +1176,7 @@ def _knn_candidates(conn, blob: bytes, where: str, params: list, min_similarity:
 def _semantic_count(conn, query, where, params, min_similarity, top_n, embedder) -> dict:
     """Resolutions whose best chunk is at least min_similarity close to the query (full scan)."""
     embedder = embedder or embedder_mod.get_embedder()
-    vector = embedder.embed([query])[0]
+    vector = embedder.embed([query.lower()])[0]      # lowercase, as the passages (jobs/embed.py) and search
     if not vector.any():
         return {**_breakdowns([], top_n), "sample": [], "by_min_similarity": []}
     blob = sqlite_vec.serialize_float32(vector.tolist())
@@ -1352,6 +1358,9 @@ def get_resolucion(numero_or_id, max_chars: int = 6000, *, db_path=None) -> dict
         conn.close()
 
 
+_PLATE_TEXT_RE = re.compile(r"[A-Za-z]{3}[ -]?\d{3,4}")
+
+
 def find_entities(text: str, tipo: str | None = None, limit: int = 20, *, db_path=None) -> dict:
     """Entities by name. See TOOLS."""
     limit = _limit(limit, 20, 100)
@@ -1360,7 +1369,11 @@ def find_entities(text: str, tipo: str | None = None, limit: int = 20, *, db_pat
     conn = connect_ro(db_path)
     try:
         rows = q.find_entities(conn, str(text), tipo=tipo or None, limit=limit)
-        return {"text": text, "tipo": tipo or None, "count": len(rows), "entities": rows}
+        out = {"text": text, "tipo": tipo or None, "count": len(rows), "entities": rows}
+        if _access.get().public and (tipo == "matricula" or not rows and _PLATE_TEXT_RE.fullmatch(str(text).strip())):
+            out["note"] = ("plates are not entities here. The fines of one plate: select * from v_multas_por_matricula "
+                           "where matricula = 'ABC1234'; in every other text the plates are masked")
+        return out
     finally:
         conn.close()
 
@@ -1378,9 +1391,13 @@ def entity_resolutions(entity_id: int | None = None, name: str | None = None,
             row.pop("rol", None)
         out = {"entity": entity, "total": entity["resoluciones"], "returned": len(rows),
                "truncated": entity["resoluciones"] > len(rows), "resoluciones": rows}
-        actor = _actor_block(conn, entity, actos_limit=limit, personal=bool(incluir_personal))
+        personal = bool(incluir_personal) and not _access.get().public
+        actor = _actor_block(conn, entity, actos_limit=limit, personal=personal)
         if actor is not None:
             out["actor"] = actor
+        if incluir_personal and not personal:
+            out["note"] = ("incluir_personal is ignored here: the personnel acts of a person (designations, leave, "
+                           "disciplinary files) are not listed. Do not rebuild that list from `resoluciones`")
         return out
     finally:
         conn.close()
@@ -1563,7 +1580,7 @@ TOOLS: list[Tool] = [
     Tool(
         "find_entities",
         "Look up entities (people, companies, municipal offices, expedientes, cited resolutions, "
-        "norms, CI, RUT, padrones, vehicle plates, amounts, tenders) whose name contains every word "
+        "norms, CI, RUT, padrones, amounts, tenders; vehicle plates only in the local database) whose name contains every word "
         "of `text`, ignoring case and accents, with how many resolutions mention each. Known "
         "variants of one person or company (short/full name, with/without legal suffix) come back "
         "as ONE row with the other forms under `variantes` and the resolutions of all of them "
@@ -1597,7 +1614,7 @@ TOOLS: list[Tool] = [
         "Personnel acts of a person are left out unless incluir_personal is true.",
         _obj(
             {"entity_id": _P_ENTITY_ID, "name": _P_ENTITY_NAME, "rut": _P_RUT, "actor_id": _P_ACTOR_ID,
-             "incluir_personal": {"type": "boolean", "description": "Also return the personnel acts (designations, leave, disciplinary files) of the person. Only when the user asks about the personnel acts of that specific person. Default false."},
+             "incluir_personal": {"type": "boolean", "description": "Also return the personnel acts (designations, leave, disciplinary files) of the person. Only when the user asks about the personnel acts of that specific person. Ignored over HTTP. Default false."},
              "limit": {"type": "integer", "description": "Resolutions and acts to return. Default 30, max 200.", "minimum": 1, "maximum": 200}},
         ),
         entity_resolutions,

@@ -167,7 +167,7 @@ def test_existing_database_gets_the_column_and_the_views(conn):
     assert aliases_job.run_aliases(c)["posible_persona_fisica"] == 3        # `reso aliases` fills it
     facts_job.run_facts(c)                                   # `reso facts` recreates the views
     columns = [row[1] for row in c.execute("pragma table_info(v_multas)")]
-    assert "posible_persona_fisica" in columns and columns[-4:] == ACTOR_COLUMNS      # appended after it
+    assert "posible_persona_fisica" in columns and columns[-7:] == [*ACTOR_COLUMNS, "actor_rut", "n_multas", "reaplica"]      # appended after it
     c.close()
 
 
@@ -201,7 +201,8 @@ def test_views_and_tools_expose_the_flag(conn):
             at = columns.index("posible_persona_fisica")
             assert columns[at:at + 5] == ["posible_persona_fisica", *ACTOR_COLUMNS], view
         else:
-            assert columns[-1] == "posible_persona_fisica", view
+            last = -2 if view.startswith("v_exoneraciones") else -1        # actor_rut came after it there
+            assert columns[last] == "posible_persona_fisica", view
     rows = dict(conn.execute("select resolucion_id, posible_persona_fisica from v_actos"))
     assert rows == {1: 1, 2: 1, 3: 0, 4: 1, 5: 0, 6: 1}
     assert dict(conn.execute("select empresa, posible_persona_fisica from v_adjudicaciones")) == {

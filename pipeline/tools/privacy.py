@@ -1,4 +1,4 @@
-"""C.I. (identity card) masking: shared by the sanitized copy, the web explorer and the tool layer.
+"""C.I. (identity card), RUT and plate masking: shared by the sanitized copy, the web explorer and the tool layer.
 
 The documents are public records, but an identity-card number has no place in an answer. Two layers:
 
@@ -44,7 +44,12 @@ _ID_LABELED = re.compile(
 _CI_WITH_DV = re.compile(
     r"(?<!\d)(?<!\d[.,/-])(\d{1,2}[.\s]\d{3}[.\s]\d{3}|\d\.\d{6}|\d{4}\.\d{3}|\d{3}\.\d{3}|\d{6,7})\s?[-–—]\s?(\d)(?![\d/]|[-.,]\d)")
 # '1234567 3 | APELLIDO', '1234567 3 Apellido': the check digit apart, before a name or a cell border, if it is right.
-_CI_SPACE_DV = re.compile(r"(?<!\d)(?<!\d[.,/-])(\d{7}) (\d)(?=\s*\||\s+[A-ZÁÉÍÓÚÑÜ])")
+_CI_SPACE_DV = re.compile(r"(?<!\d)(?<!\d[.,/-])(\d{6,7}) (\d)(?=\s*\||\s+[A-ZÁÉÍÓÚÑÜ])")
+# The first cell of a row, with the check digit apart whether it is right or not: '1234567 3 | APELLIDO'.
+_CI_CELL_DV = re.compile(r"((?:^|\n|\|)[ \t]*)\d{7} \d(?=[ \t]*\|)")
+# Old numbers have 6 digits. In the first cell of a row, before a cell with a name: '123456 | Apellido, Nombre | ...',
+# '123456 3 | APELLIDO NOMBRE'. A purchase order before the name of its supplier is masked too.
+_CI_CELL_6 = re.compile(r"((?:^|\n|\|)[ \t]*)\d{6}(?:[ -]\d)?(?=[ \t]*\|[ \t]*[A-ZÁÉÍÓÚÑÜ][\w'.-]+,?[ ]+[A-ZÁÉÍÓÚÑÜ][\w'.-]+)")
 # The same before two words in capitals, a row of a staff list, even if the digit is wrong.
 _CI_SPACE_NAME = re.compile(r"(?<!\d)(?<!\d[.,/-])\d{7} \d(?=\s+[A-ZÁÉÍÓÚÑÜ]{3,}\s+[A-ZÁÉÍÓÚÑÜ]{3,})")
 # A list goes on after a masked number: 'C.I. ••• , 2.345.678 y 3.456.789'.
@@ -78,6 +83,8 @@ def mask_ci(text: str) -> str:
     text = _CI_WITH_DV.sub(_with_dv, text)
     text = _CI_SPACE_DV.sub(_with_dv, text)
     text = _CI_SPACE_NAME.sub(MASK, text)
+    text = _CI_CELL_DV.sub(lambda m: m.group(1) + MASK, text)
+    text = _CI_CELL_6.sub(lambda m: m.group(1) + MASK, text)
     text = _CI_TABLE.sub(MASK, text)
     text = _CI_TABLE_START.sub(lambda m: m.group(1) + MASK, text)
     text = _CI_ROW.sub(lambda m: m.group(1) + MASK, text)
@@ -143,6 +150,53 @@ def mask_ruts(text: str, ruts: frozenset) -> str:
     """Mask the 12-digit RUTs that are in `ruts`, with or without separators. The others stay: companies are public."""
     for pattern in _RUT_FORMS if ruts else ():
         text = pattern.sub(lambda m: MASK if re.sub(r"\D", "", m.group()) in ruts else m.group(), text)
+    return text
+
+
+# Plates. A plate must not be joined to a person, and the texts print them together ('al Sr. X, titular del vehículo
+# matrícula ...'), so the sanitized copy has plates only in the fine lists, which name nobody (publish._mask_rows).
+# Three letters (the first is the department, A to S) and 3 or 4 digits, wherever they are. _NO_PLATE: other things
+# written like that ('RUT 2199', 'FIT 2026'); after the word 'matrícula' they are masked all the same.
+_PLATE = re.compile(r"(?<![\w/])(?<!(?i:modelo) )([A-S][A-Z]{2})[ -]?\d{3,4}(?![\dA-Z/]|[.,]\d)")
+_NO_PLATE = frozenset("""DEL RUT FIT CUO DGH DTI LOS LAS EXP CON DSI ISO NOV POR PVC JAM GIC DGI PAN CDC FDT ODS DEC DDA DDU MOV
+    DSO BID COD GIS HUB ENE FEB MAR ABR MAY JUN JUL AGO SET SEP OCT DIC LEY RES ART NRO NOS QUE SAP ISB""".split())
+# Trucks and trailers, 'B 999901', 'D 99901': an electronic invoice and a direct purchase are numbered the same way.
+_PLATE_TRUCK = re.compile(r"(?<![\w/.-])([BD]) ?\d{5,6}(?![\w/]|[.,-]\d)")
+_NOT_A_TRUCK = re.compile(r"(?i)factura|compra|orden|licitaci|pedido")
+_VEHICLE = re.compile(r"(?i)veh[ií]culo|cami[oó]n|remolque|zorra|tractor")
+# The rest of a list, next to another plate: 'SZZ 4111, SZZ 41 (actual SZZ 4112), 411222 y SAP 4113'.
+_PLATE_NEXT = re.compile(rf"({MASK}(?: \((?:actual|anterior) {MASK}\))?(?:,| y| e) |{MASK} \((?:actual|anterior) )"
+                         r"(?:[A-Z]{2,3} ?\d{2,4}|\d{5,6})(?![\d\w/]|[.,-]\d)")
+_PLATE_CUE = re.compile(
+    r"(?i)(\b(?:matr[ií]culas?|chapas?)\b[^\w\n]{0,4}(?:(?:n(?:ros?|[uú]meros?|os?)?\b[.º°ª]{0,2}|n[.º°ª]{1,2}|actual\w*|anterior\w*)[^\w\n]{0,4}){0,2})"
+    r"([a-z]{0,4}[ .-]?\d[\d. ]{1,7}\d|[a-z]{3}[ -]?\d{2})(?![\d/])")
+_YEAR = re.compile(r"(?:19|20)\d\d")
+
+
+def cued_plates(text: str) -> set[str]:
+    """The plates given by the word 'matrícula', without separators. Short ones are not told apart from other numbers."""
+    plates = (re.sub(r"[^0-9A-Za-z]", "", m.group(2)).upper() for m in _PLATE_CUE.finditer(text))
+    return {plate for plate in plates if len(plate) >= 5}
+
+
+def mask_plates(text: str, known: frozenset = frozenset()) -> str:
+    """Mask every vehicle plate. `known`: plates of the same resolution (cued_plates), masked also where they stand alone."""
+    if not any(ch.isdigit() for ch in text):
+        return text
+    repeated = cued_plates(text) | known
+    text = _PLATE_CUE.sub(lambda m: m.group(0) if _YEAR.fullmatch(m.group(2).strip()) else m.group(1) + MASK, text)
+    text = _PLATE.sub(lambda m: m.group(0) if m.group(1) in _NO_PLATE else MASK, text)
+
+    def truck(match: re.Match) -> str:
+        before = text[max(0, match.start() - 60):match.start()]
+        plate = not _NOT_A_TRUCK.search(before) and (match.group(1) == "B" or MASK in before or _VEHICLE.search(before))
+        return MASK if plate else match.group(0)
+
+    text = _PLATE_TRUCK.sub(truck, text)
+    while (shorter := _PLATE_NEXT.sub(lambda m: m.group(1) + MASK, text)) != text:
+        text = shorter
+    for plate in repeated:
+        text = re.sub(r"(?i)(?<![\w/])" + r"[ .-]?".join(plate) + r"(?![\w/])", MASK, text)
     return text
 
 

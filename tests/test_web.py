@@ -1,6 +1,7 @@
 """Web explorer (`reso web`). Every name, number, C.I., plate and company below is invented."""
 import hashlib
 import re
+import sqlite3
 from pathlib import Path
 
 import numpy as np
@@ -287,6 +288,17 @@ def test_gasto_names_organizations_only(client):
     assert 'href="/entidad/9"' not in text           # a person-named firm is counted, not named as payee
     assert "nombre no mostrado" in text
     assert "1.500,5" in text                         # 1000.50 + 500
+
+
+def test_observed_spending_counts_an_act_published_twice_once(client):
+    c = sqlite3.connect(settings.DB_PATH)
+    c.execute("update actos set duplicado_de = 1 where tipo_acto = 'reiteracion_gasto' and monto = 500")
+    assert c.total_changes == 1
+    c.commit()
+    c.close()
+    webapp._cache.clear()
+    text = client.get("/gasto-observado").text
+    assert "1.000,5" in text and "1.500,5" not in text
 
 
 def test_adjudicaciones_and_excepciones(client):
