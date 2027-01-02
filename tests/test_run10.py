@@ -209,6 +209,17 @@ def test_an_award_given_again_to_another_company_is_another_award(conn):
     assert set(dict(conn.execute("select numero, modifica_a from v_actos")).values()) == {None}
 
 
+def test_the_part_of_a_possible_natural_person_is_in_the_public_totals(conn, tmp_path):
+    texto = ("1º.- Adjudicar la Licitación Abreviada Nº 999901 a las empresas que se detallan: HILADOS FICTICIOS SA, RUT: %s, por la suma de $ 1.000,00. "
+             "MENGANO SUPUESTO, RUT: %s, por la suma de $ 3.000,00.-") % (rut(41), rut(42))
+    _insert(conn, [("51/44", "2044-02-01", "2044-9999-98-000001", "ADJUDICACIÓN: se adjudica la Licitación Abreviada Nº 999901 a HILADOS FICTICIOS SA y otra.-", "VISTO: x; RESUELVE: " + texto),
+                   ("52/44", "2044-02-02", "2044-9999-98-000002", f"Se adjudica a la empresa Mengano Supuesto, RUT {rut(42)}, la Licitación Abreviada Nº 999902 por la suma de $ 50.-", "x")])
+    _run(conn)
+    _run(conn)
+    tipos = [row[0] for row in conn.execute("select e.tipo from acto_partes ap join entities e on e.id = ap.entity_id where ap.resolucion_id = 1")]
+    assert len(tipos) == 2 and "rut" not in tipos
+
+
 def test_the_principal_of_a_split_award_can_change(conn):
     resumen = "ADJUDICACIÓN: se adjudica la Licitación Abreviada Nº 999901 a las empresas HILADOS FICTICIOS SA y TELARES INVENTADOS SRL.-"
     _insert(conn, [("51/44", "2044-02-01", "2044-9999-98-000001", resumen, "VISTO: x; RESUELVE: " + _several(rut(41), rut(42)))])

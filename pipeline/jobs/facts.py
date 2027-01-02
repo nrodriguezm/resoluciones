@@ -363,6 +363,7 @@ def _add_reparto(conn, wanted: dict, principal_actor: dict, actor_of: dict, rut_
         nombres.setdefault(rid, []).append((valor, entity_id))
     if not conn.execute("select exists(select 1 from acto_reparto)").fetchone()[0]:
         return
+    nombre_de = dict(conn.execute("select actor_id, entity_id from actores where entity_id is not null"))
     conocidos = dict(conn.execute("select valor_norm, id from entities where tipo in ('persona', 'organizacion') order by tipo desc"))
     partes: dict[int, list] = {}
     incompletos: set[int] = set()
@@ -383,8 +384,10 @@ def _add_reparto(conn, wanted: dict, principal_actor: dict, actor_of: dict, rut_
             how["reparto_sin_enlazar"] += 1
             incompletos.add(rid)
             continue
-        # one entity of that actor, a named one of the resolution first
-        entity_id = next((e for _, e in sorted(named, reverse=True) if actor_of.get(e, e) == actor), entity_id if entity_id is not None else actor)
+        # one entity of that actor: one named in the resolution, else its name. Its number only when it has no name: the public copy
+        # unlinks the number of a possible natural person, and its part would be in no total there
+        entity_id = next((e for _, e in sorted(named, reverse=True) if actor_of.get(e, e) == actor),
+                         nombre_de.get(actor, entity_id if entity_id is not None else actor))
         partes.setdefault(rid, []).append((entity_id, actor, monto, moneda))
     principal = {rid: entity_id for (rid, entity_id), parte in wanted.items() if parte[2] == 1 and rid in partes}
     tipo_de = dict(conn.execute("select resolucion_id, tipo_acto from actos where resolucion_id in (select resolucion_id from acto_reparto)"))
