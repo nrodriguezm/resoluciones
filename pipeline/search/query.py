@@ -473,7 +473,7 @@ ACTOR_COLUMNS = ("actor_id", "tipo", "nombre", "rut", "n_ruts", "n_variantes", "
 # Where the RUT comes from and what the supplier register says about it. Returned only when not null.
 RUT_COLUMNS = ("rut_fuente", "rut_valido", "rut_estado", "rut_nombre")
 ACTOR_NOTE = ("resumen: one row per grupo, rol and moneda (never add different currencies; the row with "
-              "moneda null counts the acts without amount). Personnel acts are left out.")
+              "moneda null counts the acts without amount; acts that amend or annul another one, modifica_a, are not added). Personnel acts are left out.")
 
 
 def _rut_columns(conn) -> tuple[str, ...]:
@@ -559,12 +559,14 @@ _ACTO_COLUMNS = ("grupo, rol, tipo_acto, subtipo, resultado, monto, moneda, fech
 
 
 def actor_actos(conn, actor_id: int, limit: int = 30, personal: bool = False) -> list[dict]:
-    """The acts about one actor, newest first (v_actor_actos, or the personnel view)."""
+    """The acts about one actor, newest first (v_actor_actos, or the personnel view). modifica_a, in the acts that have it: the
+    award or payment whose money they state again."""
     view = "v_actor_actos_personal" if personal else "v_actor_actos"
+    extra = ", modifica_a" if any(row[1] == "modifica_a" for row in conn.execute(f"pragma table_info({view})")) else ""
     rows = conn.execute(
-        f"select {_ACTO_COLUMNS} from {view} where actor_id = ? order by fecha desc, resolucion_id desc limit ?",
+        f"select {_ACTO_COLUMNS}{extra} from {view} where actor_id = ? order by fecha desc, resolucion_id desc limit ?",
         (actor_id, limit))
-    return [dict(row) for row in rows]
+    return [{k: v for k, v in dict(row).items() if k != "modifica_a" or v} for row in rows]
 
 
 def actor_block(conn, actor: dict, actos_limit: int = 0, personal: bool = False) -> dict:

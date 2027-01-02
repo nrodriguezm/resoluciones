@@ -2,7 +2,7 @@
 beneficiary, case key), the building-parameter details and the traffic-fine rows.
 
 Writes only its own tables (pipeline/sql/facts.sql): organos, actos, acto_urbanismo, acto_motivos,
-multas_transito, multas_transito_docs, multas_matriculas, acto_partes, facts_meta. A resolution is pending while it has no
+multas_transito, multas_transito_docs, multas_matriculas, acto_partes, acto_reparto, facts_meta. A resolution is pending while it has no
 `actos` row written by the current extractor version from its current payload, so new
 resolutions, re-parsed ones and a version bump are all picked up by the next run.
 """
@@ -18,7 +18,7 @@ from pipeline import db
 from pipeline.transforms import acto_classifier as ac
 from pipeline.transforms import actores as act
 from pipeline.transforms import multas_parser as mp
-from pipeline.transforms.entity_extractor import norm_org
+from pipeline.transforms.entity_extractor import norm_org, norm_text
 
 FACTS_SQL = db.SCHEMA_PATH.parent / "facts.sql"
 VERSION = f"{ac.EXTRACTOR}+{mp.PARSER}"
@@ -38,6 +38,10 @@ _ADDED_COLUMNS = [
     ("actos", "duplicado_de", "integer"),
     ("actos", "n_multas", "integer"),
     ("actos", "reaplica", "integer"),
+    ("actos", "efecto", "text"),
+    ("actos", "modifica_id", "integer"),
+    ("acto_partes", "monto", "real"),
+    ("acto_partes", "moneda", "text"),
 ]
 
 
@@ -81,6 +85,7 @@ def _delete(conn, resolucion_id: int) -> None:
     conn.execute("delete from acto_urbanismo where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from acto_expropiacion where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from acto_motivos where resolucion_id = ?", (resolucion_id,))
+    conn.execute("delete from acto_reparto where resolucion_id = ?", (resolucion_id,))
     conn.execute("delete from actos where resolucion_id = ?", (resolucion_id,))
 
 
@@ -103,14 +108,17 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     conn.execute(
         "insert into actos (resolucion_id, organo_emisor, tipo_acto, subtipo, etapa, resultado, decreto_numero, "
         "resolucion_origen, monto, moneda, beneficiario_entity_id, beneficiario_nombre, beneficiario_rut, licitacion, "
-        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica, efecto) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (rid, acto.organo_emisor, acto.tipo_acto, acto.subtipo, acto.etapa, acto.resultado, acto.decreto_numero,
          acto.resolucion_origen, acto.monto, acto.moneda, entity_id, acto.beneficiario_nombre, acto.beneficiario_rut,
          acto.licitacion, n_personas, acto.caso_clave, acto.confianza, ";".join(acto.reglas), VERSION,
          row["payload_hash"], 0 if has_entities else 1, acto.accion, acto.motivo, acto.n_multas,
-         None if acto.reaplica is None else int(acto.reaplica)),
+         None if acto.reaplica is None else int(acto.reaplica), acto.efecto),
     )
+    conn.executemany("insert into acto_reparto (resolucion_id, orden, numero, nombre, monto, moneda) values (?, ?, ?, ?, ?, ?)",
+                     [(rid, orden, numero, norm_org(nombre), monto, moneda)
+                      for orden, (numero, nombre, monto, moneda) in enumerate(acto.reparto, 1)])
     if acto.motivos:
         conn.executemany("insert or ignore into acto_motivos (resolucion_id, motivo) values (?, ?)",
                          [(rid, motivo) for motivo in acto.motivos])
@@ -151,6 +159,70 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
         )
 
 
+_MODIFICABLES = ("adjudicacion", "pago", "reiteracion_gasto")
+_AMPLIA_RE = re.compile(r"(?:^|[.:-] ?)(?:SE )?AMPLI(?:AR?|ACION)\b")
+_MONTO_AJENO = "monto:de_su_modificativa"
+
+
+def _misma_parte(conn, entities: set[int]) -> bool:
+    marks = ",".join("?" * len(entities))
+    return conn.execute(f"select count(distinct coalesce(ae.actor_id, e.id)) from entities e left join actor_entities ae "
+                        f"on ae.entity_id = e.id where e.id in ({marks})", tuple(entities)).fetchone()[0] == 1
+
+
+def link_modificaciones(conn) -> int:
+    """actos.modifica_id: the award, payment or reiteration that an act amends or annuls, when it is loaded. The act states the
+    amount of the first one again, so the totals leave it out (v_actor_resumen). An extension ('Ampliar') that states another
+    amount adds money and is not marked. A first act without an amount takes the one that its amendment states."""
+    marks = ",".join("?" * len(_MODIFICABLES))
+    actos = conn.execute(
+        "select a.resolucion_id, a.resultado, a.resolucion_origen, a.monto, a.moneda, a.modifica_id, a.reglas, a.efecto, a.tipo_acto, a.beneficiario_entity_id, r.fecha, "
+        f"ltrim(r.numero, '0') as numero, r.resumen from actos a join resoluciones r on r.id = a.resolucion_id "
+        f"where a.tipo_acto in ({marks}) and a.duplicado_de is null order by r.fecha, r.id", _MODIFICABLES).fetchall()
+    por_numero: dict[str, list] = {}
+    for acto in actos:
+        por_numero.setdefault(acto["numero"], []).append(acto)
+    propio = {a["resolucion_id"]: (None, None) if _MONTO_AJENO in a["reglas"] else (a["monto"], a["moneda"]) for a in actos}
+    por_id = {a["resolucion_id"]: a for a in actos}
+    origen_de: dict[int, int] = {}
+    for a in actos:
+        rid = a["resolucion_id"]
+        nueva = a["efecto"] == "reemplaza"          # 'Dejar sin efecto la Resolución X y autorizar el pago de ...'
+        if not (nueva or a["resultado"] in ("modifica", "deja_sin_efecto", "revoca")) or not a["resolucion_origen"]:
+            continue
+        origen = [o for o in por_numero.get(a["resolucion_origen"], ()) if o["tipo_acto"] == a["tipo_acto"] and o["fecha"] <= a["fecha"] and o["resolucion_id"] != rid]
+        if not origen:
+            continue
+        partes = {origen[-1]["beneficiario_entity_id"], a["beneficiario_entity_id"]}
+        if nueva and None not in partes and len(partes) == 2 and not _misma_parte(conn, partes):
+            continue                     # granted again to somebody else: another award
+        origen_de[rid] = origen[-1]["resolucion_id"]
+    modifica: dict[int, int] = {}
+    ajeno: dict[int, tuple] = {}
+    for rid in origen_de:                # oldest first
+        primero, vistos = rid, set()
+        while primero in origen_de and primero not in vistos:          # the amendment of an amendment goes to the first act
+            vistos.add(primero)
+            primero = origen_de[primero]
+        if primero in vistos:
+            continue
+        a = por_id[rid]
+        nueva = a["efecto"] == "reemplaza"
+        monto = propio[rid]
+        if monto[0] is not None and monto != propio[primero] and _AMPLIA_RE.search(ac.split_label(norm_text(a["resumen"] or ""))[1][:40]):
+            continue
+        modifica[rid] = primero
+        if monto[0] is not None and propio[primero][0] is None and (nueva or a["resultado"] == "modifica"):
+            ajeno[primero] = monto
+    for a in actos:
+        rid = a["resolucion_id"]
+        reglas = [regla for regla in a["reglas"].split(";") if regla != _MONTO_AJENO] + ([_MONTO_AJENO] if rid in ajeno else [])
+        nuevo = (modifica.get(rid), *ajeno.get(rid, propio[rid]), ";".join(reglas))
+        if nuevo != (a["modifica_id"], a["monto"], a["moneda"], a["reglas"]):
+            conn.execute("update actos set modifica_id = ?, monto = ?, moneda = ?, reglas = ? where resolucion_id = ?", (*nuevo, rid))
+    return len(modifica)
+
+
 def link(conn) -> dict:
     """Passes that need more than one resolution. Idempotent; touch only `actos`."""
     # A promulgation names the resolution that sent the project to the Junta. When both are here and
@@ -181,13 +253,14 @@ def link(conn) -> dict:
     for rid in actuales.keys() | nuevos.keys():
         if actuales.get(rid) != nuevos.get(rid):
             conn.execute("update actos set duplicado_de = ? where resolucion_id = ?", (nuevos.get(rid), rid))
+    modificaciones = link_modificaciones(conn)
     # Acts classified before `reso entities` had seen the resolution: reprocess them on the next run.
     cur = conn.execute(
         "update actos set extractor = extractor || '?' where sin_entidades = 1 "
         "and exists (select 1 from resolucion_entities re where re.resolucion_id = actos.resolucion_id)"
     )
     conn.commit()
-    return {"casos_unidos": casos, "reintentar_entidades": cur.rowcount, "duplicados": len(nuevos)}
+    return {"casos_unidos": casos, "reintentar_entidades": cur.rowcount, "duplicados": len(nuevos), "modificaciones": modificaciones}
 
 
 _MATRICULAS_FIRMA_SQL = """
@@ -269,8 +342,79 @@ group by a.resolucion_id, re.entity_id order by a.resolucion_id, re.entity_id
 """
 
 
-def build_partes(conn) -> tuple[dict[tuple[int, int], tuple[str, str, int]], Counter]:
-    """(resolucion_id, entity_id) -> (rol, fuente, principal) for every act, and how each was linked.
+_REPARTO_SQL = """
+select distinct p.resolucion_id, e.id, e.valor_norm
+from acto_reparto p join resolucion_entities re on re.resolucion_id = p.resolucion_id
+join entities e on e.id = re.entity_id and e.tipo in ('organizacion', 'persona')
+"""
+
+
+def _add_reparto(conn, wanted: dict, principal_actor: dict, actor_of: dict, rut_entity: dict, how: Counter) -> None:
+    """The amount of each supplier of an award to several (acto_reparto), and the suppliers other than the party of the act.
+
+    A supplier is found by its number (the RUT or its first ten digits), else by the name printed before it. When the act has no
+    party or it is none of them (the consortium they form), the first one takes its place, if all of them are known."""
+    por_numero: dict[str, int] = {}
+    for rut, entity_id in rut_entity.items():
+        por_numero.setdefault(rut[:10], entity_id)
+    actor_rut = {rut[:10]: actor for actor, rut in conn.execute("select actor_id, rut from actores where rut is not null order by actor_id desc")}
+    nombres: dict[int, list[tuple[str, int]]] = {}
+    for rid, entity_id, valor in conn.execute(_REPARTO_SQL):
+        nombres.setdefault(rid, []).append((valor, entity_id))
+    if not conn.execute("select exists(select 1 from acto_reparto)").fetchone()[0]:
+        return
+    conocidos = dict(conn.execute("select valor_norm, id from entities where tipo in ('persona', 'organizacion') order by tipo desc"))
+    partes: dict[int, list] = {}
+    incompletos: set[int] = set()
+    for rid, numero, nombre, monto, moneda in conn.execute("select resolucion_id, numero, nombre, monto, moneda from acto_reparto order by 1, orden"):
+        named = [(len(valor), entity_id) for valor, entity_id in nombres.get(rid, ()) if act.named_in(f" {nombre} ", valor)]
+        entity_id = por_numero.get(numero[:10])
+        actor = actor_rut.get(numero[:10], actor_of.get(entity_id)) if entity_id is not None or numero[:10] in actor_rut else None
+        if actor_of.get(entity_id, entity_id) != actor:
+            entity_id = None                # the number is of two actors: an entity of the one it is given to
+        if actor is None and named:
+            entity_id = max(named)[1]
+            actor = actor_of.get(entity_id, entity_id)
+        if actor is None:                   # the longest known name that ends right before the number
+            words = nombre.split()
+            entity_id = next((conocidos[name] for i in range(len(words) - 1) if (name := " ".join(words[i:])) in conocidos), None)
+            actor = actor_of.get(entity_id, entity_id)
+        if actor is None:
+            how["reparto_sin_enlazar"] += 1
+            incompletos.add(rid)
+            continue
+        # one entity of that actor, a named one of the resolution first
+        entity_id = next((e for _, e in sorted(named, reverse=True) if actor_of.get(e, e) == actor), entity_id if entity_id is not None else actor)
+        partes.setdefault(rid, []).append((entity_id, actor, monto, moneda))
+    principal = {rid: entity_id for (rid, entity_id), parte in wanted.items() if parte[2] == 1 and rid in partes}
+    tipo_de = dict(conn.execute("select resolucion_id, tipo_acto from actos where resolucion_id in (select resolucion_id from acto_reparto)"))
+    for rid, found in partes.items():
+        party = principal_actor.get(rid)
+        if party not in {actor for _, actor, _, _ in found}:
+            if rid in incompletos:
+                how["reparto_sin_parte"] += 1
+                continue
+            if rid in principal:
+                del wanted[rid, principal[rid]]
+            entity_id, party = found[0][:2]
+            wanted[rid, entity_id] = (act.ROL_POR_TIPO.get(tipo_de[rid], "interesado"), "reparto", 1, None, None)
+            principal[rid] = entity_id
+        suma: dict[int, list] = {}
+        for entity_id, actor, monto, moneda in found:
+            suma.setdefault(actor, [entity_id, 0, moneda])[1] += monto
+        for actor, (entity_id, monto, moneda) in suma.items():
+            if actor == party:
+                key = (rid, principal[rid])
+                wanted[key] = (*wanted[key][:3], round(monto, 2), moneda)
+            else:
+                rol = wanted[rid, principal[rid]][0]
+                wanted[(rid, entity_id)] = (rol, "reparto", 0, round(monto, 2), moneda)
+                how["reparto"] += 1
+
+
+def build_partes(conn) -> tuple[dict[tuple[int, int], tuple[str, str, int, float | None, str | None]], Counter]:
+    """(resolucion_id, entity_id) -> (rol, fuente, principal, monto, moneda) for every act, and how each was linked. monto is
+    the part of that supplier when an award names several, else null.
 
     The party of an act is, in this order: the beneficiary entity the classifier chose ('beneficiario'),
     unless it is the tax office and the summary does not name it; the RUT entity of beneficiario_rut when
@@ -315,7 +459,7 @@ def build_partes(conn) -> tuple[dict[tuple[int, int], tuple[str, str, int]], Cou
         if entity_id is None:
             how["sin_parte"] += 1
             continue
-        wanted[(rid, entity_id)] = (rol, fuente, 1)
+        wanted[(rid, entity_id)] = (rol, fuente, 1, None, None)
         principal_actor[rid] = actor_of.get(entity_id, entity_id)
         how[fuente] += 1
     seen: set[tuple[int, int]] = set()
@@ -324,8 +468,9 @@ def build_partes(conn) -> tuple[dict[tuple[int, int], tuple[str, str, int]], Cou
         if principal_actor.get(rid) in (None, actor) or (rid, actor) in seen or (rid, entity_id) in wanted:
             continue
         seen.add((rid, actor))
-        wanted[(rid, entity_id)] = ("cesionario", "proveedor", 0)
+        wanted[(rid, entity_id)] = ("cesionario", "proveedor", 0, None, None)
         how["cesionario"] += 1
+    _add_reparto(conn, wanted, principal_actor, actor_of, rut_entity, how)
     return wanted, how
 
 
@@ -333,19 +478,20 @@ def link_partes(conn) -> dict:
     """Bring acto_partes in line with build_partes. Idempotent; written as a diff in small batches."""
     wanted, how = build_partes(conn)
     current = {
-        (row[0], row[1]): (row[2], row[3], row[4])
-        for row in conn.execute("select resolucion_id, entity_id, rol, fuente, principal from acto_partes")
+        (row[0], row[1]): tuple(row)[2:]
+        for row in conn.execute("select resolucion_id, entity_id, rol, fuente, principal, monto, moneda from acto_partes")
     }
     stale = [key for key in current if key not in wanted]
     changed = [(*key, *row) for key, row in wanted.items() if current.get(key) != row]
+    changed.sort(key=lambda row: row[4])             # an act's old principal steps down before the new one is written
     for start in range(0, len(stale), BATCH):        # first: frees the one-principal-per-act slot
         conn.executemany("delete from acto_partes where resolucion_id = ? and entity_id = ?", stale[start:start + BATCH])
         conn.commit()
     for start in range(0, len(changed), BATCH):
         conn.executemany(
-            "insert into acto_partes (resolucion_id, entity_id, rol, fuente, principal) values (?, ?, ?, ?, ?) "
+            "insert into acto_partes (resolucion_id, entity_id, rol, fuente, principal, monto, moneda) values (?, ?, ?, ?, ?, ?, ?) "
             "on conflict (resolucion_id, entity_id) do update set rol = excluded.rol, fuente = excluded.fuente, "
-            "principal = excluded.principal", changed[start:start + BATCH])
+            "principal = excluded.principal, monto = excluded.monto, moneda = excluded.moneda", changed[start:start + BATCH])
         conn.commit()
     return {"partes": len(wanted), "partes_escritas": len(changed), "partes_borradas": len(stale),
             "partes_por_fuente": dict(how.most_common())}
@@ -357,7 +503,7 @@ def run_facts(conn, limit: int | None = None, rebuild: bool = False) -> dict:
     with db.pipeline_run(conn, "facts") as metrics:
         started = time.monotonic()
         if rebuild:
-            for table in ("multas_transito", "multas_transito_docs", "acto_urbanismo", "acto_expropiacion", "acto_motivos", "actos"):
+            for table in ("multas_transito", "multas_transito_docs", "acto_urbanismo", "acto_expropiacion", "acto_motivos", "acto_reparto", "actos"):
                 conn.execute(f"delete from {table}")
             conn.commit()
         sql = (

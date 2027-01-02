@@ -429,7 +429,7 @@ def test_the_persons_line_has_no_rut_and_drafts_are_not_applied_fines(actores):
         assert rows and all(r["actor_rut"] is None for r in rows), view
         if view != "v_actos":
             assert all(r[k] is None for r in rows for k in ("actor_rut_fuente", "actor_rut_estado", "actor_rut_nombre")), view
-            assert [r[1] for r in c.execute(f"pragma table_info({view})")][-1] == "licitacion"
+            assert [r[1] for r in c.execute(f"pragma table_info({view})")][-1] == ("licitacion" if view == "v_actor_actos_personal" else "modifica_a")
     assert c.execute("select count(*) from v_actos where actor_rut = ?", (R_HILOS,)).fetchone()[0] >= 3
     assert {r[0] for r in c.execute("select licitacion from v_actor_actos where licitacion is not null")} == {"P990001"}
 

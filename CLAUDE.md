@@ -10,7 +10,7 @@ Pipeline to ingest, classify, and extract structured data from Intendencia de Mo
 - Work lands on `main` through pull requests (the local-first pipeline was merged in PR #21). The deployment host builds from `main`.
 - The retrieval loop runs on spider1 (container `resoluciones-loop`, data in `~/resoluciones-data`
   there; see `docs/deploy-spider1.md`). Do not start `scripts/backfill.sh` anywhere else while it runs.
-  The gateway / MCP / Telegram part of that document is **not executed** and needs the owner's approval.
+  The MCP server (`resoluciones-mcp`) and the Telegram bot that uses it are live.
 
 ## Architecture
 

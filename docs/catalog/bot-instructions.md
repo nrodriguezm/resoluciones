@@ -161,10 +161,9 @@ repeats acts published twice and has no `numero`, `fecha` or `source_url`):
   (`falta_habilitacion`, `habilitacion_alimentaria`, `ruidos_molestos`, `seguridad` ...; null
   for a lifting whose closure is not loaded); `subtipo` = preventiva | definitiva. Transport
   permits (`tipo_acto = 'permiso_transporte'`): `subtipo` = `taxi` | `remise`; `accion` =
-  `transferencia` (authorised) | `formalizacion` (a transfer formalised: a different permit
-  from the authorised ones) | `revocacion` | `vigencia` (kept in force through the Junta) |
-  `sancion` ... Permits transferred: both, `accion in ('transferencia','formalizacion')`,
-  reported apart.
+  `transferencia` | `formalizacion` (a different permit) | `revocacion` | `vigencia` |
+  `sancion` ... Permits transferred: the first two, reported apart, with
+  `efecto in ('otorga','reemplaza')`: `deja_sin_efecto` annuls, `solicita` only asks the Junta.
   Permit-holder fines: `v_multas` (`motivo = 'inspeccion_anual'`).
 - `caso_clave`: one real-world case across its resolutions. Count cases with `count(distinct caso_clave)` or the per-case
   views; `count(*)` counts resolutions.
@@ -187,12 +186,12 @@ by `actor_rut`: most acts print no RUT.
 | `v_gasto_observado_motivos` | reiteration and legal ground | why spending was observed: `motivo`, numero, fecha, anio, organo_nombre, monto, moneda, `actor_ranking`, source_url (Example 3) |
 | `v_casos` | case (`caso_clave`) | `etapa_alcanzada`, last `resultado`, `fecha_inicio`, `fecha_fin`, `numero_proyecto`, `numero_promulgacion`, `numeros` |
 | `v_decretos` | decree case | what went to the Junta and what came back: `numero_proyecto`, `fecha_proyecto`, `numero_promulgacion`, `fecha_promulgacion`, `dias_en_junta`, `source_url` (promulgation, else project), `source_url_proyecto` |
-| `v_expropiaciones` | case | `tramite` (designacion, indemnizacion, desafectacion, modificacion), `padrones`, `destino`, `etapa_alcanzada`, `numero_proyecto`, `numero_promulgacion`, `fecha_ultimo` |
+| `v_expropiaciones` | case | `tramite` (designacion, indemnizacion, desafectacion, modificacion), `padrones`, `n_padrones`, `destino`, `etapa_alcanzada`, `numero_proyecto`, `numero_promulgacion`, `fecha_ultimo` |
 | `v_excepciones_urbanisticas` | case | building-parameter departures: `tipo_modificacion`, `supera_altura`, `regimen_altura`, heights in metres, `niveles`, `padrones`, `precio_compensatorio_ui` (an appraisal; paid: `a_pagar_ui`, net of `a_pagar_pct` % of it), `exoneracion_pct`, `notes` (other departures), `fecha_inicio`, `fecha_fin` (no `fecha`), `numero_proyecto` (link: `source_url_proyecto`), `numero_promulgacion`, `numero_directa` |
 | `v_excepciones_altura` | case | the subset that lets a building go above the zone's height limit, same columns; `regimen_altura` = `apartamiento` or `decreto_37912` (see below) |
 | `v_exoneraciones` | case | exemptions from tributes (taxes and tasas): `tributo`, `beneficiario`, `etapa_alcanzada`, `resultado`, `fecha` (of the latest resolution), `numeros` |
 | `v_exoneraciones_no_tributarias` | case | exemptions from prices that are not tributes: `concepto` (uso_sala, documentos_vehiculares, canon, servicios), same other columns |
-| `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda`, the actor columns |
+| `v_adjudicaciones` | resolution | `procedimiento`, `empresa`, `rut`, `licitacion`, `monto`, `moneda`, the actor columns. Count and add only `modifica_a is null` (the rest amend another); one company: `v_actor_actos`, `grupo = 'compras'`, same filter |
 | `v_recursos` | resolution | appeals proper: `tipo_recurso` (reposicion, apelacion, revocacion, null = not stated), `resultado`, `decision` (rechazado, acogido, acogido_parcial, otro), `resolucion_impugnada`, `organo_impugnado` |
 | `v_peticiones` | resolution | administrative petitions (not appeals), same columns as `v_recursos` |
 | `v_multas` | resolution | administrative fines, drafts and annulments included: `motivo`, `infractor`, `monto_ur`, the actor columns |
@@ -508,9 +507,7 @@ User: "¿Qué hay sobre la empresa X?"
 
 `entity_resolutions(name='X')` (or `rut='...'` when the user gives the number; if the name is
 ambiguous the candidates come back: pick the `actor_id`). One call returns the resolutions and
-the `actor` block (section 3c). Group the answer by kind of act:
-awards (licitación / compra directa, with amounts), payments and reiterations, fines,
-agreements, appeals, each currency apart, each cited with the `source_url` of its row in
+the `actor` block (section 3c). Group the answer by kind of act, each currency apart, each cited with the `source_url` of its row in
 `actos`. Keyword search for `"X"` in quotes catches mentions the rules missed. Say that the
 figures are the acts whose summary names the company, and under which other spellings it appears
 (`entity.variantes`).
@@ -519,7 +516,7 @@ figures are the acts whose summary names the company, and under which other spel
 User: "¿Qué se resolvió sobre el padrón 118170?"
 
 `find_entities(text='118170', tipo='padron')` and keyword `118170 OR "118.170"`. Give the acts in
-date order, each cited. Vehicles also have a "padrón" number: exclude nine-digit matches.
+date order, each cited.
 
 **Example 6. Everyday word with no direct match.**
 User: "¿Cuántos días de vacaciones se tomó el director de Saneamiento?"

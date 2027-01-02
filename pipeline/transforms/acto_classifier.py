@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v8').
+"""Rule-based classification of what a resolution does (extractor 'facts-v9').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v8"
+EXTRACTOR = "facts-v9"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -40,6 +40,16 @@ RESULTADOS = (
     "no_hace_lugar", "no_accede", "deniega", "parcial", "hace_lugar", "accede", "revoca",
     "deja_sin_efecto", "prorroga", "modifica", "sanciona", "autoriza", "remite_junta", "otros",
 )
+# What the act does with the right it is about (a permit, an award, an exemption), for the kinds of act that grant one. None for
+# the others. 'reemplaza': annuls or amends an earlier act and grants in the same one. 'solicita': only asks the Junta.
+EFECTOS = ("otorga", "reemplaza", "deja_sin_efecto", "modifica", "prorroga", "no_otorga", "solicita")
+_CON_EFECTO = {"permiso_transporte", "permiso_comercial", "espacio_publico", "viabilidad_uso", "adjudicacion", "pago", "convenio",
+               "exoneracion", "excepcion_urbanistica", "urbanismo_otros", "declaracion_interes"}
+_EFECTO_POR_RESULTADO = {
+    "autoriza": "otorga", "accede": "otorga", "hace_lugar": "otorga", "parcial": "otorga", "deja_sin_efecto": "deja_sin_efecto",
+    "revoca": "deja_sin_efecto", "modifica": "modifica", "prorroga": "prorroga", "deniega": "no_otorga", "no_accede": "no_otorga",
+    "no_hace_lugar": "no_otorga", "remite_junta": "solicita",
+}
 
 # Offices that issue delegated resolutions (last block of the numero). Names as listed by the source.
 ORGANOS = {
@@ -112,6 +122,8 @@ class Acto:
     motivo: str | None = None           # why: closure reason, fine motive, grounds of an observed expense (joined)
     motivos: list[str] = field(default_factory=list)    # reiteracion_gasto: one code per ground (MOTIVOS_GASTO)
     n_multas: int | None = None         # multa: how many fines it applies or asks the Junta for, `monto` is their sum; None = none, or not stated
+    efecto: str | None = None           # EFECTOS
+    reparto: list[tuple[str, str, float, str]] = field(default_factory=list)   # award to several suppliers: (number, text before it, amount, currency)
     reaplica: bool | None = None        # multa: it annuls or amends a fine and applies one in the same act
 
 
@@ -296,8 +308,9 @@ _SUMMARY_RULES = [(n, t, s, re.compile(p)) for n, t, s, p in [
     ("expropiacion", "expropiacion", None, r"\bEXPROPIA"),
     # naming of streets and public spaces; 'la nueva nomenclatura del puesto' is a job title
     ("nomenclatura", "nomenclatura", None,
+     # not a stall 'con el nombre de fantasía' nor the name of an event
      r"DESIGNA\w* CON (?:EL NOMBRE|LOS NOMBRES)|\bNOMENCLATURA (?:URBANA|DE (?:LAS? )?(?:CALLES?|VIAS?|ESPACIOS?))"
-     r"|COMISION (?:ESPECIAL )?DE NOMENCLATURA|\bCON EL NOMBRE DE\b"),
+     r"|COMISION (?:ESPECIAL )?DE NOMENCLATURA|^(?!.*\bLLAMADAS\b.*\bCON EL NOMBRE).*\bCON EL NOMBRE DE\b(?! FANTASIA)"),
     ("taxi", "permiso_transporte", "taxi",
      r"PERMISO\w* (?:DE |PARA )?(?:LA PRESTACION|TAXI|REMIS)|\bSTX\b|\bSRE \d{3,4}\b"),
     ("exoneracion", "exoneracion", None, r"\bEXONERA(?!\w* DE RESPONSABILIDAD)"),
@@ -522,6 +535,9 @@ _FOLLOW_NEW_ACT_RE = re.compile(
     r"\bY (?:SE )?(?P<verb>APRUEBAN?|APROBAR|AUTORIZAN?|AUTORIZAR|CONTRATAN?|DESIGNAN?|ADJUDICAN?|MODIFICAN?|MODIFICAR)\b"
 )
 
+# '... y se otorga la transferencia', ', autorizar a favor de': a new grant after the annulment or the amendment
+_OTORGA_DE_NUEVO_RE = re.compile(r"(?:\bY|[,;.]) (?:SE )?(?:AUTORIZA|ADJUDICA|OTORGA|CONCEDE|TRANSFIERE|TRANSFERI|AUTORICE)(?:N|R)?\b")
+
 
 _QUOTED_ACT_RE = re.compile(r"\b(?:POR|MEDIANTE) (?:LA|EL|LAS|LOS) (?:CUAL|CUALES|QUE)\b")
 _RECURSO_OUTCOMES = {"no_hace_lugar", "no_accede", "parcial", "hace_lugar"}
@@ -702,6 +718,35 @@ def _principal_monto(text: str, tipo: str) -> tuple[float, str] | None:
         if after:
             return after[0][2], after[0][1]
     return found[0][2], found[0][1]
+
+
+# The suppliers of an award, by the number printed next to each one: 'X SA, RUT: 219999900013, por la suma de $ 1.000'.
+_ID_ADJUDICATARIO_RE = re.compile(
+    r"(?i)\b(?:R\.?U\.?T\b\.?|(?:proveedor|acreedor)(?:a|es)?\b)(?:[^\w$]|[º°ª]|(?:n(?:[uú]mero|ro|o)?|de|con|el|sap|rut)(?![a-záéíóúñ])){0,10}(\d{9,12})(?!\d)")
+_BPS = "2130541600"          # payroll contributions of the supplier, paid in the same act: not another award
+
+
+def reparto(text: str) -> list[tuple[str, str, float, str]]:
+    """(number, text before it, amount, currency) of each supplier when an award names several with an amount for each one.
+
+    The amount is the first one after the supplier, or the one right before it ('$ X a la empresa Y, proveedor Nº ...'). When an
+    earlier amount is the total, they must add up to it. Empty when they do not, or when any supplier has no amount."""
+    ids = [m for m in _ID_ADJUDICATARIO_RE.finditer(text) if not m.group(1).startswith(_BPS)]
+    if len({m.group(1)[:10] for m in ids}) < 2 or len({m.group(1)[:10] for m in ids}) != len(ids):
+        return []
+    montos = _montos(text)
+    previous = [0, *(m.end() for m in ids)]
+    following = [*(m.start() for m in ids[1:]), len(text)]
+    after = [next((f for f in montos if m.end() <= f[0] < end), None) for m, end in zip(ids, following)]
+    before = [next((f for f in reversed(montos) if start <= f[0] < m.start()), None) for m, start in zip(ids, previous)]
+    stated = [f[2] for f in montos if f[0] < ids[0].start()]
+    for found, totals, alone in ((after, stated, True), (before, stated[:-1], None in after)):
+        if None in found or len({f[1] for f in found}) != 1:
+            continue
+        total = sum(f[2] for f in found)
+        if any(abs(total - value) < 1 for value in totals) or (alone and not totals and "CONSORCIO" not in text.upper()):
+            return [(m.group(1), text[max(start, m.start() - 160):m.start()], f[2], f[1]) for m, start, f in zip(ids, previous, found)]
+    return []
 
 
 def _parties(text: str, tipo: str, confirmar: str | None = None, subtipo: str | None = None):
@@ -1296,6 +1341,10 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
     reglas.append(rule)
 
     acto = Acto(organo_emisor=organo, tipo_acto=tipo, subtipo=subtipo, etapa=etapa, resultado=resultado)
+    if tipo in _CON_EFECTO:
+        acto.efecto = _EFECTO_POR_RESULTADO.get(resultado)
+        if rule.startswith("res:deja_sin_efecto+autoriza") or resultado in ("deja_sin_efecto", "modifica") and _OTORGA_DE_NUEVO_RE.search(body):
+            acto.efecto = "reemplaza"
     acto.accion = _accion(tipo, body)
     if acto.accion == "otros" and label:    # 'CLAUSURAR EL LOCAL SITO EN BVAR. ...': the verb went into a false label
         acto.accion = _accion(tipo, summary)
@@ -1350,6 +1399,14 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
         if found:
             acto.monto, acto.moneda = found
             reglas.append(tag)
+    if tipo in ("adjudicacion", "reiteracion_gasto"):
+        acto.reparto = reparto(numeral1)
+        if acto.reparto:                    # the amount of the act is that of all its suppliers, not of the first one
+            total, moneda = round(sum(parte[2] for parte in acto.reparto), 2), acto.reparto[0][3]
+            if acto.monto is None or acto.moneda == moneda and (acto.monto < total or acto.monto in {parte[2] for parte in acto.reparto}):
+                if acto.monto != total:
+                    reglas.append("monto:suma_de_adjudicatarios")
+                acto.monto, acto.moneda = total, moneda
     if tipo == "multa":
         if acto.n_multas is None and resultado in ("sanciona", "remite_junta") and not _MULTAS_SIN_NUMERO_RE.search(summary):
             acto.n_multas = 1
