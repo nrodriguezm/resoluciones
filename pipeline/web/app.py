@@ -225,7 +225,7 @@ with g0 as (
               else '' end as seg
   from actos a join resoluciones r on r.id = a.resolucion_id
   left join entities e on e.id = a.beneficiario_entity_id
-  where a.tipo_acto = 'reiteracion_gasto' {where}
+  where a.tipo_acto = 'reiteracion_gasto' and a.duplicado_de is null {where}
 ), g as (
   select g0.*,
     case when seg = '' then 'sin observación en el texto'
@@ -280,7 +280,7 @@ EXAMPLE_QUERIES = [
      "select e.nombre as norma, count(distinct re.resolucion_id) as resoluciones\n"
      "from entities e join resolucion_entities re on re.entity_id = e.id\nwhere e.tipo = 'norma' group by e.id order by resoluciones desc limit 10"),
     ("Tipos de acto",
-     "select tipo_acto, count(*) as n, count(distinct caso_clave) as casos\nfrom actos group by 1 order by n desc"),
+     "select tipo_acto, count(*) as n, count(distinct caso_clave) as casos\nfrom v_actos group by 1 order by n desc"),
     ("Excepciones de altura, un caso por fila",
      "select anio, etapa_alcanzada, resultado, altura_reglamentaria_m, altura_propuesta_m, padrones,\n"
      "       numero_proyecto, numero_promulgacion, numero_directa\nfrom v_excepciones_altura order by fecha_inicio"),
@@ -308,7 +308,7 @@ def page_home(q: str = ""):
                   if name in ("raw_documents", "resoluciones", "chunks", "entities", "resolucion_entities",
                               "actos", "acto_urbanismo", "multas_transito", "multas_transito_docs")]
     actos = t.sql("Actos por tipo (para los accesos)",
-                  "select tipo_acto, count(*) as n from actos group by 1", cache=True)
+                  "select tipo_acto, count(*) as n from actos where duplicado_de is null group by 1", cache=True)
     by_tipo = {row["tipo_acto"]: row["n"] for row in actos}
     return render("home.html", t, schema=schema, months=months, tables=tables, by_tipo=by_tipo,
                   chart=charts.bars_v([(m["mes"], m["parseadas"], not m["completo"]) for m in months],
@@ -344,7 +344,7 @@ def page_search(q: str = "", modo: str = "hybrid", departamento: str = "", tema:
                "date_from": desde, "date_to": hasta}
     topics = t.tool("Departamentos (para el filtro)", "list_topics", {"limit": 1}, cache=True)
     tipos = t.sql("Tipos de acto (para el filtro)",
-                  "select tipo_acto, count(*) as n from actos group by 1 order by 1", cache=True)
+                  "select tipo_acto, count(*) as n from actos where duplicado_de is null group by 1 order by 1", cache=True)
     active = bool(q or any(filters.values()) or tipo_acto)
     ctx = dict(form=form, departamentos=topics.get("departamentos", []), tipos=tipos, active=active,
                results=[], counts=[], notes=[], error=None)
@@ -381,7 +381,7 @@ def page_search(q: str = "", modo: str = "hybrid", departamento: str = "", tema:
                          "50 mejores resultados.")
         else:
             clauses, params = _category_sql(base.get("filters", {}))
-            clauses.insert(0, "a.tipo_acto = ?")
+            clauses.insert(0, "a.duplicado_de is null and a.tipo_acto = ?")
             params.insert(0, tipo_acto)
             if base.get("fts_match"):
                 clauses.append("r.id in (select rowid from resoluciones_fts where resoluciones_fts match ?)")
@@ -522,7 +522,7 @@ def page_temas():
               for d in topics.get("departamentos", [])]
     tipos = t.sql("Tipos de acto",
                   "select tipo_acto, count(*) as n, count(distinct caso_clave) as casos, "
-                  "sum(confianza = 'alta') as confianza_alta from actos group by 1 order by n desc", cache=True)
+                  "sum(confianza = 'alta') as confianza_alta from actos where duplicado_de is null group by 1 order by n desc", cache=True)
     return render("temas.html", t, deptos=deptos, tipos=tipos, error=topics.get("error"),
                   chart_tipos=charts.bars_h([(r["tipo_acto"], r["n"], "/buscar?" + qs(tipo_acto=r["tipo_acto"]))
                                              for r in tipos], aria="Resoluciones por tipo de acto"),
@@ -641,7 +641,7 @@ def page_gasto(mes: str = ""):
                    "union all select 'factura tardía: «fuera de fecha»', '\"fuera de fecha\"' "
                    "union all select 'excepción de exclusividad: «exclusividad»', 'exclusividad') c "
                    "join resoluciones_fts f on f.resoluciones_fts match c.expr "
-                   "join actos a on a.resolucion_id = f.rowid and a.tipo_acto = 'reiteracion_gasto' "
+                   "join actos a on a.resolucion_id = f.rowid and a.tipo_acto = 'reiteracion_gasto' and a.duplicado_de is null "
                    "join resoluciones r on r.id = f.rowid " + ("where substr(r.fecha, 1, 7) = ? " if mes else "")
                    + "group by 1 order by n desc", p, cache=True)
     lista = t.sql("Listado",
@@ -688,7 +688,7 @@ def page_adjudicaciones(orden: str = "monto_desc"):
     filas = t.sql("Adjudicaciones y ampliaciones, una por resolución",
                   "select a.numero, a.fecha, a.procedimiento, a.resultado, a.empresa, a.beneficiario_entity_id, "
                   "a.licitacion, a.monto, a.moneda, a.confianza, a.resumen, "
-                  "(select r.departamento_norm from resoluciones r where r.numero = a.numero order by r.id desc limit 1) as departamento "
+                  "departamento_norm as departamento "
                   f"from v_adjudicaciones a order by {ADJ_ORDER[orden]} limit 1000")
     totales = t.sql("Totales por moneda (solo resultado = autoriza)",
                     "select moneda, count(*) as n, round(sum(monto), 2) as total, round(max(monto), 2) as mayor "

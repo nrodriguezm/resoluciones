@@ -168,6 +168,14 @@ stage() {  # name [options]: one local stage; its last line goes to the log. Ret
   return "$rc"
 }
 
+local_stages() {  # every stage after the crawl, in order; stops at the first that fails
+  stage parse && stage entities && stage aliases && stage facts || return 1
+  if [ -e "$DATA_DIR/.embed-enabled" ]; then
+    stage embed && stage classify || return 1      # classify needs embeddings
+  fi
+  stage publish         # the sanitized copy that the HTTP server reads; last, so it has all of the above
+}
+
 # Crawl a range and run the local stages on it. Every failure has already slept when it returns.
 #   0 done   1 blocked, site down or broken: retry   2 documents pending: retry   3 only listings failed: retry
 process_range() {  # from to [extra crawl options]
@@ -207,15 +215,12 @@ process_range() {  # from to [extra crawl options]
   elif grep -q 'failed_dates=' <<<"$last_line"; then
     incomplete=3
   fi
-  stage parse
-  stage entities
-  stage aliases
-  stage facts
-  if [ -e "$DATA_DIR/.embed-enabled" ]; then
-    stage embed
-    stage classify      # needs embeddings
-  fi
-  stage publish         # the sanitized copy that the HTTP server reads; last, so it has all of the above
+  # A stage that fails leaves the database half updated: nothing is published and no state file advances. Only the
+  # stages are tried again, never the crawl, so a broken stage asks nothing of the site.
+  until local_stages; do
+    log "$1..$2: a stage failed, nothing published; sleeping 15 min before running the stages again"
+    nap 900 "waiting after a failed stage"
+  done
   if [ "$incomplete" != 0 ]; then
     log "range $1..$2 is incomplete (documents or listings missing); sleeping 30 min before retrying it"
     nap 1800 "waiting to retry an incomplete range"

@@ -3,19 +3,19 @@
 High-level roadmap. The live version is the tracking issue on GitHub (#37, "Roadmap") with one epic per
 track and the work items as sub-issues; this file explains the order and the reasons.
 
-Snapshot (2026-12-31): May to December 2026 ingested and processed (about 9,000 resolutions, 262,000
-traffic-fine rows); the retrieval loop is walking back to 2022. The pipeline was merged to `main` in PR #21.
+Snapshot (2027-01-01): about 53,000 resolutions and 1.7 million traffic-fine rows loaded; the loop runs on spider1 and
+`reso status` says where it is. The query server is live there too and a chat bot hosted elsewhere reads from it.
 
 ## Tracks
 
 | Track | Goal | State |
 |---|---|---|
-| A. Ingestion and coverage (#23) | every resolution from 2022 on, kept fresh daily, under 50 GB | running; about 55 h of crawl left at the rate the site tolerates |
+| A. Ingestion and coverage (#23) | every resolution from 2022 on, kept fresh daily, under 50 GB | running (`reso status`) |
 | B. Facts and classification (#24) | each resolution has a kind of act and its key fields, in SQL | working; known errors listed in #22 |
-| C. Search and query tools (#25) | keyword + semantic + SQL, one tool registry, MCP server | working, validated locally |
+| C. Search and query tools (#25) | keyword + semantic + SQL, one tool registry, MCP server | working, live over HTTP |
 | D. Chatbot (#26) | answer catalog questions from Telegram with checked numbers | works locally (`reso ask`); Telegram never run with a real token |
 | E. Products (#27) | web explorer, alerts and digest, traffic fines, further use cases | first versions working |
-| F. Deployment (#28) | run loop, MCP server and bot on spider1; survive reboots | studied, not executed (`docs/deploy-spider1.md`) |
+| F. Deployment (#28) | run loop, MCP server and bot on spider1; survive reboots | loop and MCP server running (`docs/deploy-spider1.md`); Telegram bot not deployed |
 
 ## Order of work
 
@@ -27,11 +27,11 @@ traffic-fine rows); the retrieval loop is walking back to 2022. The pipeline was
    the single-crawler lock, log rotation, a heartbeat with a Docker healthcheck, `reso status`, and an explicit
    keep-current mode for when the backfill reaches January 2022 (two checks per working day of the last two
    months, a weekly one of the last three for the offices that publish late; `docs/deploy-spider1.md`).
-4. **Fix the facts that the headline questions depend on** (#22): the height-exception view misses
-   at least one case; exemptions and appeals views need tighter definitions.
+4. **Fix the facts that the headline questions depend on** (#22): nine replays of the catalog so far; what each
+   changed is in `docs/querying.md`, by facts version.
 5. **Go live on Telegram** (D), once the owner provides a new bot token and the allowed user IDs.
    Choose the answer model with `reso eval` numbers, not by default.
-6. **Deploy to spider1** (F) if approved.
+6. ~~Deploy to spider1~~ Done for the loop and the query server (F).
 7. **Products** (E) in the order of `docs/insights/mvp-proposals.md`: observed-spending monitor,
    digest, awards table, urban-exceptions register. Several are only meaningful with years of data.
 
@@ -50,7 +50,7 @@ traffic-fine rows); the retrieval loop is walking back to 2022. The pipeline was
 - Telegram token and allowed users; where the bot runs.
 - Answer model and budget (Opus measured at about USD 0.55 per question at list price).
 - Whether to send resolution text to an API for the optional classification pass (#5).
-- spider1 deployment: go or no-go, and what to do with the unused Postgres container.
+- What to do with the unused Postgres container on spider1.
 
 ## Known limits
 

@@ -1,4 +1,4 @@
-"""Rule-based classification of what a resolution does (extractor 'facts-v6').
+"""Rule-based classification of what a resolution does (extractor 'facts-v8').
 
 Input: numero, tema, resumen, texto, expediente. Output: one `Acto` (and an `Urbanismo` for the
 building-parameter cases). No model, no database: regex over the official one-line summary first
@@ -23,7 +23,7 @@ from pipeline.transforms.entity_extractor import (
     norm_expediente, norm_monto, norm_padron, norm_resolucion, norm_text,
 )
 
-EXTRACTOR = "facts-v7"
+EXTRACTOR = "facts-v8"
 
 TIPOS_ACTO = (
     "multas_transito_lote", "multa", "clausura", "acceso_informacion", "datos_personales", "recurso",
@@ -74,6 +74,8 @@ class Urbanismo:
     exoneracion_pct: float | None = None
     a_pagar_pct: float | None = None
     a_pagar_ui: float | None = None
+    precio_compensatorio_2: float | None = None     # the second appraisal (retorno de valorización) and its percentage
+    a_pagar_pct_2: float | None = None
     notes: str | None = None
     regimen_altura: str | None = None     # 'apartamiento' | 'decreto_37912', only when supera_altura
 
@@ -109,6 +111,8 @@ class Acto:
     accion: str | None = None           # what is done to the closure / the transport permit (ACCIONES)
     motivo: str | None = None           # why: closure reason, fine motive, grounds of an observed expense (joined)
     motivos: list[str] = field(default_factory=list)    # reiteracion_gasto: one code per ground (MOTIVOS_GASTO)
+    n_multas: int | None = None         # multa: how many fines it applies, `monto` is their sum; None = not applied or not stated
+    reaplica: bool | None = None        # multa: it annuls or amends a fine and applies one in the same act
 
 
 # --------------------------------------------------------------------------- helpers
@@ -490,7 +494,7 @@ _NEGATIVE = [(n, re.compile(p)) for n, p in [
     ("no_hace_lugar", r"\bNO (?:SE )?HAC\w+ LUGAR|\bNO HA LUGAR|\bSE DESESTIMAN?\b|\bDESESTIMAR\b|\bSE RECHAZAN?\b|\bRECHAZAR\b"
      r"|\bNO SE HACE AL? RECURSO"),
     ("no_accede", r"\bNO (?:SE )?ACCEDE\w*|^NO ACCESO A\b|\bSE DECLARA RESERVADA LA INFORMACION|\bDECLARAR RESERVADA LA INFORMACION"),
-    ("deniega", r"\bNO (?:SE )?AUTORIZA\w*|\bSE DENIEGAN?\b|\bDENEGAR\b|\bNO (?:SE )?APRUEBA\w*|\bNO (?:SE )?CONCEDE\w*|\bNO (?:SE )?OTORGA\w*"),
+    ("deniega", r"\bNO (?:SE )?AUTORIZA(?!D[OA]S?\b)\w*|\bSE DENIEGAN?\b|\bDENEGAR\b|\bNO (?:SE )?APRUEBA\w*|\bNO (?:SE )?CONCEDE\w*|\bNO (?:SE )?OTORGA\w*"),
 ]]
 _SPECIFIC = [(n, re.compile(p)) for n, p in [
     ("parcial", r"\b(?:SE )?HACE\w* LUGAR,? PARCIALMENTE|\b(?:SE )?ACCEDE\w* PARCIALMENTE|\bPARCIALMENTE (?:A|AL) (?:LA |EL |LO )?(?:SOLICITUD|RECURSO|PETICION|PETICIONADO)"),
@@ -540,6 +544,29 @@ _AMPLIA_ACCESO_RE = re.compile(r"^(?:SE )?AMPLIAR?\b.{0,20}\bSOLICITUD DE ACCESO
 
 # A fine whose summary puts something between the verb and the fine ('Aplicar al permiso ..., una multa de 35 UR'), counts
 # them ('Aplicar tres multas') or has a typing slip ('Se aplica unta multa', 'SE PLICA'): the operative part says what it does.
+# 'Delegar en los Directores ... la facultad de aplicar multas de hasta 10 U.R.': nobody is fined.
+_DELEGA_MULTAS_RE = re.compile(r"\bDELEGA\w*\b.{0,400}?\bFACULTAD\w* DE (?:APLICAR|IMPONER) MULTAS\b")
+# 'Dejar sin efecto la multa aplicada al vehículo X ... y aplicarla al Sr. Y', '... y se aplica una multa de UR 20 a Z'.
+_REAPLICA_RE = re.compile(r"\bY (?:SE )?APLICA(?:R|RLAS?|RLES?|N)?\b")
+# 'Se aplican nueve multas de UR 50', '2 (dos) multas de UR 50 cada una', 'dos multas de UR 75 y UR 75'.
+_NUMEROS = {n: i for i, n in enumerate("DOS TRES CUATRO CINCO SEIS SIETE OCHO NUEVE DIEZ ONCE DOCE".split(), start=2)}
+_VARIAS_MULTAS_RE = re.compile(
+    rf"\bAPLICA\w* (?:DE )?(?P<n>\d{{1,2}}|{'|'.join(_NUMEROS)})(?: \(\w+\))? MULTAS DE (?:UR|U\.R\.?) ?(?P<ur>\d+(?:,\d+)?)\b"
+    r"(?P<otra>(?: \([^)]*\))? Y (?:UR|U\.R\.?) ?(?P<ur2>\d+(?:,\d+)?))?")
+_MULTAS_SIN_NUMERO_RE = re.compile(r"\b(?:APLICA\w*|IMPONE\w*) (?:LAS )?MULTAS\b")
+
+
+def _varias_multas(summary: str) -> tuple[int, float] | None:
+    """(how many, total in UR) when the summary applies several fines of one amount; else None."""
+    m = _VARIAS_MULTAS_RE.search(summary)
+    if m is None:
+        return None
+    n = int(m.group("n")) if m.group("n").isdigit() else _NUMEROS[m.group("n")]
+    if n < 2 or (m.group("otra") and (n != 2 or m.group("ur2") != m.group("ur"))):
+        return None
+    return n, round(n * float(m.group("ur").replace(",", ".")), 2)
+
+
 _MULTA_CUERPO = [(name, re.compile(p)) for name, p in [
     ("deja_sin_efecto", r"\bDEJAR SIN EFECTO\b"),
     ("modifica", r"\b(?:INCORPORAR|MODIFICAR|AMPLIAR|RECTIFICAR)\b[^;]{0,40}\bRESOLUCION"),
@@ -829,10 +856,11 @@ _D37912_ALTURA_RE = re.compile(
     r"(?i)mayor\s+aprovechamiento|superaci[oó]n\s+de\s+(?:las?\s+)?alturas?|altura\s+excepcional|alturas\s+en\s+avenidas"
 )
 _NIVELES_RE = re.compile(r"(?i)(?:alcanzando|altura)[^.;]{0,90}?\b(?:y|con)\s+(?:\w+\s+)?(?P<n>\d{1,2})\s+niveles")
+# 'U.I. 2:873.200' or, in a few acts, '2.873.200 UI'. Read it with _ui().
+_UI_MILES = r"\d{1,3}(?:[.:]\d{3})+(?:,\d{1,2})?"
+_UI_NUM = rf"(?:U\.?\s?I\.?\s*(?P<n>{_UI_MILES}|\d+(?:,\d{{1,2}})?)|(?<![\d.:])(?P<n2>{_UI_MILES})\s*U\.?\s?I\b)"
 _UI_RE = re.compile(
-    r"(?i)(?:mayor\s+aprovechamiento|precio\s+compensatorio|tasaci[oó]n|monto)[^.;]{0,160}?"
-    r"U\.?\s?I\.?\s*(?P<n>\d{1,3}(?:[.:]\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?)"
-)
+    rf"(?i)(?:mayor\s+aprovechamiento|precio\s+compensatorio|tasaci[oó]n|monto)[^.;]{{0,160}}?{_UI_NUM}")
 _EXON_PCT_RE = re.compile(r"(?i)exoner\w+\s+(?:el\s+)?(?:pago\s+del\s+)?(?P<n>\d{1,3})\s*%")
 _SIN_PRECIO_RE = re.compile(r"(?i)sin\s+pago\s+del\s+precio\s+compensatorio|exonerad[oa]\s+del\s+precio\s+compensatorio")
 # Until 2025 no act gives the percentage: 'le alcanza lo establecido en el Art. D.223.40.7 ..., por lo que no le
@@ -849,11 +877,10 @@ _EXON_TOTAL_RE = re.compile(
 _REDUCCION_RE = re.compile(r"(?i)reducci[oó]n\s+del\s+precio\s+compensatorio\s+del\s+(?P<n>\d{1,3})\s*%")
 # The price fixed is an appraisal: 'U.I. 95.062.515 ..., debiendo los solicitantes realizar el pago correspondiente del 10% de
 # la suma indicada, equivalente a U.I. 9.506.251,5'. An act can order two, mayor aprovechamiento and retorno de valorización.
-_UI_NUM = r"U\.?\s?I\.?\s*(?P<n>\d{1,3}(?:[.:]\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?)"
 _A_PAGAR_RE = re.compile(
     r"(?i)\bpago\s+(?:correspondiente\s+)?(?:del|al|de)\s+(?P<pct>\d{1,3}(?:,\d+)?)\s*%[^;%]{0,60}?\bsuma\s+indicada"
     rf"(?:,?\s*equivalente\s+a\s+{_UI_NUM})?")
-_TASACION_RE = re.compile(rf"(?i)\bretorno\s+de\s+valorizaci[oó]n(?:es)?\s+por\s+la\s+suma\s+de\s+{_UI_NUM}")
+_TASACION_RE = re.compile(rf"(?i)\bretorno\s+de\s+valorizaci[oó]n(?:es)?\s+por\s+(?:la\s+suma\s+de\s+)?{_UI_NUM}")
 _A_PAGAR_TODO_RE = re.compile(rf"(?i)\brealizar\s+el\s+pago\s+de\s+{_UI_NUM}[^;]{{0,160}}?precio\s+compensatorio")
 _EMPADRONADO_RE = re.compile(r"(?i)empadronado\s+(?:con\s+el\s+)?N\S{0,3}\s*(\d{1,3}(?:\.\d{3})+|\d{3,7})")
 # 'los predios empadronados con los Nos. 17.644, 17.645 y 425.507'
@@ -920,22 +947,24 @@ def _padrones(text: str) -> list[str]:
     return list(dict.fromkeys(value for value in map(norm_padron, found) if value))
 
 
-def _a_pagar(texto: str, precio: float | None) -> tuple[float | None, float | None]:
-    """(percentage, amount in UI) that the act orders to pay, before any reduction. The percentage is the one of the
-    first price, the one in precio_compensatorio; the amount adds the prices of both concepts."""
-    def ui(match) -> float | None:
-        value = norm_monto("UI", match.group("n")) if match.group("n") else None
-        return float(value.split()[1]) if value else None
+def _ui(match: re.Match | None) -> float | None:
+    """The amount in UI of a match of _UI_NUM."""
+    number = match and (match.group("n") or match.group("n2"))
+    value = norm_monto("UI", number) if number else None
+    return float(value.split()[1]) if value else None
 
+
+def _a_pagar(texto: str, precio: float | None) -> tuple[float | None, float | None, float | None]:
+    """(percentage, amount in UI, percentage of the second concept) that the act orders to pay, before any reduction.
+    The first percentage is the one of the price in precio_compensatorio; the amount adds both concepts."""
     pagos = list(_A_PAGAR_RE.finditer(texto))
     if not pagos:
-        todo = _A_PAGAR_TODO_RE.search(texto)
-        return None, ui(todo) if todo else None
-    pct = float(pagos[0].group("pct").replace(",", "."))
-    montos = [ui(m) for m in pagos]
+        return None, _ui(_A_PAGAR_TODO_RE.search(texto)), None
+    pct, *otros = [float(m.group("pct").replace(",", ".")) for m in pagos]
+    montos = [_ui(m) for m in pagos]
     if len(pagos) == 1 and montos[0] is None and precio is not None:
         montos = [round(precio * pct / 100, 2)]
-    return pct, None if None in montos else round(sum(montos), 2)
+    return pct, None if None in montos else round(sum(montos), 2), otros[0] if otros else None
 
 
 def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
@@ -975,10 +1004,7 @@ def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
     u.niveles = max(niveles) if niveles else None
     padrones = _padrones(resumen) or _padrones(texto)
     u.padrones = ",".join(padrones[:12]) or None
-    ui = _UI_RE.search(both)
-    if ui:
-        value = norm_monto("UI", ui.group("n"))
-        u.precio_compensatorio = float(value.split()[1]) if value else None
+    u.precio_compensatorio = _ui(_UI_RE.search(both))
     pct = _EXON_PCT_RE.search(both)
     if pct and "compensatorio" in both.lower():
         u.exoneracion_pct = float(pct.group("n"))
@@ -989,10 +1015,12 @@ def _urbanismo(resumen: str, texto: str, subtipo: str | None) -> Urbanismo:
         u.exoneracion_pct = 100.0
     elif reduccion := _REDUCCION_RE.search(f"{resumen}\n{operativa(texto)}"):
         u.exoneracion_pct = float(reduccion.group("n"))
-    if u.precio_compensatorio is None and (tasacion := _TASACION_RE.search(operativa(texto))):
-        value = norm_monto("UI", tasacion.group("n"))
-        u.precio_compensatorio = float(value.split()[1]) if value else None
-    u.a_pagar_pct, u.a_pagar_ui = _a_pagar(operativa(texto), u.precio_compensatorio)
+    retorno = _ui(_TASACION_RE.search(operativa(texto)))
+    if u.precio_compensatorio is None:
+        u.precio_compensatorio = retorno
+    elif retorno != u.precio_compensatorio:
+        u.precio_compensatorio_2 = retorno
+    u.a_pagar_pct, u.a_pagar_ui, u.a_pagar_pct_2 = _a_pagar(operativa(texto), u.precio_compensatorio)
     u.notes = ", ".join(name for name, pattern in _NOTE_CUES if pattern.search(both)) or None
     return u
 
@@ -1245,6 +1273,8 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
     if (tipo in ("proyecto_decreto", "promulgacion") or (tipo == "urbanismo_otros" and etapa in ("proyecto_decreto", "promulgacion"))) \
             and _URBANISTICA_CUERPO_RE.search(norm_text(f"{visto(texto)}\n{operativa(texto)}")):
         tipo, subtipo, rule, source = "excepcion_urbanistica", None, "tipo:cuerpo:urbanistica", "cuerpo"
+    if tipo == "multa" and _DELEGA_MULTAS_RE.search(summary):
+        tipo, subtipo, rule, source = "otros", None, "tipo:delega_multas", ""
     reglas.append(rule)
     if tipo == "multas_transito_lote":
         etapa = "delegada" if organo != "INTENDENTE" else "directa"
@@ -1312,9 +1342,17 @@ def classify(*, numero: str | None, resumen: str | None, texto: str | None, tema
             del_acto = _ur_distintas(numeral1)
             if len(del_acto) == 1 and len(_ur_distintas(resumen)) == 1 and del_acto != {found[0]}:
                 found, tag, monto_en_conflicto = (del_acto.pop(), "UR"), "monto:dispositivo_difiere_del_resumen", True
+        if found and tipo == "multa" and resultado in ("sanciona", "remite_junta") and not monto_en_conflicto:
+            varias = _varias_multas(summary)
+            if varias:
+                acto.n_multas, found, tag = varias[0], (varias[1], "UR"), f"{tag};monto:varias"
         if found:
             acto.monto, acto.moneda = found
             reglas.append(tag)
+    if tipo == "multa":
+        if acto.n_multas is None and resultado == "sanciona" and not _MULTAS_SIN_NUMERO_RE.search(summary):
+            acto.n_multas = 1
+        acto.reaplica = resultado in ("deja_sin_efecto", "modifica") and bool(_REAPLICA_RE.search(summary))
     if tipo in ("adjudicacion", "multa", "reiteracion_gasto", "pago", "recurso"):
         acto.licitacion = _licitacion(resumen) or (_licitacion(numeral1) if tipo == "adjudicacion" else None)
 

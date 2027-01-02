@@ -18,6 +18,7 @@ Lotus Domino "gestar" site, ISO-8859-1 HTML.
 ```bash
 uv sync
 uv run reso run --from 2026-12-21 --to 2026-12-29     # crawl -> parse -> entities -> aliases -> facts -> embed -> classify
+uv run reso publish                                   # the sanitized copy that `reso mcp --http` serves
 uv run reso search "permisos para taxis" --depto MOVILIDAD
 uv run reso topics
 uv run reso entity "nombre o empresa"
@@ -40,9 +41,12 @@ Data lives in `data/` (gitignored): `data/raw/YYYY/MM/<unid>.html`, `data/resolu
 | Facts | `reso facts` | `resoluciones` | `actos`, `acto_urbanismo`, `multas_transito`, `v_*` views |
 | Embed | `reso embed` | `resoluciones` | `chunks`, `chunks_vec` |
 | Classify | `reso classify` | `actos`, embeddings | `cls_labels` |
+| Publish | `reso publish` | the whole database | `data/serve/resoluciones.db`: the sanitized copy for the HTTP server |
 | Search | `reso search / topics / entity / related / stats` | all | nothing |
 
-Every stage is idempotent, resumable, and logs a row to `pipeline_runs`.
+Every stage is idempotent, resumable, and logs a row to `pipeline_runs`. `reso run` does not publish; the loop does.
+Optional input: `data/ruts.csv`, the national supplier register, with which `reso aliases` gives RUTs to companies by name
+(`docs/coherence.md`).
 
 Data quality, applied on the way in:
 
@@ -71,7 +75,7 @@ The retrieval loop is `scripts/backfill.sh [START_YEAR] [MAX_GB]`: it walks mont
 every stage, and then re-checks the last months on a schedule. It waits when the site's bot protection
 answers, and a lock refuses a second crawler (exit code 4). `reso status` shows its state without a request.
 
-Roadmap: `docs/plan.md`. Deployment study (not executed): `docs/deploy-spider1.md`.
+Roadmap: `docs/plan.md`. Deployment (loop and query server running; gateway only studied): `docs/deploy-spider1.md`.
 
 ## Privacy
 

@@ -513,7 +513,7 @@ def test_plates_and_parcels_are_copied_as_they_are(full):
 
 
 def test_only_the_ruts_of_natural_persons_are_masked(full):
-    """A flagged party is not enough: the number of a company, or one that nothing proves, stays."""
+    """The number of a company stays in the texts; one of a flagged party that nothing proves is masked."""
     persona, socia, empresa, dudosa, mixta = (f"2199990{n}0011" for n in range(1, 6))
     texts = {persona: "a la empresa Fulana Inventada, C.I. 4.111.222-0, RUT ", socia: "a la Sra. Zutana Rarísima, RUT Nº ",
              empresa: "a la empresa Hilados Ficticios SA, RUT ", dudosa: "al proveedor Solares del Campo, RUT ",
@@ -528,21 +528,21 @@ def test_only_the_ruts_of_natural_persons_are_masked(full):
         c.execute("update resoluciones set texto = texto || ? where id = 1", (f" RUT {persona[:2]} {persona[2:8]} {persona[8:]} y otros",))
         c.execute("update actos set beneficiario_rut = ? where resolucion_id = 1", (persona,))
         c.execute("update actos set beneficiario_rut = ? where resolucion_id = 2", (empresa,))
-        assert publish.ruts_de_personas(c, "main") == {persona, socia}
+        assert publish.ruts_de_personas(c, "main") == {persona, socia, dudosa}
     target = public.serve_db_path()
     metrics = publish.build(full, target, publish.load_key(), processes=1)
-    assert metrics["ruts_de_personas"] == 2
+    assert metrics["ruts_de_personas"] == 3
     with sqlite3.connect(target) as c:
         resumen, texto = c.execute("select resumen, texto from resoluciones where id = 1").fetchone()
-        assert persona not in resumen and socia not in resumen and all(r in resumen for r in (empresa, dudosa, mixta))
+        assert all(r not in resumen for r in (persona, socia, dudosa)) and all(r in resumen for r in (empresa, mixta))
         assert persona[2:8] not in texto
-        assert dict(c.execute("select actor_id, rut from actores where actor_id > 900")) == {901: None, 902: None, 903: empresa, 904: dudosa, 905: mixta}
+        assert dict(c.execute("select actor_id, rut from actores where actor_id > 900")) == {901: None, 902: None, 903: empresa, 904: None, 905: None}
         assert c.execute("select beneficiario_rut from actos where resolucion_id in (1, 2) order by 1").fetchall() == [(None,), (empresa,)]
         values = dict(c.execute("select id, valor_norm || nombre from entities where id > 900"))
         assert values[901].startswith("RUT:") and not any(ch.isdigit() for ch in values[901] + values[902]) and empresa in values[903]
 
 
-def test_what_proves_that_a_rut_is_of_a_person(full):
+def test_only_a_sign_of_a_company_keeps_the_rut_of_a_flagged_party(full):
     persona, lexico, rara, santa, registrada, unipersonal, suelta = (f"2199980{n}0011" for n in range(1, 8))
     with sqlite3.connect(full) as c:
         for n in range(3):
@@ -559,7 +559,7 @@ def test_what_proves_that_a_rut_is_of_a_person(full):
         c.execute("update resoluciones set resumen = ? where id = 1", (f"la empresa unipersonal Taller Raro, RUT {unipersonal}",))
         c.execute("create table if not exists rut_registro (rut text primary key, nombre text, estado text, nombre_norm text)")
         c.execute("insert into rut_registro values (?, 'x', 'ACTIVO', 'x')", (registrada,))
-        assert publish.ruts_de_personas(c, "main") == {persona, lexico, rara, unipersonal}
+        assert publish.ruts_de_personas(c, "main") == {persona, lexico, rara, santa, suelta, unipersonal}
 
 
 @pytest.mark.parametrize("text", ["RUT 219999910011", "RUT 21 999991 0011", "RUT 219.999.910.011", "RUT 21-999991-001-1", "Nº 12 219999910011"])

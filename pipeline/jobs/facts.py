@@ -29,11 +29,15 @@ _ADDED_COLUMNS = [
     ("acto_urbanismo", "regimen_altura", "text"),
     ("acto_urbanismo", "a_pagar_pct", "real"),
     ("acto_urbanismo", "a_pagar_ui", "real"),
+    ("acto_urbanismo", "precio_compensatorio_2", "real"),
+    ("acto_urbanismo", "a_pagar_pct_2", "real"),
     ("multas_transito", "regimen", "text"),
     ("multas_transito", "dudosa", "integer not null default 0"),
     ("actos", "accion", "text"),
     ("actos", "motivo", "text"),
     ("actos", "duplicado_de", "integer"),
+    ("actos", "n_multas", "integer"),
+    ("actos", "reaplica", "integer"),
 ]
 
 
@@ -99,12 +103,13 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
     conn.execute(
         "insert into actos (resolucion_id, organo_emisor, tipo_acto, subtipo, etapa, resultado, decreto_numero, "
         "resolucion_origen, monto, moneda, beneficiario_entity_id, beneficiario_nombre, beneficiario_rut, licitacion, "
-        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "n_personas, caso_clave, confianza, reglas, extractor, payload_hash, sin_entidades, accion, motivo, n_multas, reaplica) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (rid, acto.organo_emisor, acto.tipo_acto, acto.subtipo, acto.etapa, acto.resultado, acto.decreto_numero,
          acto.resolucion_origen, acto.monto, acto.moneda, entity_id, acto.beneficiario_nombre, acto.beneficiario_rut,
          acto.licitacion, n_personas, acto.caso_clave, acto.confianza, ";".join(acto.reglas), VERSION,
-         row["payload_hash"], 0 if has_entities else 1, acto.accion, acto.motivo),
+         row["payload_hash"], 0 if has_entities else 1, acto.accion, acto.motivo, acto.n_multas,
+         None if acto.reaplica is None else int(acto.reaplica)),
     )
     if acto.motivos:
         conn.executemany("insert or ignore into acto_motivos (resolucion_id, motivo) values (?, ?)",
@@ -118,10 +123,10 @@ def store(conn, row, acto: ac.Acto, multas: mp.MultasDoc | None) -> None:
         conn.execute(
             "insert into acto_urbanismo (resolucion_id, tipo_modificacion, altura_reglamentaria_m, altura_propuesta_m, "
             "niveles, supera_altura, padrones, precio_compensatorio, exoneracion_pct, notes, regimen_altura, "
-            "a_pagar_pct, a_pagar_ui) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "a_pagar_pct, a_pagar_ui, precio_compensatorio_2, a_pagar_pct_2) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rid, u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
              int(u.supera_altura), u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
-             u.a_pagar_pct, u.a_pagar_ui),
+             u.a_pagar_pct, u.a_pagar_ui, u.precio_compensatorio_2, u.a_pagar_pct_2),
         )
     e = acto.expropiacion
     if e is not None:

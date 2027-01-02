@@ -248,7 +248,9 @@ def test_views_group_one_company_under_all_its_names(conn):
         columns = [row[1] for row in conn.execute(f"pragma table_info({view})")]
         at = columns.index("actor_id")
         assert columns[at:at + 4] == ACTOR_COLUMNS, view
-        assert columns[at + 4:] == (["accion", "motivo", "actor_rut"] if view == "v_actos" else []), view   # appended later, last
+        later = {"v_actos": ["accion", "motivo", "actor_rut"], "v_adjudicaciones": ["actor_rut"],
+                 "v_multas": ["actor_rut", "n_multas", "reaplica"]}
+        assert columns[at + 4:] == later[view], view                                  # appended later, last
     by_name = dict(conn.execute("select beneficiario_nombre, count(*) from v_actos where tipo_acto = 'reiteracion_gasto' group by 1"))
     assert by_name == {"Bordados Quimera": 1, "Taller Quimera": 1}                  # the split the raw name gives
     by_actor = conn.execute("select actor_ranking, count(distinct actor_id), count(*) from v_actos "

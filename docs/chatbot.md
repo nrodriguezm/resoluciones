@@ -181,17 +181,18 @@ rejected); the unit will keep restarting until it is fixed, so check the journal
 ## 3. The same tools for other bots (HTTP MCP)
 
 ```bash
+uv run reso publish                                         # once: the sanitized copy the server reads
 uv run reso mcp --http 127.0.0.1:8765                       # http://127.0.0.1:8765/mcp
-uv run reso mcp --http 100.x.y.z:8765 --allow-host mybox.tailnet-name.ts.net   # Tailscale address
+RESO_MCP_TOKEN=... uv run reso mcp --http 100.x.y.z:8765 --allow-host mybox.tailnet-name.ts.net   # Tailscale address
 ```
 
-Streamable HTTP on `/mcp`, stateless, JSON responses, the same 10 tools as stdio. **There is
-no authentication.** Bind it to loopback, or to the machine's Tailscale/VPN address when the
-consumer runs elsewhere; never to `0.0.0.0` or a public interface. Requests whose `Host`
+Streamable HTTP on `/mcp`, stateless, JSON responses, the same 10 tools as stdio. **Every
+request needs `Authorization: Bearer $RESO_MCP_TOKEN`**; without a token set the server only binds to
+loopback and only answers direct local requests (`docs/querying.md`, "HTTP server"). Requests whose `Host`
 header is not loopback, the bind address or a name given with `--allow-host` /
 `RESO_MCP_ALLOWED_HOSTS` are rejected with 421 (DNS-rebinding protection). The tools are
-read-only, so the exposure is "anyone who can reach the port can read the database and spend
-CPU on queries".
+read-only and see the sanitized copy, so the exposure is "whoever has the token can read that copy and spend CPU
+on queries".
 
 Checked locally with curl: `initialize`, `tools/call sql_query`, and the 421 on a foreign Host.
 

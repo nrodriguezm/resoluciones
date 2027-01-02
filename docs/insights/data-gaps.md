@@ -1,5 +1,9 @@
 # Data gaps and extraction problems
 
+> **Snapshot of 2026-12-31**, written with 1,264 resolutions loaded, kept as the record of that analysis. Several gaps
+> described here are fixed since then (the backfill that reported empty months, kinds of act, the plate parser, amounts
+> and roles) and the figures are not current: query the database, and see `docs/querying.md` and issue #37 for the state.
+
 Ordered by how much each one limits the products in `mvp-proposals.md`. Evidence was gathered on
 2026-12-31 with the corpus at 1,264 resolutions (2026-08-06 to 2026-12-30; December 2026 complete with
 1,041). Queries run with `uv run reso sql "..."`. Finding numbers refer to `findings.md`.

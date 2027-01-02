@@ -151,7 +151,7 @@ def record_hits(conn, digest: dict) -> int:
 def _general(conn, since: str, until: str, top: int) -> dict:
     span = (since, until)
     in_period = "r.fecha >= ? and r.fecha <= ?"
-    base = f"from actos a join resoluciones r on r.id = a.resolucion_id where {in_period}"
+    base = f"from actos a join resoluciones r on r.id = a.resolucion_id where a.duplicado_de is null and {in_period}"
     by_tipo = [tuple(row) for row in conn.execute(
         f"select a.tipo_acto, count(*) {base} group by 1 order by 2 desc, 1", span)]
     unclassified = conn.execute(
@@ -174,13 +174,13 @@ def _general(conn, since: str, until: str, top: int) -> dict:
         (*span, top))]
     reit_org = [tuple(row) for row in conn.execute(
         f"select coalesce(o.nombre, a.organo_emisor), count(*) from actos a join resoluciones r on r.id = a.resolucion_id "
-        f"left join organos o on o.codigo = a.organo_emisor where {in_period} and a.tipo_acto = 'reiteracion_gasto' "
+        f"left join organos o on o.codigo = a.organo_emisor where a.duplicado_de is null and {in_period} and a.tipo_acto = 'reiteracion_gasto' "
         "group by 1 order by 2 desc limit 5", span)]
     urban = [dict(row) for row in conn.execute(
         "select r.numero, r.fecha, r.source_url, a.etapa, a.resultado, u.tipo_modificacion, u.supera_altura, "
         "u.altura_reglamentaria_m, u.altura_propuesta_m, r.resumen "
         f"from actos a join resoluciones r on r.id = a.resolucion_id "
-        f"left join acto_urbanismo u on u.resolucion_id = a.resolucion_id where {in_period} "
+        f"left join acto_urbanismo u on u.resolucion_id = a.resolucion_id where a.duplicado_de is null and {in_period} "
         "and a.tipo_acto = 'excepcion_urbanistica' order by coalesce(u.supera_altura, 0) desc, r.fecha desc, r.numero",
         span)]
     low_by = [tuple(row) for row in conn.execute(

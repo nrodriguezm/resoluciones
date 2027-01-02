@@ -228,6 +228,13 @@ def test_firmante_field_is_used_for_signers():
                         ("persona", "ULISES RENZO MALDONADO IRIGOYEN", "firmante")}
 
 
+def test_staff_table_rows_with_an_old_number_or_a_check_digit_apart():
+    text = ("C.I. | NOMBRE | DESTINO\n911122 | RAMIRO ZUBIZARRETA | 8000 - CULTURA\n9333444 8 | NOELIA BENGOECHEA | 15\n"
+            "Pedido | Proveedor\n123456 | Ficticia Uruguay SA | $ 10\n2.- Comuníquese.-")
+    ms = extract_entities(text, resumen="Se contrata.")
+    assert keys(ms, "ci") == {("ci", "911122", "nomina"), ("ci", "9333444", "nomina")}
+
+
 def test_staff_table_rows():
     text = (
         "1º.- Contratar a los/as siguientes ciudadanos/as:\n"

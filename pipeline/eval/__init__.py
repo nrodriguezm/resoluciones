@@ -243,6 +243,8 @@ def run_recipe(case: dict, known: dict[str, str] | None = None) -> Truth:
             truth.variables = rows[0]
             truth.question = case["question"].format(**truth.variables)
         arguments = dict(case["recipe"].get("arguments") or {})
+        if case["recipe"]["tool"] == "sql_query":      # a count of rows must not stop at the default 200
+            arguments.setdefault("max_rows", core.SQL_MAX_ROWS_HARD)
         if truth.variables and case["recipe"]["tool"] == "sql_query":
             arguments["params"] = {k: v for k, v in truth.variables.items() if f":{k}" in arguments["sql"]}
         result = core.call_tool(case["recipe"]["tool"], arguments)

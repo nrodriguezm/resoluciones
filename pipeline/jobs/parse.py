@@ -10,7 +10,7 @@ alias map (db.refresh_derived), so editing the map never needs a re-parse.
 
 A re-parse only invalidates what depends on the fields that actually changed: chunks (and
 their embeddings) when resumen, texto or tema differ, entity mentions when numero, expediente,
-resumen, texto or firmante differ. `--reparse` after a parser fix is therefore cheap for the
+resumen, texto or firmante differ, the facts and the topic label when what they read differs. `--reparse` after a parser fix is therefore cheap for the
 documents the fix does not touch.
 """
 from __future__ import annotations
@@ -37,6 +37,7 @@ _FIELDS = ("numero", "expediente", "departamento", "tema", "fecha", "resumen", "
            "firmante", "source_url", "payload_hash", "departamento_norm", "tema_norm")
 _CHUNK_INPUTS = ("resumen", "texto", "tema")                                  # see jobs/embed.py
 _ENTITY_INPUTS = ("numero", "expediente", "resumen", "texto", "firmante")     # see jobs/entities.py
+_FACT_INPUTS = ("numero", "expediente", "departamento", "tema", "resumen", "texto")     # see jobs/facts.py, jobs/classify.py
 
 
 def _clean(value):
@@ -64,6 +65,18 @@ def _row_values(row, parsed) -> dict:
         "source_url": row["source_url"],
         "payload_hash": row["payload_hash"],
     }
+
+
+def _invalidate_facts(conn, resolucion_id: int) -> None:
+    """Make `reso facts` and `reso classify` pick the resolution up again. The page is the same file, so payload_hash
+    does not tell them. The act keeps its row until then: the views are read meanwhile."""
+    tables = {row[0] for row in conn.execute(
+        "select name from sqlite_master where type = 'table' and name in ('actos', 'cls_labels')")}
+    if "actos" in tables:
+        conn.execute("update actos set extractor = extractor || '?' where resolucion_id = ? and extractor not like '%?'",
+                     (resolucion_id,))
+    if "cls_labels" in tables:
+        conn.execute("delete from cls_labels where resolucion_id = ?", (resolucion_id,))
 
 
 def parse_pending(conn, limit: int | None = None, reparse: bool = False) -> dict:
@@ -96,7 +109,7 @@ def parse_pending(conn, limit: int | None = None, reparse: bool = False) -> dict
                     )
                     metrics["parsed"] += 1
                 else:
-                    inputs = sorted({*_CHUNK_INPUTS, *_ENTITY_INPUTS})
+                    inputs = sorted({*_CHUNK_INPUTS, *_ENTITY_INPUTS, *_FACT_INPUTS})
                     before = conn.execute(
                         f"select {', '.join(inputs)} from resoluciones where id = ?",
                         (row["resolucion_id"],),
@@ -120,6 +133,8 @@ def parse_pending(conn, limit: int | None = None, reparse: bool = False) -> dict
                             "delete from entity_extractions where resolucion_id = ?",
                             (row["resolucion_id"],),
                         )
+                    if changed & set(_FACT_INPUTS):
+                        _invalidate_facts(conn, row["resolucion_id"])
                     metrics["text_changed"] += bool(changed)
                     metrics["updated"] += 1
             except Exception as exc:  # one bad document must not stop the run

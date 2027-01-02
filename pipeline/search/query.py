@@ -279,7 +279,7 @@ def _knn_hits(conn, blob: bytes, where: str, params: list, n: int, total: int) -
 
 
 def _semantic_hits(conn, query: str, where: str, params: list, n: int, embedder) -> list[dict]:
-    total = conn.execute("select count(*) from chunks").fetchone()[0]
+    total = conn.execute("select count(*) from chunks_vec").fetchone()[0]     # the passages that have a vector
     if not total or not query.strip():
         return []
     embedder = embedder or embedder_mod.get_embedder()
@@ -581,6 +581,8 @@ def actor_block(conn, actor: dict, actos_limit: int = 0, personal: bool = False)
         out["actos_total"] = sum(row["n_actos"] for row in out["resumen"])
         if actos_limit:
             out["actos"] = actor_actos(conn, actor["actor_id"], actos_limit)
+        if not conn.execute("select 1 from sqlite_master where name = 'v_actor_actos_personal'").fetchone():
+            return {**out, "nota": ACTOR_NOTE}         # the sanitized copy has no personnel acts by person
         n_personal = conn.execute(
             "select count(*) from v_actor_actos_personal where actor_id = ?", (actor["actor_id"],)).fetchone()[0]
         if personal:
