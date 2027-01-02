@@ -50,6 +50,11 @@ create table if not exists actos (
                                           -- null when it applies none or says 'multas' without how many
   , reaplica      integer                 -- multa: 1 = annuls or amends a fine and applies one in the same act, often the
                                           -- same fine moved from a vehicle to its owner. resultado is the annulment
+  , efecto        text                    -- what the act does with the right it is about (acto_classifier.EFECTOS): otorga | reemplaza
+                                          -- (annuls or amends an earlier act and grants in the same one) | deja_sin_efecto | modifica
+                                          -- | prorroga | no_otorga | solicita (only asks the Junta). null for acts that grant nothing
+  , modifica_id   integer                 -- adjudicacion, pago, reiteracion_gasto: resolucion_id of the first act this one amends or
+                                          -- annuls, when it is loaded. It repeats the money of that one (facts.link_modificaciones)
 );
 create index if not exists actos_tipo on actos(tipo_acto, etapa, resultado);
 create index if not exists actos_caso on actos(caso_clave);
@@ -162,10 +167,23 @@ create table if not exists acto_partes (
   fuente        text not null,      -- beneficiario (actos.beneficiario_entity_id) | rut (actos.beneficiario_rut, no name linked)
                                     -- | resumen (the one organization the summary names) | proveedor (second party of a cesion)
   principal     integer not null default 0,   -- 1 = the party of the act (at most one per act)
+  monto         real,               -- part of this supplier when an award names several with an amount for each (fuente 'reparto' =
+  moneda        text,               -- the suppliers other than the principal one); null = the amount of the act
   primary key (resolucion_id, entity_id)
 );
 create index if not exists acto_partes_entity on acto_partes(entity_id);
 create unique index if not exists acto_partes_principal on acto_partes(resolucion_id) where principal = 1;
+
+-- The suppliers of an award to several, as printed: input of acto_partes.monto. Not public (names and RUTs).
+create table if not exists acto_reparto (
+  resolucion_id integer not null references actos(resolucion_id) on delete cascade,
+  orden         integer not null,
+  numero        text not null,      -- RUT or supplier number
+  nombre        text not null,      -- normalized text before it
+  monto         real not null,
+  moneda        text not null,
+  primary key (resolucion_id, orden)
+);
 
 -- ------------------------------------------------------------------ views for the chatbot
 -- Conventions (a deployed bot reads these views: only ever APPEND columns, never rename or remove):
@@ -185,6 +203,10 @@ create unique index if not exists acto_partes_principal on acto_partes(resolucio
 --    supplier number or only the name. `rut` (v_adjudicaciones, v_multas) and `beneficiario_rut` (v_exoneraciones,
 --    v_exoneraciones_no_tributarias) are the RUT the act prints, else the actor's. Only v_actos.beneficiario_rut is
 --    strictly what the act prints.
+--  * modifica_a (last columns of v_actos, v_adjudicaciones, v_actor_actos, v_gasto_observado_motivos): numero of the award,
+--    payment or reiteration that the act amends or annuls. It states the same money again: sum with `modifica_a is null`, as
+--    v_actor_resumen does. An amendment whose first act is not loaded has null and counts. When the first act has an amount
+--    and the amendment another one, the total keeps the first.
 --  * anio is an INTEGER (cast of the year of fecha): anio = 2026 and anio = '2026' both match.
 
 create view if not exists v_actos as
@@ -197,7 +219,8 @@ select a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer
        case when be.tipo = 'persona' then 1
             else coalesce(be.posible_persona_fisica, ac.posible_persona_fisica, 0) end as posible_persona_fisica,
        ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
-       a.accion, a.motivo, case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
+       a.accion, a.motivo, case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut,
+       a.efecto, (select m.numero from resoluciones m where m.id = a.modifica_id) as modifica_a
 from actos a
 join resoluciones r on r.id = a.resolucion_id
 left join organos o on o.codigo = a.organo_emisor
@@ -218,7 +241,8 @@ create view if not exists v_gasto_observado_motivos as
 select m.motivo, a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio,
        a.organo_emisor, o.nombre as organo_nombre, a.motivo as motivos, a.monto, a.moneda,
        ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
-       r.resumen, r.source_url, r.tema_norm, r.departamento_norm, case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
+       r.resumen, r.source_url, r.tema_norm, r.departamento_norm, case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut,
+       (select o2.numero from resoluciones o2 where o2.id = a.modifica_id) as modifica_a
 from acto_motivos m
 join actos a on a.resolucion_id = m.resolucion_id
 join resoluciones r on r.id = a.resolucion_id
@@ -297,6 +321,7 @@ create view if not exists v_expropiaciones as
 with d as (
   select a.caso_clave, a.resolucion_id, a.etapa, a.resultado, a.decreto_numero,
          r.numero, r.fecha, r.expediente, r.resumen, r.source_url, x.tramite, x.padrones, x.destino,
+         length(x.padrones) - length(replace(x.padrones, ',', '')) + 1 as n_padrones,
          max(case when a.etapa = 'promulgacion' then r.fecha end) over (partition by a.caso_clave) as f_prom
   from actos a
   join resoluciones r on r.id = a.resolucion_id
@@ -344,7 +369,10 @@ select caso_clave,
        max(case when rn_acto = 1 then resumen end) as resumen,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
-       max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then source_url end) as source_url_proyecto
+       max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then source_url end) as source_url_proyecto,
+       -- how many parcels `padrones` lists
+       coalesce(max(case when rn_acto = 1 then n_padrones end),
+                max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 then n_padrones end)) as n_padrones
 from x
 group by caso_clave;
 
@@ -516,7 +544,9 @@ select caso_clave,
 from x
 group by caso_clave;
 
--- Awards and their extensions, one row per resolution.
+-- Awards and their extensions, one row per resolution. monto is that of the whole act. When it names several suppliers with an
+-- amount for each (n_adjudicatarios, else null) empresa / actor_* is the first one: the part of each is in v_actor_actos.monto
+-- (grupo = 'compras', one row per supplier), the view for the awards of one company.
 create view if not exists v_adjudicaciones as
 select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.organo_emisor, a.subtipo as procedimiento,
        a.resultado, a.beneficiario_nombre as empresa,
@@ -525,7 +555,9 @@ select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.orga
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
        case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
        ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
-       case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut
+       case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut,
+       (select m.numero from resoluciones m where m.id = a.modifica_id) as modifica_a,
+       (select nullif(count(p.monto), 0) from acto_partes p where p.resolucion_id = a.resolucion_id) as n_adjudicatarios
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
@@ -626,7 +658,7 @@ group by caso_clave;
 -- actor_rut_fuente: texto (a resolution prints the RUT) | registro (taken from the national supplier register by the
 -- name). actor_rut_estado and actor_rut_nombre: status and official name of the RUT in that register.
 -- actor_rut is null for every possible natural person, here and in every view that has it: use actor_id.
--- licitacion: the tender of the act, as in v_actos.
+-- licitacion: the tender of the act, as in v_actos. monto: of the act, or of this supplier when an award has several.
 -- NOT here: personnel acts about employees (v_actor_actos_personal) and traffic fines by plate (never linked to actors).
 create view if not exists v_actor_actos as
 select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo,
@@ -644,11 +676,12 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo,
             when a.tipo_acto = 'recurso' then 'recursos'
             when a.tipo_acto = 'accion_judicial' then 'judicial'
             else 'otros' end as grupo,
-       a.tipo_acto, a.subtipo, a.resultado, a.etapa, a.monto, a.moneda,
+       a.tipo_acto, a.subtipo, a.resultado, a.etapa, coalesce(ap.monto, a.monto) as monto, coalesce(ap.moneda, a.moneda) as moneda,
        r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
        case when ac.posible_persona_fisica = 0 then ac.rut_fuente end as actor_rut_fuente,
-       ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion
+       ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion,
+       (select m.numero from resoluciones m where m.id = a.modifica_id) as modifica_a
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
 join actores ac on ac.actor_id = ae.actor_id
@@ -683,7 +716,8 @@ where a.tipo_acto in ('designacion', 'asignacion_tareas', 'contratacion', 'compe
   and a.duplicado_de is null;
 
 -- Summary of an actor: one row per actor, grupo, rol and moneda. n_actos counts acts, n_con_monto those that state an
--- amount, total is their sum in `moneda` (moneda is null on the row of the acts without amount). For the acts of one group
+-- amount, total is their sum in `moneda` (moneda is null on the row of the acts without amount). Acts that amend or annul a
+-- loaded award, payment or reiteration are left out (modifica_a): they state its money again. For the acts of one group
 -- add n_actos over its rows. Rankings: group by actor_ranking (it folds every natural person into one line) and filter
 -- one grupo and one moneda. Personnel acts are not included.
 -- actor_rut is null for every natural person: grouping by actor_ranking folds them into one line, and a bare actor_rut on
@@ -700,6 +734,7 @@ select actor_id, actor_nombre, actor_tipo, case when posible_persona_fisica = 0 
        sum(case when grupo = 'sanciones' then resultado = 'sanciona' end) as n_sanciones_aplicadas,
        round(sum(case when grupo = 'sanciones' and resultado = 'sanciona' then monto end), 2) as total_sanciones_aplicadas
 from v_actor_actos
+where modifica_a is null
 group by actor_id, grupo, rol, moneda;
 
 -- The same per year of the resolution.
@@ -712,6 +747,7 @@ select actor_id, actor_nombre, actor_tipo, case when posible_persona_fisica = 0 
        sum(case when grupo = 'sanciones' then resultado = 'sanciona' end) as n_sanciones_aplicadas,
        round(sum(case when grupo = 'sanciones' and resultado = 'sanciona' then monto end), 2) as total_sanciones_aplicadas
 from v_actor_actos
+where modifica_a is null
 group by actor_id, anio, grupo, rol, moneda;
 
 -- Traffic fines. IMPORTANT: the documents carry NO date, time or place of the offence. The only date

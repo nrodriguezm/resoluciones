@@ -16,6 +16,7 @@ import math
 import re
 import threading
 import time
+from functools import lru_cache
 
 MASK = "•••"
 _CI_LABELED = re.compile(
@@ -77,6 +78,7 @@ def mask_ci(text: str) -> str:
     """Replace identity-card numbers with a mask. Over-masking is preferred to leaking."""
     if not text or not any(ch.isdigit() for ch in text):
         return text
+    text = _CI_SUPPLIER.sub(MASK, text)
     text = _CI_LABELED.sub(f"C.I. {MASK}", text)
     text = _ID_LABELED.sub(f"C.I. {MASK}", text)
     text = _CI_DOTTED_DV.sub(MASK, text)
@@ -137,6 +139,142 @@ def mask_numbers(text: str, known: frozenset, short: frozenset = frozenset()) ->
         return MASK + match.group("sep") + dv if ordinal else MASK
 
     return _NUMBER.sub(mask, text)
+
+
+# ---------------------------------------------------------------- supplier numbers and vehicle numbers
+
+# 'PROVEEDOR Nº 2199999100' is the first ten digits of the RUT; '200399', the number of the supplier in the accounting
+# system. Both lead to the person when the supplier is one. 'IC' (interlocutor comercial) is the same number.
+_SUPPLIER_NUMBER = r"(?:00\d{12}|\d{5,12}|\d{1,3}(?:[. -]\d{3,6}){1,3}|\d{2}(?:\.\d{3}){2}\.\d{2}|\d{8,9}[ -]\d{2,4})(?!\d|/(?!\d{6}(?!\d))|[.,-]\d)"
+_SUPPLIER = re.compile(
+    r"(?<!\w)(?:(?i:proveedor(?:a|es|as)?|acreedor(?:a|es|as)?|interlocutor(?:es)?\s+comercial(?:es)?)|ICs?)(?!\w)"
+    r"(?i:[^\w$|•]|[º°ª]|(?:n(?:[uú]meros?|[uú]ms?|ros?|os?)?|sap|rut|ic|en|con|el|los|la|de|del|es|bajo|esta|intendencia|identificad[oa]|adjudicatari[oa]s?|idem|c(?=0?\d))(?![a-záéíóúñ])){0,16}?"
+    r"(?<![\d$])(" + _SUPPLIER_NUMBER + ")")
+_SUPPLIER_NEXT = re.compile(r"(?:\s?[,/;]\s?|\s(?:y|e)\s)(?:(?:y|e)\s)?(?:[Nn][º°]\s?)?(\d{6}|\d{10}|\d{12}|\d{3}\.\d{3})(?![\d/]|[.,-]\d)")
+# Ten digits are the start of a RUT also further from the word ('proveedor Fulano Inventado, RUT: 2199999100') or after 'RUT'.
+_SUPPLIER_TEN = re.compile(r"(?i)\b(?:(?:proveedor|acreedor)(?:a|es|as)?\b[^\d\n$|•;]{1,60}?|RUT(?:[^\w\n|•]|[º°ª]|n(?:[uú]mero|ro)?\b){0,8})"
+                           r"(?<!\d)((?:0[1-9]|1[0-8]|2[12])\d{8}|00\d{12})(?![\d/]|[.,-]\d)")
+_SUPPLIER_CELL = re.compile(r"(?i)\b(?:(?:proveedor|acree?dor)(?:a|es|as)?|interlocutor(?:es)? comercial(?:es)?|ICs?)\b")
+_NUMBER_CELL = re.compile(r"\s*(\d{5,12}|00\d{12}|\d{3}\.\d{3})\s*")
+_TEN = re.compile(r"(?<!\d)(?<!\d[.,/-])\d{10}(?!\d|[/,.-]\d)")
+# 'C0' and a C.I. with its check digit: the number of a supplier that is a person.
+_CI_SUPPLIER = re.compile(r"(?<![A-Za-z0-9])[Cc] ?0\d{8}(?!\d)")
+
+
+def supplier_numbers(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, digits) of every number that the text calls a supplier number."""
+    found = []
+    for match in _SUPPLIER.finditer(text):
+        while match:
+            start, end = match.span(1)
+            digits = re.sub(r"\D", "", match.group(1))
+            if len(digits) == 14:
+                digits = digits[2:]
+            if 5 <= len(digits) <= 12:
+                found.append((start, end, digits))
+            match = _SUPPLIER_NEXT.match(text, end)
+    for match in _SUPPLIER_TEN.finditer(text):
+        digits = match.group(1)
+        found.append((*match.span(1), digits[2:] if len(digits) == 14 else digits))
+    if "|" in text:
+        found += _supplier_cells(text)
+    return sorted(set(found))
+
+
+def _supplier_cells(text: str) -> list[tuple[int, int, str]]:
+    """The numbers under a column 'Nº Proveedor' of a table, and the starts of a RUT in any other column of it. A row can lack
+    the first cells of the header."""
+    found, columns, width, at = [], [], 0, 0
+    for line in text.split("\n"):
+        cells = line.split("|")
+        cues = [i for i, cell in enumerate(cells) if len(cell) < 40 and _SUPPLIER_CELL.search(cell) and not re.search(r"\d", cell)]
+        if len(cells) < 2:
+            columns = []
+        elif cues and not any(map(_NUMBER_CELL.fullmatch, cells)):
+            columns, width = cues, len(cells)
+        elif columns:
+            start = at
+            for i, cell in enumerate(cells):
+                match = _NUMBER_CELL.fullmatch(cell)
+                if match and (i in columns or i - len(cells) + width in columns or re.match(r"(?:0[1-9]|1[0-8]|2[12])\d{8}$", match.group(1))):
+                    digits = re.sub(r"\D", "", match.group(1))
+                    found.append((start + match.start(1), start + match.end(1), digits[2:] if len(digits) == 14 else digits))
+                start += len(cell) + 1
+        at += len(line) + 1
+    return found
+
+
+def _whole(digits: str) -> str:
+    """The number alone. Only a long one is also looked for with separators: '200.399' can be an amount."""
+    return r"(?<!\d)(?<!\d[.,/-])(?<!\$)(?<!\$ )" + (r"[ .-]?" if len(digits) > 8 else "").join(digits) + r"(?!\d|[.,/-]\d)"
+
+
+def mask_suppliers(text: str, companies: frozenset, here: frozenset = frozenset(), persons: frozenset = frozenset()) -> str:
+    """Mask the supplier numbers that nothing proves to be of a company. `companies`: those that are, 12 digits cut to 10
+    (publish.proveedores_empresa). `here`: the numbers to mask that other texts of the resolution call so. `persons`: the
+    first ten digits of the RUTs of natural persons, masked wherever they stand alone."""
+    for start, end, digits in reversed(supplier_numbers(text)):
+        if digits[:10] not in companies:
+            text = text[:start] + MASK + text[end:]
+    for digits in here:
+        text = re.sub(_whole(digits), MASK, text)
+    return _TEN.sub(lambda m: MASK if m.group() in persons else m.group(), text) if persons else text
+
+
+# The 'padrón' of a vehicle is its number in the register: with it anybody finds the owner. Since 2011 it has nine digits
+# and starts with 90; no parcel has more than six. The old ones look like a parcel and count only next to the vehicle.
+_PADRON_N = r"(?:[^\w$|\n]|[º°ª]|(?:n(?:[uú]meros?|ros?|os?)?|o|actual|anterior)(?![a-záéíóúñ])){0,8}?"
+_VEHICLE_N = re.compile(r"(?<![\w$])(?<!\$ )(?<!\d[.,/-])90(?:\d{7,8}|\d-\d{3}-\d{3,4}|\d\.\d{3}\.\d{3,4})(?![\w/]|[.,-]\d)")
+_PADRON_LONG = re.compile(rf"(?i)(\bpadr[oó]n(?:es)?\b{_PADRON_N})(?<!\d)(\d{{7,10}}|\d{{1,3}}(?:\.\d{{3}}){{2}})(?![\d/]|[.,-]\d)")
+_VEHICLE_WORD = (r"(?:veh[ií]culos?|ciclomotor(?:es)?|motocicletas?|motos?|birrodados?|autom[oó]vil(?:es)?|camionetas?|cami[oó]n(?:es)?|[oó]mnibus"
+                 r"|remolques?|furg[oó]n(?:es)?)")
+_PADRON_VEHICLE = re.compile(
+    rf"(?i)((?:\b{_VEHICLE_WORD}\b(?:(?!\b(?:en|inmuebles?|predios?|fincas?|calles?|ubicad\w*|sit[oa]s?|frente|del|al|padr\w*)\b)(?:[^\n\d;]|(?<=a[ñÑ]o )\d{{4}}|(?<=modelo )\d{{4}})){{0,70}}?"
+    rf"|(?:matr[ií]culas?|chapas?)\b[^\w\n]{{0,4}}(?:n(?:[uú]m|r?o)?[º°ª]?\W{{0,3}})?{MASK}(?: \({MASK}\))?(?:[^\w\n]|\by\b|\bcon\b){{0,6}})"
+    rf"\bpadr[oó]n(?:es)?\b{_PADRON_N})(?<!\d)(\d{{3,6}}|\d{{1,3}}\.\d{{3}})(?![\d/]|[.,-]\d)")
+_PADRON_BEFORE_PLATE = re.compile(
+    rf"(?i)(\bpadr[oó]n\b{_PADRON_N})(?<!\d)(\d{{3,6}}|\d{{1,3}}\.\d{{3}})(?=(?:[^\w\n]|\by\b|\bcon\b){{1,6}}(?:matr[ií]cula|chapa)\b)")
+_EMPADRONADO = re.compile(rf"(?i)(\b{_VEHICLE_WORD}\b(?:(?!\b(?:inmuebles?|predios?|fincas?)\b)[^\n\d;]){{0,40}}?\bempadronad[oa]s?\b(?:\s(?:con|bajo|el|los))*{_PADRON_N})(?<!\d)(\d{{3,8}})(?![\d/]|[.,-]\d)")
+_VEHICLE_ID = re.compile(rf"({MASK}[^\w\n|]{{0,4}}(?:\bID\W{{1,3}}))(\d{{5,8}})(?!\d)")
+_PADRON_NEXT = re.compile(rf"({MASK}(?:,| y| e|;) ?)(\d{{7}}|\d{{9}})(?![\d/]|[.,-]\d)")
+_PADRON_LIST = re.compile(rf"({MASK}(?:,| y| e|;) ?{MASK}(?:,| y| e|;) ?)(\d{{5,6}}|\d{{3}}\.\d{{3}})(?![\d/]|[.,-]\d)")
+_PADRON_TWO = re.compile(rf"(?i)(\bpadrones\b{_PADRON_N}{MASK}(?:,| y| e|;) ?)(\d{{5,6}}|\d{{3}}\.\d{{3}})(?![\d/]|[.,-]\d)")
+# 'estacionamiento de vehículos, padrón Nº ...': what is done on a parcel.
+_ON_A_PARCEL = re.compile(r"(?i)\b(?:estacionamientos?|ventas?|taller(?:es)?|dep[oó]sitos?|destin\w+|garajes?|garages?|lavaderos?|local(?:es)?|inmuebles?|predios?"
+                          r"|finca|establecimientos?|automotora|cocheras?|exhibici[oó]n|guarda)\b[^.;\n]{0,45}$")
+_PADRON_FORMS = (_PADRON_LONG, _PADRON_VEHICLE, _PADRON_BEFORE_PLATE, _EMPADRONADO, _VEHICLE_ID, _PADRON_NEXT, _PADRON_LIST, _PADRON_TWO)
+
+
+def _mask_vehicles(text: str, known: frozenset) -> tuple[str, set[str]]:
+    """The text without them and the numbers found. A number in a list is known by its neighbour, so until nothing changes."""
+    found: set[str] = set(known)
+    while True:
+        before, new = text, set()
+
+        def hide(match):
+            if match.re in (_PADRON_VEHICLE, _EMPADRONADO) and MASK not in match.group(1) and _ON_A_PARCEL.search(text[max(0, match.start() - 70):match.start()]):
+                return match.group()
+            new.add(re.sub(r"\D", "", match.group(match.lastindex or 0)))
+            return (match.group(1) if match.lastindex else "") + MASK
+
+        for pattern in (_VEHICLE_N, *_PADRON_FORMS):
+            text = pattern.sub(hide, text)
+        for digits in new | known:
+            text = re.sub(r"(?<![\w$])(?<!\$ )(?<!\d[.,/-])" + r"[.-]?".join(digits) + r"(?![\w/]|[.,-]\d)", MASK, text)
+        found |= new
+        if text == before:
+            return text, found
+
+
+def vehicle_numbers(text: str) -> set[str]:
+    """The register numbers of vehicles that the text calls so, digits only. `text`: with its plates masked."""
+    return _mask_vehicles(text, frozenset())[1]
+
+
+def mask_vehicle_numbers(text: str, known: frozenset = frozenset()) -> str:
+    """Mask the register number ('padrón') of every vehicle; those of parcels stay. `text`: with its plates masked.
+    `known`: numbers of the same resolution (vehicle_numbers), masked also where nothing around them says vehicle."""
+    return _mask_vehicles(text, known)[0] if any(ch.isdigit() for ch in text) else text
 
 
 # What every pattern above needs: five digits with few separators between them.
@@ -200,11 +338,37 @@ def mask_plates(text: str, known: frozenset = frozenset()) -> str:
     return text
 
 
-def sanitize(text: str, known: frozenset, short: frozenset = frozenset(), ruts: frozenset = frozenset()) -> str:
+@lru_cache(4)
+def _starts(ruts: frozenset) -> frozenset:
+    return frozenset(rut[:10] for rut in ruts)
+
+
+# The identity document of a foreigner: 'pasaporte Nº XX999901 (Brasil)', 'Ppte. 999901111'.
+_PASSPORT = re.compile(
+    r"(?i)(\b(?:pasaportes?|ppte)\b(?:(?:\sde(?:\sla)?)?\s(?!dorado|n[uú]m|nro)[a-záéíóúñ]{3,15}(?!\w))?(?:[^\w|\n•]|[º°ª]|(?:n(?:[uú]meros?|[uú]m|ros?|os?)?|sr|sra)(?![a-záéíóúñ])){0,8})"
+    r"((?:[a-z]{1,3}[ .-]?|\d\d )?(?=[a-z]*\d)[a-z\d]{2,12}(?:[.-]\d{1,6}){0,3})((?:(?:,|\sy|\se)\s[a-z]{0,3}\d{5,9})*)(?!\w|/\d)")
+
+
+def mask_passports(text: str) -> str:
+    def mask(match: re.Match) -> str:
+        number = match.group(2)
+        if sum(ch.isdigit() for ch in number) < 4 or _YEAR.fullmatch(number):
+            return match.group(0)
+        return f"{match.group(1)}{MASK}" + re.sub(r"(?i)[a-z]{0,3}\d{5,9}", MASK, match.group(3))
+
+    return _PASSPORT.sub(mask, text)
+
+
+def sanitize(text: str, known: frozenset, short: frozenset = frozenset(), ruts: frozenset = frozenset(),
+             companies: frozenset | None = None, suppliers: frozenset = frozenset()) -> str:
     """Masking of the sanitized copy. `short`: the C.I. numbers of 6 digits of the resolution the text belongs to.
-    `ruts`: the RUTs of natural persons (publish.ruts_de_personas)."""
+    `ruts`: the RUTs of natural persons (publish.ruts_de_personas). `companies`: the supplier numbers that stay, None to
+    leave them all; `suppliers`: those of the resolution that go (mask_suppliers)."""
+    text = mask_passports(text)
     if not _CANDIDATE.search(text):
         return text
+    if companies is not None:
+        text = mask_suppliers(text, companies, suppliers, _starts(ruts))
     text = mask_ruts(text, ruts)
     return mask_ci(mask_numbers(text, known, short))
 

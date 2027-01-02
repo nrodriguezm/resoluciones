@@ -352,6 +352,8 @@ def sql_query(sql: str, params=None, max_rows: int = SQL_MAX_ROWS, *,
             note = _code_column_note(sql)
             if note:
                 result["note"] = note
+        elif "note" not in result and (note := _modifica_note(sql)):
+            result["note"] = note
         return result
     finally:
         conn.set_progress_handler(None, 0)
@@ -372,6 +374,12 @@ _FTS_CONTEXT_HINT = (
     "resoluciones_fts match 'multa')), sum(r.id in (select rowid from resoluciones_fts where "
     "resoluciones_fts match 'clausura')) from resoluciones r"
 )
+_FTS_OR_HINT = (
+    "two MATCH conditions cannot be joined with OR. Use a single MATCH with the OR inside the FTS string: "
+    "where resoluciones_fts match '\"taxi\" OR \"remise\"'. To join it with another kind of condition: "
+    "where r.id in (select rowid from resoluciones_fts where resoluciones_fts match '\"taxi\" OR \"remise\"') or r.tema_norm = ..."
+)
+_MATCH_OR_RE = re.compile(r"\bmatch\s*(?:'(?:[^']|'')*'|\?|:\w+)\s*\)*\s*or\b|\bor\s*\(*\s*[\w.]+\s+match\b", re.I)
 _FTS_SYNTAX_HINT = (
     "FTS5 MATCH syntax: words are AND-ed, use OR / NOT / NEAR(a b, 10), \"a phrase\", "
     "prefix*; put terms containing - / . inside double quotes"
@@ -390,7 +398,7 @@ _FTS_NEAR_RE = re.compile(r'fts5: syntax error near "(.*)"', re.S)
 _CODE_COLUMNS = (
     "tipo_acto subtipo etapa etapa_alcanzada resultado motivo procedimiento tipo_recurso decision "
     "tributo concepto categoria banda_velocidad regimen regimen_altura tipo_modificacion confianza "
-    "grupo actor_tipo accion"
+    "grupo actor_tipo accion efecto"
 ).split()
 _CODE_WRAPPED_RE = re.compile(
     r"\b(?:reso_norm|upper)\s*\(\s*(?:\w+\.)?(" + "|".join(_CODE_COLUMNS) + r")\s*\)", re.I)
@@ -419,6 +427,21 @@ def _code_column_note(sql: str) -> str | None:
         f"motivo = 'ruidos_molestos'. To see the values: select {column.lower()}, count(*) from <the same "
         "table or view> group by 1."
     )
+
+
+_MONTO_VIEWS_RE = re.compile(r"\b(?:v_adjudicaciones|v_actor_actos|v_gasto_observado_motivos)\b", re.I)
+
+
+def _modifica_note(sql: str) -> str | None:
+    """For a query that reads amounts where an award and its amendment state the same money."""
+    if not _MONTO_VIEWS_RE.search(sql) or not re.search(r"\bmonto\b", sql, re.I) or re.search(r"\bmodifica_a\b", sql, re.I):
+        return None
+    note = ("these rows include the acts that amend or annul an earlier one and state its money again: to count or add, "
+            "filter modifica_a is null")
+    if re.search(r"\bv_adjudicaciones\b", sql, re.I):
+        note += (". For ONE company use v_actor_actos (actor_rut = ..., grupo = 'compras', modifica_a is null): here monto is that "
+                 "of the whole act, also when it awards several companies")
+    return note
 
 
 def _fts_hint(message: str, text: str) -> str:
@@ -612,7 +635,7 @@ def _sql_error(exc: Exception, timeout_s: float, fts: bool = False, sql: str | N
     elif "fts5" in low or "unterminated string" in low or fts:
         hint = _FTS_SYNTAX_HINT
     elif "unable to use function match" in low:
-        hint = _FTS_CONTEXT_HINT
+        hint = _FTS_OR_HINT if _MATCH_OR_RE.search(sql or "") else _FTS_CONTEXT_HINT
     elif "ambiguous column name" in low:
         hint = _ambiguous_hint(conn, sql, message.split(":", 1)[-1].strip())
     elif "no such table" in low or "no such column" in low:
@@ -913,6 +936,8 @@ _CODE_VALUE_SPECS = (
     ("etapa", "actos, v_actos; etapa_alcanzada in the per-case views has the same values",
      "select etapa, count(*) from actos group by 1"),
     ("resultado", "actos and every view with resultado", "select resultado, count(*) from actos group by 1"),
+    ("efecto", "v_actos (permits, awards, exemptions: what the act does; reemplaza = annuls and grants anew, solicita = asks the Junta)",
+     "select efecto, count(*) from actos group by 1"),
     ("confianza", "actos, v_actos and other views", "select confianza, count(*) from actos group by 1"),
     ("moneda", "actos and the views with monto", "select moneda, count(*) from actos group by 1"),
     ("tipo_modificacion", "acto_urbanismo, v_excepciones_urbanisticas, v_excepciones_altura",
@@ -962,7 +987,10 @@ def _code_values(conn) -> dict:
     out: dict = {"about": _CODE_VALUES_ABOUT}
     try:
         for key, where, sql in _CODE_VALUE_SPECS:
-            values = _capped(tuple(row) for row in conn.execute(sql))
+            try:
+                values = _capped(tuple(row) for row in conn.execute(sql))
+            except sqlite3.Error:        # a column of a later version of the facts
+                continue
             if values:
                 out[key] = {"in": where, "values": values}
         by_tipo: dict[str, list] = {}
@@ -990,20 +1018,20 @@ _TABLE_NOTES = {
     "resoluciones_fts": "FTS5 index over numero, resumen, tema, texto; rowid = resoluciones.id.",
     "entities": "one row per distinct entity; (tipo, valor_norm) is unique. valor_norm is UPPERCASE without accents; nombre is the display form and nombre_norm the same text uppercased without accents. posible_persona_fisica (organizacion rows only): 1 = the 'company' may be a natural person trading under their own name (sole proprietor), 0 = not.",
     "entities_fts": "trigram FTS5 index over entities.valor_norm and nombre_norm; rowid = entities.id. Substring search: where e.id in (select rowid from entities_fts where entities_fts match '\"CONSTRUCTORA\"') (terms of 3+ characters, uppercase or not).",
-    "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci = persons sharing a C.I., rut = organizations sharing a RUT, firmante = short and long form of a signer with the same office, sufijo = organization with and without its legal suffix, espacios = same name spaced differently). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
+    "entity_aliases": "variants of one person or organization: entity_id is an alias of canonical_id (method: ci, rut, firmante, sufijo, espacios = how it was found). An entity without a row is its own canonical. find_entities / entity_resolutions / related_entities already resolve through it.",
     "actores": "ACTORS, one row per real-world party (`reso aliases`): a company, public body, organization or natural person, whatever the spelling. tipo = empresa | organismo_publico | organizacion | persona_fisica; nombre = canonical name; rut when known (n_ruts > 1: several seen, rut is the most frequent); rut_fuente = texto (printed in a resolution) | registro (matched by name in the national supplier register: say so); rut_valido = 0: wrong check digit, as printed; rut_estado, rut_nombre = its status and official name in that register; n_variantes = name forms merged; posible_persona_fisica = 1 for persons and sole proprietors; nombre_ranking = nombre, or '(personas físicas)' for those. Query its acts through v_actor_actos / v_actor_resumen.",
     "actor_entities": "entity_id -> actor_id for every persona / organizacion entity and for the RUT entity of an actor (via = how it was linked). No C.I. entities.",
     "rut_revision": "RUTs and names that disagree with the register, for a person to check. Not facts to report.",
-    "acto_partes": "which entity each act (actos.resolucion_id) is about and in which capacity (rol); principal = 1 for the party of the act. Read it through v_actor_actos.",
-    "entity_extractions": "which resolutions the entity extractor has processed (mentions = 0 when it found nothing). Bookkeeping.",
+    "acto_partes": "the parties of each act. Read it through v_actor_actos.",
+    "entity_extractions": "bookkeeping.",
     "resolucion_entities": "which resolution mentions which entity, with rol and a contexto snippet. An entity can appear with several roles in one resolution: count(distinct resolucion_id).",
     "chunks": "text pieces of each resolution that were embedded (seq 0 = summary + opening).",
     "chunks_vec": "sqlite-vec table, rowid = chunks.id, column embedding float[384] cosine. Prefer search_resoluciones for semantic search.",
-    "raw_documents": "everything discovered in the daily indexes, fetched or not (crawl bookkeeping).",
+    "raw_documents": "crawl bookkeeping.",
     "pipeline_runs": "job telemetry.",
     "actos": "STRUCTURED FACTS, one row per resolution (rule-based, `reso facts`): tipo_acto (closed vocabulary: select tipo_acto, count(*) from actos group by 1), subtipo, etapa (proyecto_decreto | promulgacion | directa | delegada), resultado (no_hace_lugar, no_accede, deniega, parcial, hace_lugar, accede, revoca, deja_sin_efecto, prorroga, modifica, sanciona, autoriza, remite_junta, otros), monto + moneda, beneficiario_nombre / beneficiario_entity_id, caso_clave, confianza (alta | media | baja). actos has NO numero / fecha / resumen / source_url: select from v_actos (same rows plus those columns), or join resoluciones r on r.id = actos.resolucion_id.",
-    "acto_motivos": "legal grounds of each observed expense (reiteracion_gasto), one row per act and ground. Read it through v_gasto_observado_motivos.",
-    "acto_urbanismo": "building-parameter details of actos with tipo_acto = 'excepcion_urbanistica': supera_altura (0/1), regimen_altura ('apartamiento' = departure from the rules | 'decreto_37912' = extra height the Alturas en Avenidas decree allows), altura_reglamentaria_m, altura_propuesta_m, niveles, padrones, precio_compensatorio (UI), exoneracion_pct.",
+    "acto_motivos": "read it through v_gasto_observado_motivos.",
+    "acto_urbanismo": "read it through v_excepciones_urbanisticas.",
     "acto_expropiacion": "read it through v_expropiaciones.",
     "multas_matriculas": "read it through v_multas_top_matriculas.",
     "organos": "issuing office per numero suffix (actos.organo_emisor): 'INTENDENTE' for NNNN/YY, else the suffix code such as '1500'.",
@@ -1016,29 +1044,29 @@ _PER_RES = "One row per resolution"
 _PER_CASE = ("One row per case (caso_clave); numero_ultimo, resolucion_id_ultimo and source_url are "
              "the latest resolution of the case (cite that one), numeros lists them all")
 _VIEW_NOTES = {
-    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos. accion = what a closure or transport-permit act does (tipo_acto = 'clausura': clausura | levantamiento ...; 'permiso_transporte': transferencia | formalizacion | revocacion ...); motivo = why (closure reason; fine motive; grounds of an observed expense joined with ','). anio is an integer in every view.",
+    "v_actos": f"{_PER_RES}: actos plus numero, fecha, resumen, source_url, tema_norm, departamento_norm. Use it instead of actos. accion = what a closure or transport-permit act does (tipo_acto = 'clausura': clausura | levantamiento ...; 'permiso_transporte': transferencia | formalizacion | revocacion ...); motivo = why (closure reason; fine motive; grounds of an observed expense joined with ','). Permits granted or transferred: efecto in ('otorga', 'reemplaza'). modifica_a (also in v_adjudicaciones, v_actor_actos) = numero of the award or payment that the act amends or annuls: it states that money again, so count and sum with modifica_a is null. anio is an integer in every view.",
     "v_gasto_observado_motivos": "Why spending was observed: one row per reiteration and legal ground (motivo: tocaf_33 procedimiento, tocaf_13 ejercicio, tocaf_15 disponibilidad, constitucion_86, constitucion_211_ejecucion ...). select motivo, count(*) from v_gasto_observado_motivos group by 1. An act can state several, so the counts overlap; count(distinct resolucion_id) = acts.",
     "v_casos": f"{_PER_CASE}. Dates: fecha_inicio / fecha_fin (no fecha).",
     "v_decretos": "One row per decree case: project sent to the Junta and its promulgation (numero_proyecto / numero_promulgacion with their fecha_* and resolucion_id_*); source_url = the promulgation, else the project.",
-    "v_expropiaciones": "Expropriations, one row per case. tramite = designacion | modificacion | indemnizacion | desafectacion; padrones, destino. Still at the Junta: tramite = 'designacion' and etapa_alcanzada = 'proyecto_decreto'.",
+    "v_expropiaciones": "Expropriations, one row per case. tramite = designacion | modificacion | indemnizacion | desafectacion; padrones (n_padrones = how many), destino. Still at the Junta: tramite = 'designacion' and etapa_alcanzada = 'proyecto_decreto'.",
     "v_excepciones_urbanisticas": f"Building-parameter departures. {_PER_CASE}. No numero / fecha: use numero_proyecto / numero_promulgacion / numero_directa and fecha_inicio / fecha_fin. Levels = niveles. precio_compensatorio_ui is an appraisal: what is paid is a_pagar_pct % of it, a_pagar_ui (less exoneracion_pct; a second concept included: its appraisal and share are precio_compensatorio_2_ui, a_pagar_pct_2).",
-    "v_excepciones_altura": "The rows of v_excepciones_urbanisticas with supera_altura = 1 (same columns); split by regimen_altura.",
+    "v_excepciones_altura": "The rows of v_excepciones_urbanisticas with supera_altura = 1 (same columns); split by regimen_altura ('apartamiento' = departure from the rules | 'decreto_37912' = extra height the Alturas en Avenidas decree allows).",
     "v_exoneraciones": f"Exemptions from taxes and tasas. {_PER_CASE}. fecha = date of the latest resolution. No numero: numeros / numero_ultimo.",
     "v_exoneraciones_no_tributarias": "Exemptions from charges that are not tributes (concepto); same columns as v_exoneraciones.",
-    "v_adjudicaciones": f"Awards. {_PER_RES}. Filter a company by actor_rut: most awards do not print the RUT (rut = the printed one, else the actor's).",
+    "v_adjudicaciones": f"Awards. {_PER_RES}. monto = the whole act, also with several suppliers (n_adjudicatarios). The awards of one company: v_actor_actos with actor_rut, grupo = 'compras' and modifica_a is null.",
     "v_recursos": f"Appeals proper. {_PER_RES}; decision = rechazado | acogido | acogido_parcial | otro.",
     "v_peticiones": f"Administrative petitions (not appeals). {_PER_RES}; same columns as v_recursos.",
     "v_multas": f"Administrative fines (not traffic). {_PER_RES}. monto_ur is the total of the act (n_multas fines; null = none applied, or not stated). reaplica = 1: the act annuls or changes one fine and applies another, and is not counted as applied.",
     "v_acceso_informacion": "Access-to-information requests. One row per request: the key is caso_clave ('EXP:' + expediente); fecha, numero_ultimo, source_url = its latest resolution.",
     "v_multas_por_matricula": "One row per traffic fine; fecha = fecha_resolucion, the only date. Filter matricula = 'ABC1234'.",
-    "v_actor_actos": "One row per (actor, act): everything decided about a company, body, organization or person under any spelling. Filter actor_id (from find_entities) or actor_rut = '216605180015' (null for natural persons, in every view). Fines applied: tipo_acto = 'multa' and resultado = 'sanciona'. grupo = compras | pagos | gasto_observado | sanciones | exoneraciones | convenios | permisos | recursos | judicial | otros; rol = its capacity; monto in moneda. No personnel acts, no traffic fines.",
+    "v_actor_actos": "One row per (actor, act): everything decided about a company, body, organization or person under any spelling. Filter actor_id (from find_entities) or actor_rut = '216605180015' (null for natural persons, in every view). Fines applied: tipo_acto = 'multa' and resultado = 'sanciona'. grupo = compras | pagos | gasto_observado | sanciones | exoneraciones | convenios | permisos | recursos | judicial | otros; rol = its capacity; monto in moneda (its part when an award has several suppliers). No personnel acts, no traffic fines.",
     "v_actor_actos_personal": "Personnel acts of a person, same columns as v_actor_actos with grupo = 'personal'. Sensitive, and not in the public copy.",
     "v_actor_resumen": "One row per actor, grupo, rol and moneda: n_actos, n_con_monto, total (in that moneda; null moneda = acts without amount), primera_fecha, ultima_fecha. For rankings group by actor_ranking within one grupo and one moneda. Fines: n_sanciones_aplicadas, total_sanciones_aplicadas with moneda = 'UR' (n_actos and total include drafts sent to the Junta).",
     "v_actor_resumen_anual": "v_actor_resumen per year (anio).",
 }
 
 _QUERY_NOTES = [
-    "Dates: resoluciones.fecha is text yyyy-mm-dd. Year = substr(fecha,1,4). Ranges: fecha >= '2024-01-01' and fecha <= '2024-12-31'.",
+    "Dates: resoluciones.fecha is text yyyy-mm-dd. Year = substr(fecha,1,4).",
     "departamento and tema are the source's own categories and it spells them inconsistently ('ASESORIA JURIDICA' and 'ASESORÍA JURÍDICA', three spellings of reiteración de gasto). ALWAYS group and filter on departamento_norm / tema_norm: uppercase, no accents, near-duplicates merged (departamento_norm = 'ASESORIA JURIDICA', tema_norm = 'REITERACION DE GASTO'). The departamento/tema arguments of the other tools already resolve any spelling to the canonical value. reso_norm(text) uppercases and strips accents for anything else.",
     "Keyword search in SQL: select r.id, r.numero, r.fecha, snippet(resoluciones_fts, 3, '[', ']', ' … ', 24) from resoluciones_fts join resoluciones r on r.id = resoluciones_fts.rowid where resoluciones_fts match ? order by bm25(resoluciones_fts) limit 20. Never use LIKE over texto when MATCH can do it.",
     "FTS5 MATCH syntax: tokenizer unicode61 remove_diacritics, so case and accents do not matter ('exoneracion' finds 'Exoneración'). Words separated by spaces are AND-ed; OR and NOT must be uppercase; \"exact phrase\" in double quotes; prefix with * (exonera* finds exonerar, exoneración; there is no stemming, so use prefixes for plurals/conjugations); NEAR(altura excepcion, 15) for proximity; restrict to a column with resumen: term or {resumen tema}: term. Tokens with punctuation (925/26, 2026-0513-98-000166) must go inside double quotes.",
@@ -1048,8 +1076,8 @@ _QUERY_NOTES = [
     "MATCH rule 3: resoluciones_fts and resoluciones share column names (numero, resumen, tema, texto): when joining them qualify every column, r.resumen not resumen.",
     "Joins: join on resolucion_id = resoluciones.id, never on numero (not unique; views count exact copies once). Every per-resolution view carries resolucion_id; per-case views carry resolucion_id_ultimo.",
     "Entities: join resolucion_entities re on re.resolucion_id = r.id join entities e on e.id = re.entity_id. Match names on e.valor_norm (uppercase, no accents), e.g. e.tipo = 'organizacion' and e.valor_norm like '%CONSTRUCTORA%'. One person or company can be several entities: group on actor_id (actor_entities), or use the entity tools, which do it.",
-    "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in v_actos, v_adjudicaciones, v_multas, v_recursos, v_peticiones, v_exoneraciones, v_exoneraciones_no_tributarias, the v_actor_* views, entities, actores and the entity tools' rows. In a ranking or top-N list never name them: group by actor_ranking, which is the actor's canonical name for companies and bodies and the single label '(personas físicas)' for every individual; a ranking of companies leaves them out (posible_persona_fisica = 0). Name such a person only when the user asked about that specific person or supplier.",
-    "Actors and rankings: one company appears under several spellings (Difer SRL, DIFER S.R.L.), so NEVER group on beneficiario_nombre / empresa / infractor: group on actor_ranking (or actor_id). v_actos, v_adjudicaciones and v_multas have actor_id, actor_nombre, actor_tipo, actor_ranking, actor_rut. Most reiterated suppliers: select actor_ranking, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20. With amounts, one currency at a time: sum(total) from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by actor_ranking. Everything about one company or RUT: entity_resolutions(rut = ...) or select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'. actor_id null = not linked, never 'no company': say how many were left out.",
+    "Natural persons among suppliers and beneficiaries: many 'empresas' are a person's own name with a RUT. posible_persona_fisica = 1 marks them (and persona entities) in the views, entities, actores and the entity tools' rows. In a ranking or top-N list never name them: group by actor_ranking, which is the actor's canonical name for companies and bodies and the single label '(personas físicas)' for every individual; a ranking of companies leaves them out (posible_persona_fisica = 0). Name such a person only when the user asked about that specific person or supplier.",
+    "Actors and rankings: one company appears under several spellings (Difer SRL, DIFER S.R.L.), so NEVER group on beneficiario_nombre / empresa / infractor: group on actor_ranking (or actor_id). Most reiterated suppliers: select actor_ranking, count(*) as n from v_actos where tipo_acto = 'reiteracion_gasto' and actor_id is not null group by 1 order by n desc limit 20. With amounts, one currency at a time: sum(total) from v_actor_resumen where grupo = 'compras' and moneda = 'UYU' group by actor_ranking. Everything about one company or RUT: entity_resolutions(rut = ...) or select grupo, rol, moneda, n_actos, total from v_actor_resumen where actor_rut = '216605180015'. actor_id null = not linked, never 'no company': say how many were left out.",
     "Entity tipos: persona, organizacion, unidad (a municipal office), expediente, resolucion, norma (law/decree/article), ci, rut, padron (land parcel), matricula (vehicle plate; not in the public copy), monto (amount, valor_norm like 'UYU 129777.30' / 'USD 1500.00' / 'UR 40.00'), licitacion (tender).",
     "rol in resolucion_entities: 'propio' marks the resolution's own numero / expediente (and the Intendencia's own RUT), i.e. a self-reference: exclude rol = 'propio' when asking 'what cites X' or 'what is related to X'. Other roles: 'cita' (cited resolutions, expedientes, norms), 'funcionario', 'ciudadano', 'pasante', 'firmante', 'nomina' (row of a staff table), 'proveedor' (supplier / awarded company), '' when unknown. Roles starting with '_' are internal markers.",
     "Entities come from conservative rules (high precision, incomplete recall): a company or person may be mentioned in texto without having an entity row. For 'how many resolutions mention X' check FTS as well ('\"nombre apellido\"').",
@@ -1217,6 +1245,8 @@ def _semantic_count(conn, query, where, params, min_similarity, top_n, embedder)
              "similarity": round(row["sim"], 4)}
             for row in kept[-3:]
         ]
+    for row in (*out["sample"], *out.get("weakest_counted", ())):
+        row["source_url"] = conn.execute("select source_url from resoluciones where id = ?", (row["id"],)).fetchone()[0]
     return out
 
 
@@ -1289,7 +1319,7 @@ def count_resoluciones(query: str = "", mode: str = "keyword", match: str = "all
                 args,
             ).fetchall()
             sample = conn.execute(
-                "select r.id, r.numero, r.fecha, r.resumen "
+                "select r.id, r.numero, r.fecha, r.resumen, r.source_url "
                 f"from resoluciones r {cond} order by r.fecha desc, r.id desc limit 5",
                 args,
             ).fetchall()
@@ -1320,6 +1350,52 @@ def count_resoluciones(query: str = "", mode: str = "keyword", match: str = "all
         conn.close()
 
 
+def _hechos(conn, resolucion_id: int) -> dict | None:
+    """What the facts tier knows of one resolution, in columns: the figures that its text gives far down."""
+    def one(sql: str, *params) -> dict:
+        row = conn.execute(sql, params).fetchone()
+        return {k: v for k, v in dict(row).items() if v is not None} if row else {}
+
+    try:
+        out = one("select a.tipo_acto, a.subtipo, a.etapa, a.resultado, a.efecto, a.accion, a.motivo, a.monto, a.moneda, a.licitacion, "
+                  "a.n_multas, a.decreto_numero, a.resolucion_origen, m.numero as modifica_a, a.caso_clave "
+                  "from actos a left join resoluciones m on m.id = a.modifica_id where a.resolucion_id = ?", resolucion_id)
+        if not out:
+            return None
+        partes = [{k: v for k, v in dict(row).items() if v is not None} for row in conn.execute(
+            "select ap.rol, ac.nombre, case when ac.posible_persona_fisica = 0 then ac.rut end as rut, ac.posible_persona_fisica, "
+            "ap.monto, ap.moneda from acto_partes ap join actor_entities ae on ae.entity_id = ap.entity_id "
+            "join actores ac on ac.actor_id = ae.actor_id where ap.resolucion_id = ? order by ap.principal desc, ap.monto desc",
+            (resolucion_id,))]
+        if partes:
+            out["partes"] = partes
+        caso = [dict(row) for row in conn.execute(
+            "select r.numero, r.fecha, a.etapa, a.resultado, r.source_url from actos a join resoluciones r on r.id = a.resolucion_id "
+            "where a.caso_clave = ? and a.duplicado_de is null order by r.fecha, r.id limit 20", (out["caso_clave"],))]
+        if len(caso) > 1:
+            out["caso"] = caso          # the project, its promulgation and what came later
+        urbanismo = one(
+            "select etapa_alcanzada, tipo_modificacion, padrones, altura_reglamentaria_m, altura_propuesta_m, niveles, precio_compensatorio_ui, "
+            "a_pagar_pct, precio_compensatorio_2_ui, a_pagar_pct_2, exoneracion_pct, a_pagar_ui from v_excepciones_urbanisticas where caso_clave = ?",
+            out["caso_clave"])
+        if urbanismo:
+            partes_ui = [round(urbanismo[precio] * urbanismo[pct] / 100, 2) for precio, pct in (
+                ("precio_compensatorio_ui", "a_pagar_pct"), ("precio_compensatorio_2_ui", "a_pagar_pct_2"))
+                if urbanismo.get(precio) is not None and urbanismo.get(pct) is not None]
+            if len(partes_ui) > 1:
+                urbanismo["componentes_a_pagar_ui"] = partes_ui          # before exoneracion_pct
+            out["urbanismo"] = urbanismo
+        expropiacion = one("select etapa_alcanzada, tramite, destino, n_padrones, padrones from v_expropiaciones where caso_clave = ?",
+                           out["caso_clave"])
+        if expropiacion:
+            out["expropiacion"] = expropiacion
+        return out
+    except sqlite3.OperationalError as exc:          # `reso facts` has not run, or not since these columns were added
+        if "no such" not in str(exc):
+            raise
+        return None
+
+
 def get_resolucion(numero_or_id, max_chars: int = 6000, *, db_path=None) -> dict:
     """Full record of one resolution. See TOOLS."""
     max_chars = _limit(max_chars, 6000, 200_000)
@@ -1332,7 +1408,11 @@ def get_resolucion(numero_or_id, max_chars: int = 6000, *, db_path=None) -> dict
             (found["id"],),
         ).fetchone()
         out = dict(row)
-        texto = out["texto"] or ""
+        texto = out.pop("texto") or ""
+        hechos = _hechos(conn, out["id"])
+        if hechos:
+            out["hechos"] = hechos
+        out["texto"] = texto
         out["texto_chars"] = len(texto)
         out["texto_truncated"] = len(texto) > max_chars
         if out["texto_truncated"]:
@@ -1565,7 +1645,8 @@ TOOLS: list[Tool] = [
     Tool(
         "get_resolucion",
         "Read one resolution in full: numero, expediente, departamento, tema, fecha, resumen, "
-        "firmante, source_url, the body text (cut at max_chars, texto_truncated says so) and the "
+        "firmante, source_url, `hechos` (the structured facts: what the act does, amounts, parties, the other resolutions of its case, "
+        "what a building exception pays), the body text (cut at max_chars, texto_truncated says so) and the "
         "entities it mentions grouped by tipo with their roles. Use it before quoting or "
         "summarizing a resolution.",
         _obj(

@@ -16,7 +16,7 @@ PUBLIC_TABLES = (
 PUBLIC_VIRTUAL = ("resoluciones_fts", "entities_fts", "chunks_vec")
 # Bookkeeping, or about the people who use the system. Never copied.
 PRIVATE_TABLES = (
-    "raw_documents", "pipeline_runs", "entity_extractions", "facts_meta", "rut_registro", "rut_revision", "cls_seeds", "cls_labels",
+    "raw_documents", "pipeline_runs", "entity_extractions", "facts_meta", "acto_reparto", "rut_registro", "rut_revision", "cls_seeds", "cls_labels",
     "cls_gold", "cls_llm_labels", "cls_clusters", "watches", "watch_hits", "eval_runs",
 )
 VIEW_PREFIX = "v_"
@@ -31,7 +31,7 @@ PERSONNEL_TIPOS = (
 # Marks a file as written by `reso publish`; the HTTP server opens nothing else. SANITIZER_VERSION goes up when the
 # masking improves, so that a server with the new rules does not serve a copy made with the old ones.
 APPLICATION_ID = 0x5245534F          # 'RESO'
-SANITIZER_VERSION = 3
+SANITIZER_VERSION = 4
 
 
 def serve_db_path() -> Path:

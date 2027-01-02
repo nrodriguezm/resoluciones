@@ -359,6 +359,16 @@ older rule version.
   The outcome of a fine that its summary does not settle ("Aplicar al permiso ..., una multa de 35 UR", "Aplicar tres multas") is
   read in the operative part (`res:cuerpo:...`): before, some 70 applied fines were `autoriza` or `otros`. `monto` of "tres multas de
   UR 50 cada una" was the amount of one until facts-v8.
+- facts-v9. `v_actos.efecto`: what the act does with the right it is about: `otorga`, `deja_sin_efecto`, `reemplaza` (annuls one act and
+  grants again in the same text), `modifica`, `deniega`, `solicita` (asks the Junta). Null for acts that grant nothing, such as fines.
+- facts-v9. `modifica_a` (`actos.modifica_id`): the loaded act that this one amends, annuls or repeats with the same money, for awards, payments and
+  reiterations of the same kind. An act that annuls one and grants it to another party is another award and has none. `modifica_a is null` counts each award once, and the `v_actor_resumen` views already do. An amount stated only by the
+  amendment is given to the amended act (`monto:de_su_modificativa`). Limits: an annulled award still counts its own
+  amount, and a payment corrected to another amount counts the first one.
+- facts-v9. An award to several suppliers, each with its amount, has one row per supplier in `v_actor_actos` with its part; `monto` of the act is
+  the sum (`monto:suma_de_adjudicatarios`) and `n_adjudicatarios` in `v_adjudicaciones` how many. Parts that do not add up to the printed total, mixed
+  currencies and consortia are left as one amount.
+- facts-v9. `v_expropiaciones.n_padrones` counts the parcels of the list. `get_resolucion` returns these facts in `hechos`, before the text.
 - `reglas` also explains an amount: `monto:dispositivo_difiere_del_resumen` marks a fine whose summary and
   operative part print different UR. The operative part wins and `confianza` is `media`. The yearly cap of
   an exemption ("con el tope de UI 30.000 anuales") is a condition, not an amount: `monto` stays null.
@@ -557,9 +567,14 @@ the results are masked (`hex()`, `substr()`, `like '1%'`), so it never opens the
 The shell, stdio and the web explorer keep using the full database. The server refuses a file that is not such a copy,
 or one made with older masking rules (`SANITIZER_VERSION`): every tool then answers `no_database` until the next `reso publish`.
 
+Since version 4 the copy also hides the supplier number ("PROVEEDOR Nº ...", "acreedor SAP", "IC": the first ten digits of a RUT, or a
+SAP id) unless the texts show that it belongs to a company, passport numbers, and the register number ("padrón") of a vehicle next to its
+plate or in nine digits. The padrón of a parcel stays. `reso publish` refuses a copy where one of them is left, and reports
+`actos_con_proveedor_oculto` and `actos_con_padron_de_vehiculo_oculto`. Some companies without that evidence lose their number too.
+
 What masking cannot find stays: a number printed with no label, no check digit that matches, no dots, not in the
 entity index and not in the first cell of a table row; a plate printed without its letters and away from the word
-"matrícula"; the register number ("padrón") of a vehicle. And `source_url` leads to the public page, which shows everything.
+"matrícula"; a passport in an unusual wording; the bank account of a person. And `source_url` leads to the public page, which shows everything.
 
 | Setting | Effect |
 |---|---|
