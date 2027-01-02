@@ -612,8 +612,8 @@ def build(source: Path, target: Path, key: bytes, embedder=None, cache_path: Pat
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
-                if time.monotonic() >= until:
+            except BlockingIOError:
+                if not time.monotonic() < until:
                     raise PublishError("another `reso publish` is running") from None
                 time.sleep(min(LOCK_POLL_SECONDS, max(0.0, until - time.monotonic())))
         started = time.monotonic()                 # the wait is not part of the work

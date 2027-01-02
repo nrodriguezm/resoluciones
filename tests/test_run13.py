@@ -68,7 +68,7 @@ def _spending(c):
 # ------------------------------------------------------------------ item 1: citations
 
 def test_every_view_with_a_number_and_a_link_has_a_ready_citation(conn):
-    views = [row[0] for row in conn.execute("select name from sqlite_master where type = 'view' and name <> 'v_actor_actos_personal'")]
+    views = [row[0] for row in conn.execute("select name from sqlite_master where type = 'view'")]
     with_link = [v for v in views if {"numero", "source_url"} <= {r[1] for r in conn.execute(f"pragma table_info({v})")}]
     assert len(with_link) > 12
     for view in with_link:
@@ -96,8 +96,17 @@ def test_numbers_selected_without_their_citation_get_it(conn):
                  (LINK.format(99),))
     conn.commit()
     assert "4101/44" not in ask("select numero from v_actos where numero = '4101/44'").get("citas", {})       # two resolutions have it: which one?
-    out = ask(f"select numero, source_url from v_actos where source_url = '{LINK.format(99)}' or numero = '4101/44' and fecha < '2044-03-01'")
+    out = ask(f"select numero, source_url from resoluciones where source_url = '{LINK.format(99)}' or numero = '4101/44' and fecha < '2044-03-01'")
+    assert "4101/44" not in out.get("citas", {})                                    # both are in the rows
+    out = ask("select numero, source_url from v_actos where numero = '4101/44' and fecha < '2044-03-01'")
     assert out["citas"]["4101/44"].endswith("/1)")
+
+
+def test_citations_of_numbers_without_zeros_and_not_of_dates(conn):
+    _insert(conn, [("0469/44", "2044-02-01", "e", "Se modifica la Res. 0470/44 del 02/02/2044", "x"), ("0470/44", "2044-02-02", "e", "x", "x")])
+    out = ask("select '469/44' as resolucion_impugnada, '05/03/2044' as dia")
+    assert out["citas"] == {"469/44": cita(1, "0469/44", "01/02/2044")}
+    assert "0470/44" in ask("select numero, resumen from resoluciones order by id")["citas"]                 # named in a text is not cited
 
 
 def test_the_rows_of_the_tools_carry_it(conn):
@@ -174,12 +183,13 @@ def test_each_phrase_has_its_own_count(conn):
     _insert(conn, [("4101/44", "2044-02-01", "e", "a", "designar con el nombre"), ("4102/44", "2044-02-02", "e", "a", "nomenclatura de calles"),
                    ("4103/44", "2044-02-03", "e", "a", "designar con el nombre y nomenclatura")])
     out = call_tool("count_resoluciones", {"query": '"designar con el nombre" OR nomenclatura', "match": "raw"})
+    assert len(call_tool("count_resoluciones", {"query": '"designar con el nombre" nomenclatura', "match": "any"})["por_frase"]) == 2
     assert out["total"] == 3 and [row["count"] for row in out["por_frase"]] == [2, 2] and "por_frase" in out["meaning"]
     assert "por_frase" not in call_tool("count_resoluciones", {"query": '"designar con el nombre"', "match": "raw"})
 
 
 @pytest.mark.parametrize("expr, parts", [
-    ('"a OR b" OR c', ['"a OR b"', "c"]), ("(a OR b) AND c", []), ("resumen:(a OR (b AND c))", ["resumen:(a)", "resumen:((b AND c))"]),
+    ('"a"OR"b"', ['"a"', '"b"']), ('"a OR b" OR c', ['"a OR b"', "c"]), ("(a OR b) AND c", []), ("resumen:(a OR (b AND c))", ["resumen:(a)", "resumen:((b AND c))"]),
     ("(a) OR (b)", ["(a)", "(b)"]), ("a or b", []), ("a OR", []), ("(a OR b)", ["a", "b"]), ("{resumen tema}: (a OR b)", ["{resumen tema}: (a)", "{resumen tema}: (b)"]),
 ])
 def test_alternatives_of_a_search_expression(expr, parts):
@@ -257,6 +267,7 @@ def test_amounts_in_ur_have_their_column(conn):
 
 def test_where_an_act_is_filed_is_not_who_signs_it():
     assert "organo_nombre" in core._filed_note(["numero", "departamento"], [["4101/44", "OFICINA INVENTADA"]])
+    assert core._filed_note(["departamento", "cita"], [["x", cita(1, "4101/44", "01/02/2044")]]) and core._filed_note(["departamento", "cita"], [["x", cita(1, "41/44/1000", "01/02/2044")]]) is None
     assert core._filed_note(["numero", "departamento", "organo_nombre"], [["4101/44", "x", "y"]]) is None
     assert core._filed_note(["departamento", "n"], [["x", 3]]) is None and core._filed_note(["numero", "departamento"], [["41/44/1000", "x"]]) is None
 

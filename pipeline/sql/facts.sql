@@ -823,7 +823,8 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo,
        r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
        case when ac.posible_persona_fisica = 0 then ac.rut_fuente end as actor_rut_fuente,
-       ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion
+       ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
 join actores ac on ac.actor_id = ae.actor_id

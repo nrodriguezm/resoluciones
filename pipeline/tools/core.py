@@ -492,7 +492,7 @@ def _filed_note(columns: list[str], rows: list) -> str | None:
     names = [column.lower() for column in columns]
     if not {"departamento", "departamento_norm"} & set(names) or {"organo_nombre", "organo_emisor", "firmante"} & set(names):
         return None
-    if not any(isinstance(value, str) and re.fullmatch(r"\d{1,5}/\d\d", value) for row in rows for value in row):
+    if not any(isinstance(value, str) and re.match(r"(?:Res\. )?\d{1,5}/\d\d(?!/?\d)", value) for row in rows for value in row):
         return None
     return ("departamento is where the act is filed, not who issues or signs it: a number NNNN/YY is a resolution of the Intendente (organo_nombre)")
 
@@ -552,7 +552,7 @@ def _offices(conn, columns: list[str], rows: list) -> dict:
         return {}
 
 
-_NUMERO_RE = re.compile(r"\d{1,5}/\d\d(?:/\d{4})?")
+_NUMERO_RE = re.compile(r"(?!\d\d/(?:0\d|1[0-2])/(?:19|20)\d\d$)\d{1,5}/\d\d(?:/\d{4})?")          # not a date dd/mm/yyyy
 CITAS_MAX = 20
 
 
@@ -563,28 +563,30 @@ def cita(numero: str, fecha: str, source_url: str) -> str:
 
 def _citas(conn, rows: list, room: int | None) -> dict:
     """{numero: cita} of the resolutions the rows name without one, the first CITAS_MAX: an answer copies it, and builds no link."""
-    given = " ".join(value for row in rows for value in row if isinstance(value, str) and "Res. " in value)
+    given = " ".join(value for row in rows for value in row if isinstance(value, str) and value.startswith("Res. ") and "(http" in value)
     wanted = list(dict.fromkeys(value for row in rows for value in row if isinstance(value, str) and _NUMERO_RE.fullmatch(value)
                                 and f"Res. {value} del " not in given))[:CITAS_MAX]
     if not wanted:
         return {}
     shown = {value for row in rows for value in row if isinstance(value, str) and value.startswith("http")}
+    # '469/24' is how another act cites '0469/24'
+    forms = {form: numero for numero in wanted for form in (numero.zfill(7) if numero.count("/") == 1 else numero, numero)}
     found: dict[str, dict] = {}
     try:
         for numero, fecha, url, resumen in conn.execute(
-                f"select numero, fecha, source_url, resumen from resoluciones where numero in ({', '.join('?' * len(wanted))}) order by id", wanted):
+                f"select numero, fecha, source_url, resumen from resoluciones where numero in ({', '.join('?' * len(forms))}) order by id", list(forms)):
             if fecha and url:
-                found.setdefault(numero, {})[url] = (fecha, resumen)
+                found.setdefault(forms[numero], {})[url] = (numero, fecha, resumen)
     except sqlite3.Error:
         return {}
     out, left = {}, room
     for numero in wanted:
         urls = found.get(numero, {})
         # a number the source published twice: the one of the rows, or either when they are copies
-        mine = [url for url in urls if url in shown] or (list(urls) if len(set(urls.values())) == 1 else [])
-        if not mine:
+        mine = [url for url in urls if url in shown] or list(urls)
+        if len({urls[url] for url in mine}) != 1:
             continue
-        text = cita(numero, urls[mine[0]][0], mine[0])
+        text = cita(*urls[mine[0]][:2], mine[0])
         if left is not None and (left := left - len(text) - len(numero) - 8) < 0:
             break
         out[numero] = text
@@ -1521,7 +1523,7 @@ def _or_parts(expr: str) -> list[str]:
         prefix, inner = prefix or found[1] or "", found[2].strip()
     parts, depth, start = [], 0, 0
     flat = re.sub(r'"[^"]*"?', lambda m: '"' * len(m[0]), inner)
-    for found in re.finditer(r"[()]|(?<![\w\"*])OR(?![\w\"*])", flat):
+    for found in re.finditer(r"[()]|(?<!\w)OR(?!\w)", flat):
         if found[0] == "OR":
             if depth == 0:
                 parts.append(inner[start:found.start()].strip())
@@ -1640,7 +1642,7 @@ def count_resoluciones(query: str = "", mode: str = "keyword", match: str = "all
         if expr:
             result["match"] = match
             result["fts_match"] = expr
-            if por_frase := _per_phrase(conn, expr, cond, args[1:]) if match == "raw" else None:
+            if por_frase := _per_phrase(conn, expr, cond, args[1:]) if match in ("raw", "any") else None:
                 result["por_frase"] = por_frase
                 meaning += (f" The total {out['total']} is of ANY of these {len(por_frase)} phrases together: the figure of one phrase alone is in "
                             "por_frase (they overlap, never add them).")
