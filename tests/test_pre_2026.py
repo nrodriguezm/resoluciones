@@ -312,7 +312,7 @@ def test_rankings_count_rows_without_band_and_a_list_published_twice_once(conn):
     job.run_facts(conn)
     for view in ("v_multas_ranking_anual", "v_multas_ranking_mensual"):
         rows = conn.execute(f"select * from {view}").fetchall()
-        assert rows[0].keys()[-1] == "n_velocidad_sin_banda"
+        assert rows[0].keys()[-2:] == ["n_velocidad_sin_banda", "regimen"]
         assert {(r["categoria"], r["n_multas"], r["n_velocidad_sin_banda"]) for r in rows} == {
             ("exceso_velocidad", 2, 1), ("luz_roja", 1, 0)}
     assert conn.execute("select n_multas, total_ur from v_multas_totales where nivel = 'total'").fetchone()[:] == (3, 19.0)

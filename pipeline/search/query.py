@@ -569,6 +569,24 @@ def actor_actos(conn, actor_id: int, limit: int = 30, personal: bool = False) ->
     return [{k: v for k, v in dict(row).items() if k != "modifica_a" or v} for row in rows]
 
 
+MAYORES_GRUPOS = ("compras", "pagos", "gasto_observado")
+
+
+def actor_largest(conn, actor_id: int, top: int = 5) -> list[dict]:
+    """The largest acts of an actor by amount, per grupo and moneda: puesto 1 is the largest. Acts that state again the money of another
+    are out, as in the totals."""
+    try:
+        rows = conn.execute(
+            "select * from (select grupo, moneda, row_number() over (partition by grupo, moneda order by monto desc, fecha desc, resolucion_id) as puesto, "
+            "monto, numero, fecha, licitacion, source_url from v_actor_actos where actor_id = ? and monto is not null and modifica_a is null "
+            f"and grupo in ({_marks(MAYORES_GRUPOS)})) where puesto <= ? order by grupo, moneda, puesto", (actor_id, *MAYORES_GRUPOS, top))
+        return [dict(row) for row in rows]
+    except sqlite3.OperationalError as exc:          # views of an earlier version
+        if "no such column" not in str(exc):
+            raise
+        return []
+
+
 def actor_block(conn, actor: dict, actos_limit: int = 0, personal: bool = False) -> dict:
     """What a tool returns about an actor: identity, summary by group and, when asked, its acts.
 
@@ -583,6 +601,8 @@ def actor_block(conn, actor: dict, actos_limit: int = 0, personal: bool = False)
         out["actos_total"] = sum(row["n_actos"] for row in out["resumen"])
         if actos_limit:
             out["actos"] = actor_actos(conn, actor["actor_id"], actos_limit)
+            if mayores := actor_largest(conn, actor["actor_id"]):
+                out["mayores"] = mayores
         if not conn.execute("select 1 from sqlite_master where name = 'v_actor_actos_personal'").fetchone():
             return {**out, "nota": ACTOR_NOTE}         # the sanitized copy has no personnel acts by person
         n_personal = conn.execute(

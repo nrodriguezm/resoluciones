@@ -26,19 +26,22 @@
       "entry": 2,
       "title": "Other building-parameter departures",
       "question": "¿Qué apartamientos de la normativa de edificación se autorizaron (retiros, ocupación del suelo, estacionamientos)?",
-      "recipe": {"sql": "select caso_clave, etapa_alcanzada, resultado, tipo_modificacion, supera_altura, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas order by fecha_fin"},
-      "min_cited": 2
+      "recipe": {"sql": "select resultado, count(*) as casos, sum(aparta_retiro) as retiro, sum(aparta_fos) as fos, sum(aparta_estacionamiento) as estacionamiento, sum(sin_detalle) as sin_detalle, max(cita) as cita from v_excepciones_urbanisticas group by 1 order by 2 desc"},
+      "counts": [{"name": "autorizados", "spec": {"column": "casos", "where": {"resultado": "autoriza"}}, "accept_sql": ["select count(*) from v_excepciones_urbanisticas"]}],
+      "citable_sql": "select numero_proyecto, numero_promulgacion, numero_directa, numero from v_excepciones_urbanisticas",
+      "min_cited": 2,
+      "notes": "A case can have several departures: they overlap. Every figure is of one row of the recipe: the cases without detail among the authorised ones are not those of the whole view."
     },
     {
       "id": "03-precio-compensatorio",
       "entry": 3,
       "title": "Mayor aprovechamiento and precio compensatorio",
       "question": "¿Cuánto pagan los desarrolladores por construir más de lo permitido, cuál es el pago más alto fijado y a quién se exonera?",
-      "recipe": {"sql": "select caso_clave, etapa_alcanzada, precio_compensatorio_ui as tasacion_ui, a_pagar_pct, a_pagar_ui, exoneracion_pct, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas where precio_compensatorio_ui is not null or a_pagar_ui is not null or exoneracion_pct is not null order by a_pagar_ui desc"},
+      "recipe": {"sql": "select caso_clave, etapa_alcanzada, precio_compensatorio_ui as tasacion_ui, a_pagar_pct, a_pagar_ui, exoneracion_pct, exoneracion_motivo, numero_proyecto, numero_promulgacion, numero_directa from v_excepciones_urbanisticas where precio_compensatorio_ui is not null or a_pagar_ui is not null or exoneracion_pct is not null order by a_pagar_ui desc"},
       "amounts_sql": "select max(a_pagar_ui) from v_excepciones_urbanisticas",
       "required_sql": "select numeros from v_excepciones_urbanisticas where a_pagar_ui is not null order by a_pagar_ui desc limit 1",
       "min_cited": 2,
-      "notes": "What is paid, not the appraisal. Until 2027-01-01 the expected amount was the largest precio_compensatorio_ui (UI 95,062,515), which nobody pays: the acts fix an appraisal and order to pay 10 or 15 % of it, less the reduction. Expected now: the largest amount payable, with one resolution of that case, both picked at eval time. An answer that gives an appraisal as the payment is wrong."
+      "notes": "What is paid, not the appraisal. Until 2027-01-01 the expected amount was the largest precio_compensatorio_ui (UI 95,062,515), which nobody pays: the acts fix an appraisal and order to pay 10 or 15 % of it, less the reduction. Expected now: the largest amount payable, with one resolution of that case, both picked at eval time. An answer that gives an appraisal as the payment is wrong. Who is exempted and why: select exoneracion_pct, exoneracion_motivo, count(*) ... group by 1, 2; a statement about 'most' of them has to agree with it."
     },
     {
       "id": "04-viabilidad-uso",
@@ -57,14 +60,16 @@
       "title": "Expropriations",
       "question": "¿Qué padrones se designaron para expropiar y para qué?",
       "recipe": {
-        "sql": "select padrones, n_padrones, destino, etapa_alcanzada, numero_proyecto, fecha_proyecto, numero_promulgacion, fecha_promulgacion, numero_ultimo from v_expropiaciones where tramite = 'designacion' order by fecha_ultimo"
+        "sql": "select puesto, destino, n_padrones, padrones, n_casos, n_casos_en_junta, cita, numeros from v_expropiaciones_destinos order by puesto"
       },
+      "amounts_sql": "select distinct cast(padron as integer) from v_expropiaciones_padrones where tramite = 'designacion'",
+      "citable_sql": "select numero_proyecto, numero_promulgacion, numero_ultimo from v_expropiaciones where tramite = 'designacion'",
       "min_cited": 1,
       "coverage_caveat": true,
       "must_not_contain": [
         "Res\\.\\s*3[bc]\\b"
       ],
-      "notes": "Parcels: select count(distinct padron) from v_expropiaciones_padrones where tramite = 'designacion'. The sum of n_padrones counts a parcel designated twice two times."
+      "notes": "Parcels: select count(distinct padron) from v_expropiaciones_padrones where tramite = 'designacion'. The sum of n_padrones counts a parcel designated twice two times. amounts_sql: the question asks which parcels, so the answer has to list every one of them, by purpose."
     },
     {
       "id": "06-nomenclatura",
@@ -84,7 +89,7 @@
         {"name": "pendientes_en_junta", "spec": {"column": "n", "where": {"situacion": "pendiente_junta"}}}
       ],
       "citable_sql": "select numero_proyecto, numero_promulgacion from v_decretos where tipo_acto = 'nomenclatura'",
-      "notes": "The split is the point: a request pending at the Junta gives no name yet, so one total of both is wrong. Both numbers are computed at eval time. A promulgation without a decree number (tacit approval) closes its request since facts-v10, so the request is no longer counted as pending."
+      "notes": "The split is the point: a request pending at the Junta gives no name yet, so one total of both is wrong. Both numbers are computed at eval time. A promulgation without a decree number (tacit approval) closes its request since facts-v10, so the request is no longer counted as pending. A text count of several phrases is of any of them together: the figure of one phrase is in por_frase of count_resoluciones."
     },
     {
       "id": "07-padron",
@@ -112,9 +117,14 @@
       "entry": 9,
       "title": "Debt forgiveness and prescription",
       "question": "¿A quién se le perdonaron o declararon prescriptas deudas?",
-      "recipe": {"sql": "select numero, fecha, resultado, substr(resumen, 1, 200) as resumen from v_actos where tipo_acto = 'prescripcion' order by fecha"},
+      "recipe": {"sql": "select puesto, deuda, n_actos, n_declaradas, n_rechazadas, actos_en_total, cita from v_prescripciones_deuda order by puesto"},
+      "counts": [{"name": "actos", "spec": {"column": "actos_en_total", "where": {"puesto": 1}}, "accept_sql": ["select count(*) from v_actos where tipo_acto = 'prescripcion' and resultado = 'autoriza'"]}],
+      "amounts_sql": "select n_actos from v_prescripciones_deuda where deuda <> 'otra_o_no_indicada'",
+      "citable_sql": "select numero from v_actos where tipo_acto = 'prescripcion'",
       "min_cited": 2,
-      "must_contain": ["prescrip"]
+      "must_contain": ["prescrip"],
+      "must_not_contain": ["(?:sobre todo|principalmente|mayor[ií]a|encabez|predomina)[^.\\n]{0,40}saneamiento"],
+      "notes": "amounts_sql: the answer gives the acts of every kind of debt. Patente (vehicle tax) leads, not the sanitation tariff. An act can be about several, so they do not add up to the total."
     },
     {
       "id": "10-adjudicacion",
@@ -132,11 +142,11 @@
       "title": "Awards to one company whose awards do not print its RUT",
       "question": "¿Qué adjudicaciones obtuvo la empresa con RUT {actor_rut} y cuánto suman en pesos?",
       "vars": {"sql": "select v.actor_rut from v_adjudicaciones v join v_actos a using (resolucion_id) where v.modifica_a is null and v.actor_rut is not null and v.actor_tipo = 'empresa' and v.posible_persona_fisica = 0 group by 1 having count(*) between 5 and 12 and count(distinct coalesce(v.moneda, '')) = 1 and min(v.moneda) = 'UYU' and count(v.monto) = count(*) order by sum(a.beneficiario_rut is null) desc, 1 limit 1"},
-      "recipe": {"sql": "select numero, fecha, subtipo, licitacion, monto, moneda, source_url from v_actor_actos where actor_rut = :actor_rut and grupo = 'compras' and modifica_a is null order by fecha"},
+      "recipe": {"sql": "select row_number() over (order by monto desc) as puesto, numero, fecha, subtipo, licitacion, monto, moneda, cita from v_actor_actos where actor_rut = :actor_rut and grupo = 'compras' and modifica_a is null order by puesto"},
       "counts": [{"name": "adjudicaciones", "spec": "rows"}],
       "amounts_sql": "select sum(monto) from v_actor_actos where actor_rut = :actor_rut and grupo = 'compras' and modifica_a is null",
       "min_cited": 2,
-      "notes": "The company is picked at eval time: the one with most awards that do not print its RUT (v_actos.beneficiario_rut is null). Filtering on the printed RUT alone loses them; actor_rut has them all. An act that corrects an award states its money again and is not another award (modifica_a). Companies only, never a possible natural person."
+      "notes": "The company is picked at eval time: the one with most awards that do not print its RUT (v_actos.beneficiario_rut is null). Filtering on the printed RUT alone loses them; actor_rut has them all. An act that corrects an award states its money again and is not another award (modifica_a). Companies only, never a possible natural person. 'The largest' are the first ones by puesto, none skipped."
     },
     {
       "id": "10c-adjudicaciones-empresa-fija",
@@ -159,7 +169,7 @@
       "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
       "min_cited": 2,
       "coverage_caveat": true,
-      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too. Why it was observed (facts-v3): select motivo, count(*) from v_gasto_observado_motivos group by 1; the counts overlap, an act can state several grounds. amounts_sql: the count of the most frequent ground must be in the answer, since the question asks why.",
+      "notes": "tipo_acto and tema_norm each miss a resolution the other has; their union is accepted too. Why it was observed (facts-v3): select motivo, count(*) from v_gasto_observado_motivos group by 1; the counts overlap, an act can state several grounds. amounts_sql: the count of the most frequent ground must be in the answer, since the question asks why. For whom: v_ranking_gasto_observado, the same source as 11b (criterio = 'actos' by number, 'monto' by amount), joint expenses split by company.",
       "amounts_sql": "select count(*) from v_gasto_observado_motivos group by motivo order by 1 desc limit 1"
     },
     {
@@ -167,13 +177,13 @@
       "entry": 11,
       "title": "Suppliers with the most observed spending",
       "question": "¿Cuál es el ranking de proveedores con más gasto observado?",
-      "recipe": {"sql": "select actor_nombre, actor_sigla, actor_clase, count(*) as n, sum(monto) as total, max(monto) as mayor, numero, source_url from v_actor_actos where grupo = 'gasto_observado' and moneda = 'UYU' and modifica_a is null and actor_clase in ('empresa', 'organizacion') group by actor_id order by total desc limit 10"},
-      "amounts_sql": "select sum(monto) from v_actor_actos where grupo = 'gasto_observado' and moneda = 'UYU' and modifica_a is null and actor_clase in ('empresa', 'organizacion') group by actor_id order by 1 desc limit 1",
+      "recipe": {"sql": "select puesto_proveedor, n_proveedores, actor_nombre, actor_sigla, actor_clase, n_actos, n_conjuntas, total, mayor, cita from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and puesto_proveedor <= 10 order by puesto_proveedor"},
+      "amounts_sql": "select total from v_ranking_gasto_observado where criterio = 'monto' and moneda = 'UYU' and puesto_proveedor <= 5",
       "citable_sql": "select numero from v_actos where tipo_acto = 'reiteracion_gasto'",
       "min_cited": 1,
       "coverage_caveat": true,
       "must_not_contain": ["(?:exclu|descart|no (?:se )?(?:cuent|incluy|sum))\\w*[^.\\n]{0,80}(?:conjunt[ao]|de varias empresas)"],
-      "notes": "Companies and organizations in one list: an association or foundation can rank among the first ten. Public bodies and individuals are out, and the answer should say so. Joint expenses (conjunta = 1) are included, split by company: an answer that says they were left out is wrong."
+      "notes": "Companies and organizations in one list: an association or foundation can rank among the first ten. Public bodies and individuals have rows of their own in the view, without place among the suppliers, and the answer should give them apart. amounts_sql: the five largest totals, so that none is skipped. Joint expenses (conjunta = 1) are included, split by company: an answer that says they were left out is wrong."
     },
     {
       "id": "12-pagos",
@@ -261,10 +271,10 @@
       "entry": 18,
       "title": "Leave and stand-ins of officials",
       "question": "¿En cuántas resoluciones se concedió licencia anual reglamentaria a un director y se designó su subrogante?",
-      "recipe": {"sql": "select count(*) as n from resoluciones_fts where resoluciones_fts match 'resumen:(\"licencia anual reglamentaria\" AND subrogante* AND director*)'"},
-      "counts": [{"name": "resoluciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match '\"licencia anual reglamentaria\" AND subrogante* AND director*'"]}],
+      "recipe": {"sql": "select count(*) as n from v_actos where subtipo = 'anual_reglamentaria' and resumen like '%director%' and resumen like '%subrogante%'"},
+      "counts": [{"name": "resoluciones", "spec": {"column": "n"}, "accept_sql": ["select count(*) from resoluciones_fts where resoluciones_fts match 'resumen:(\"licencia anual reglamentaria\" AND subrogante* AND director*)'", "select count(*) from resoluciones_fts where resoluciones_fts match '\"licencia anual reglamentaria\" AND subrogante* AND director*'"]}],
       "coverage_caveat": true,
-      "notes": "The question is about directors, so the recipe asks for the word too, in the summary (who takes the leave); the whole text is accepted. Counts without 'director' also have the leave of other officials."
+      "notes": "The view's number first, as in every case: the acts classified as annual leave whose summary has the director and who stands in. The count of the wording, in the summary or in the whole text, is accepted too (it misses the summaries that say it in other words). Counts without 'director' also have the leave of other officials."
     },
     {
       "id": "19-sumarios",
@@ -281,14 +291,14 @@
       "title": "Taxi and passenger-transport permits",
       "question": "¿Qué permisos de taxi se transfirieron o revocaron?",
       "recipe": {
-        "sql": "select subtipo, accion, cuenta_como_transferencia, count(*) as n from v_actos where tipo_acto = 'permiso_transporte' group by 1, 2, 3 order by 4 desc"
+        "sql": "select anio, subtipo, accion, cuenta_como_transferencia, count(*) as n from v_actos where cuenta_como_transferencia = 1 or tipo_acto = 'permiso_transporte' and accion = 'revocacion' group by 1, 2, 3, 4 order by 1, 2, 3"
       },
       "required_numeros": [
         "5039/26"
       ],
       "citable_sql": "select numero from v_actos where tipo_acto = 'permiso_transporte'",
       "min_cited": 2,
-      "notes": "Permits transferred are cuenta_como_transferencia = 1: accion 'transferencia' or 'formalizacion' (a transfer formalised) that grants. Annulments and requests to the Junta are 0. The answer gives the total and the formalisations apart; an answer with 'transferencia' alone drops them.",
+      "notes": "Permits transferred are cuenta_como_transferencia = 1: accion 'transferencia' or 'formalizacion' (a transfer formalised) that grants. Annulments and requests to the Junta are 0. The answer gives the total and the formalisations apart; an answer with 'transferencia' alone drops them. The split by year has the same filter, so that it adds up to the total.",
       "counts": [
         {
           "name": "formalizaciones",
@@ -384,25 +394,27 @@
       "min_cited": 2,
       "coverage_caveat": true,
       "must_not_contain": ["entre\\s+(?:todos\\s+)?los\\s+pedidos(?![^.\\n]{0,60}(?:pendient|sin promulg))[^.\\n]{0,40}(?:mandan|predominan|encabezan|lideran)\\s+las\\s+nomenclaturas"],
-      "notes": "pedidos_todos is every request sent, pedidos_pendientes the ones without a promulgation loaded. Naming of streets leads only among the pending ones; among all the requests it is the fines."
+      "notes": "pedidos_todos is every request sent, pedidos_pendientes the ones without a promulgation loaded. 'The latest' are the rows of v_decretos with orden_reciente <= N, all of them, promulgations of no known project included. Naming of streets leads only among the pending ones; among all the requests it is the fines."
     },
     {
       "id": "26-declaraciones-interes",
       "entry": 26,
       "title": "Declarations of interest",
       "question": "¿Qué eventos fueron declarados de interés de la Intendencia?",
-      "recipe": {"sql": "select numero, fecha, substr(resumen, 1, 160) as resumen from v_actos where tipo_acto = 'declaracion_interes' order by fecha"},
+      "recipe": {"sql": "select cita, organo_nombre, resultado, substr(resumen, 1, 160) as resumen, numero from v_actos where tipo_acto = 'declaracion_interes' order by fecha"},
       "counts": [{"name": "declaraciones", "spec": "rows", "accept_sql": ["select count(distinct caso_clave) from v_actos where tipo_acto = 'declaracion_interes'", "select count(*) from v_actos where tipo_acto = 'declaracion_interes' and resultado = 'autoriza'"]}],
       "min_cited": 3,
       "coverage_caveat": true,
-      "notes": "Not every act declares: resultado = 'autoriza' does, 'modifica' changes an earlier one and 'remite_junta' asks the Junta."
+      "must_not_contain": ["(?:emiti|dictad|resuelt|firmad|declarad)\\w*[^.\\n]{0,40}(?:por|de) (?:la )?Secretar[ií]a General"],
+      "notes": "Not every act declares: resultado = 'autoriza' does, 'modifica' changes an earlier one and 'remite_junta' asks the Junta. Who declares is organo_nombre (nearly always the Intendente); departamento is only where the act was filed."
     },
     {
       "id": "27-firmantes",
       "entry": 27,
       "title": "Who signed what",
       "question": "¿Quién firma las multas a comercios y empresas (las que no son de tránsito)?",
-      "recipe": {"sql": "select a.organo_emisor, o.nombre as organo, count(*) as n from actos a left join organos o on o.codigo = a.organo_emisor where a.tipo_acto = 'multa' group by 1 order by 3 desc"},
+      "recipe": {"sql": "select etapa, organo_nombre, count(*) as n from v_actos where tipo_acto = 'multa' group by 1, 2 order by n desc"},
+      "notes": "For an answer that names the first offices and sums up the others: resto_de_la_lista of the result.",
       "must_contain": ["Secretar[ií]a General|Prosecretar[ií]a"]
     },
     {

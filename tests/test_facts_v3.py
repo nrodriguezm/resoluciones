@@ -225,7 +225,7 @@ def test_lifting_takes_the_motive_of_its_closure(conn):
     }
     assert conn.execute("select subtipo, accion from v_actos where tipo_acto = 'permiso_transporte'").fetchall()[0][:] == (
         "remise", "transferencia")
-    assert [r[1] for r in conn.execute("pragma table_info(v_actos)")][-10:-5] == ["accion", "motivo", "actor_rut", "efecto", "modifica_a"]
+    assert [r[1] for r in conn.execute("pragma table_info(v_actos)")][-12:-7] == ["accion", "motivo", "actor_rut", "efecto", "modifica_a"]
 
 
 def test_anio_matches_as_number_and_as_text(conn):
@@ -243,7 +243,7 @@ def test_anio_matches_as_number_and_as_text(conn):
 def test_existing_actos_table_gets_the_new_columns(conn):
     conn.execute("drop view v_gasto_observado_motivos")
     conn.execute("drop view v_actos")
-    for view in ("v_actor_resumen", "v_actor_resumen_anual", "v_actor_actos"):
+    for view in ("v_ranking_gasto_observado", "v_prescripciones_deuda", "v_actor_resumen", "v_actor_resumen_anual", "v_actor_actos"):
         conn.execute(f"drop view {view}")
     conn.execute("alter table actos drop column accion")
     conn.execute("alter table actos drop column motivo")

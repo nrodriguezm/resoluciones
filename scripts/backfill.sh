@@ -173,7 +173,7 @@ local_stages() {  # every stage after the crawl, in order; stops at the first th
   if [ -e "$DATA_DIR/.embed-enabled" ]; then
     stage embed && stage classify || return 1      # classify needs embeddings
   fi
-  stage publish         # the sanitized copy that the HTTP server reads; last, so it has all of the above
+  stage publish --wait  # waits for a publish started by hand. The sanitized copy that the HTTP server reads; last, so it has all of the above
 }
 
 # Crawl a range and run the local stages on it. Every failure has already slept when it returns.
