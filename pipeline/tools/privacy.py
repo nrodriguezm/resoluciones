@@ -509,35 +509,41 @@ def _name_index(names: frozenset, keep: frozenset) -> dict[str, list[tuple]]:
 
 
 @lru_cache(4096)
-def _cut_index(names: frozenset) -> tuple[dict, dict]:
+def _cut_index(names: frozenset, keep: frozenset) -> tuple[dict, dict]:
     """For a passage that starts or ends inside a name: the words after the cut one -> the words it can be, and those before it."""
     tails: dict[tuple, set] = {}
     heads: dict[tuple, set] = {}
-    for name in names:
-        words = tuple(re.findall(r"[A-Z]+", fold(name)))
-        for i in range(len(words)) if len(words) > 1 else ():
+    for words in (form for forms in _name_index(names, keep).values() for form in forms):
+        for i in range(len(words)):
             tails.setdefault(words[i + 1:], set()).add(words[i])
             heads.setdefault(words[:i], set()).add(words[i])
     return tails, heads
 
 
-def _cut_spans(folded: str, words: list[tuple], names: frozenset) -> list[tuple[int, int]]:
-    """The end of a name at the start of the text, and the start of one at its end."""
-    tails, heads = _cut_index(names)
-    plain = [w for w, _, _ in words[:7]], [w for w, _, _ in words[-7:]]
+def _together(folded: str, words: list[tuple]) -> bool:
+    """Nothing but a few separators between each word and the next."""
+    return all(b - a <= 6 and "•" not in folded[a:b] for (_, _, a), (_, b, _) in zip(words, words[1:]))
+
+
+def _cut_spans(text: str, folded: str, words: list[tuple], names: frozenset, keep: frozenset) -> list[tuple[int, int]]:
+    """The end of a name at the start of the text, and the start of one at its end. Alone, a piece of a word needs five letters,
+    and a word its capital."""
+    tails, heads = _cut_index(names, keep)
     spans = []
-    if words and "•" not in folded[:words[0][1]]:
-        for n in range(min(len(plain[0]), 7), 0, -1):
-            first, rest = plain[0][0], tuple(plain[0][1:n])
-            if len(first) + sum(map(len, rest)) > 3 and any(w.endswith(first) for w in tails.get(rest, ())):
-                spans.append((words[0][1], words[n - 1][2]))
-                break
-    if words and "•" not in folded[words[-1][2]:]:
-        for n in range(min(len(plain[1]), 7), 0, -1):
-            last, rest = plain[1][-1], tuple(plain[1][-n:-1])
-            if len(last) + sum(map(len, rest)) > 3 and any(w.startswith(last) for w in heads.get(rest, ())):
-                spans.append((words[-n][1], words[-1][2]))
-                break
+    for edge, index, at_start in ((words[:7], tails, True), (words[-7:], heads, False)):
+        if not edge or "•" in (folded[:edge[0][1]] if at_start else folded[edge[-1][2]:]):
+            continue
+        for n in range(len(edge), 0, -1):
+            part = edge[:n] if at_start else edge[-n:]
+            plain = tuple(w for w, _, _ in part)
+            cut, rest = (plain[0], plain[1:]) if at_start else (plain[-1], plain[:-1])
+            found = [w for w in index.get(rest, ()) if (w.endswith(cut) if at_start else w.startswith(cut))]
+            if not found or sum(map(len, plain)) < 4 or not _together(folded, part):
+                continue
+            if n == 1 and not (text[part[0][1]].isupper() if cut in found or not at_start else len(cut) > 4):
+                continue
+            spans.append((part[0][1], part[-1][2]))
+            break
     return spans
 
 
@@ -554,11 +560,10 @@ def _name_spans(text: str, names: frozenset, keep: frozenset) -> list[tuple[int,
         for n, (word, start, _) in enumerate(words):
             for form in index.get(word, ()):
                 found = words[n:n + len(form)]
-                if tuple(w for w, _, _ in found) == form and all(
-                        b - a <= 6 and "•" not in folded[a:b] for (_, _, a), (_, b, _) in zip(found, found[1:])):
+                if tuple(w for w, _, _ in found) == form and _together(folded, found):
                     spans.append((start, found[-1][2]))
                     break
-        spans += _cut_spans(folded, words, names)
+        spans += _cut_spans(text, folded, words, names, keep)
     for pattern in (_ADDRESSED_RE, _CALLED_RE):
         for m in pattern.finditer(folded):
             start, end = m.span("name")
