@@ -257,9 +257,9 @@ def test_the_ranking_of_observed_spending_splits_a_joint_award(conn):
     conn.execute("update acto_partes set monto = 60, moneda = 'UYU' where resolucion_id = 1 and entity_id = 1")
     conn.commit()
     text = (Path(__file__).parents[1] / "docs/catalog/bot-instructions.md").read_text(encoding="utf-8")
-    query = re.search(r"Companies with most observed spending.*?`(select .*?)`", text, re.S)[1]
+    query = re.search(r"Observed spending, companies or suppliers.*?`(select .*?)`", text, re.S)[1]
     out = ask(query)
-    found = {row[0]: row[out["columns"].index("total")] for row in out["rows"]}
+    found = {row[out["columns"].index("actor_nombre")]: row[out["columns"].index("total")] for row in out["rows"]}
     assert found == {"Hilados Inventados Ficticios SA": 60, "Fulano Ficticio": 240, "Asociación Imaginaria": 300}
 
 
@@ -302,7 +302,7 @@ def test_cited_resolutions_come_with_their_link(conn):
     out = call_tool("get_resolucion", {"numero_or_id": "4102/44"})
     assert out["entities"]["resolucion"][0]["source_url"] == "https://example.invalid/1"
     assert out["hechos"]["resolucion_origen_url"] == out["hechos"]["modifica_a_url"] == "https://example.invalid/1"
-    assert "source_url_proyecto" in core._reading_notes("select numero_proyecto, source_url from v_decretos limit 3", [["1/44", "u"]])[0]
+    assert "cita_proyecto" in core._reading_notes("select numero_proyecto, source_url from v_decretos limit 3", [["1/44", "u"]])[0]
     assert core._reading_notes("select numero_proyecto, source_url, source_url_proyecto from v_decretos", [["1/44", "u", "p"]]) == []
 
 

@@ -592,9 +592,13 @@ class _Builder:
             self.conn.execute(f"select * from main.{_quoted(view)} limit 0")     # fails if it reads a private table
 
 
+LOCK_POLL_SECONDS = 2.0
+WAIT_SECONDS = 1800          # of --wait alone. One publish takes about 4 minutes
+
+
 def build(source: Path, target: Path, key: bytes, embedder=None, cache_path: Path | None = None,
-          processes: int | None = None) -> dict:
-    """Write the sanitized copy of `source` in `target`. Returns metrics."""
+          processes: int | None = None, wait: float = 0) -> dict:
+    """Write the sanitized copy of `source` in `target`. Returns metrics. `wait`: seconds to wait for another publish to end."""
     started = time.monotonic()
     source, target = Path(source), Path(target)
     if source.resolve() == target.resolve():
@@ -603,10 +607,16 @@ def build(source: Path, target: Path, key: bytes, embedder=None, cache_path: Pat
     processes = processes or int(os.getenv("RESO_PUBLISH_PROCESSES", "0")) or min(8, os.cpu_count() or 1)
     cache_path = Path(cache_path or settings.DATA_DIR / ".serve-vectors.db")
     with open(cache_path.with_name(".publish.lock"), "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise PublishError("another `reso publish` is running") from None
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not time.monotonic() < until:
+                    raise PublishError("another `reso publish` is running") from None
+                time.sleep(min(LOCK_POLL_SECONDS, max(0.0, until - time.monotonic())))
+        started = time.monotonic()                 # the wait is not part of the work
         tmp = target.with_name(target.name + ".tmp")
         tmp.unlink(missing_ok=True)
         os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
@@ -660,7 +670,7 @@ def _cmd_publish(args) -> int:
     conn = db.connect()
     try:
         with db.pipeline_run(conn, "publish") as metrics:
-            metrics.update(build(settings.DB_PATH, target, load_key()))
+            metrics.update(build(settings.DB_PATH, target, load_key(), wait=args.wait))
     except PublishError as exc:
         print(f"publish: {exc}", file=sys.stderr)
         return 1
@@ -679,4 +689,6 @@ def register(subparsers) -> None:
     p = subparsers.add_parser(
         "publish", help="build the sanitized copy (no C.I. numbers) that `reso mcp --http` reads")
     p.add_argument("-o", "--output", default=None, help="default: $RESO_SERVE_DB_PATH or DATA_DIR/serve/resoluciones.db")
+    p.add_argument("--wait", type=float, nargs="?", const=WAIT_SECONDS, default=0, metavar="SECONDS",
+                   help=f"if another publish is running, wait for it to end, then publish ({WAIT_SECONDS} s at most without a number)")
     p.set_defaults(func=_cmd_publish)

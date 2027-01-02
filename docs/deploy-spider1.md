@@ -121,13 +121,17 @@ cd ~/resoluciones && git pull
 mkdir -p ~/resoluciones-data/serve          # or Docker creates it as root and publish cannot write
 docker compose -f deploy/spider1/docker-compose.yml build
 docker compose -f deploy/spider1/docker-compose.yml up -d reso-loop
-docker exec resoluciones-loop uv run reso publish       # wait for its summary line
+docker exec resoluciones-loop uv run reso publish --wait   # waits if the loop is publishing; then wait for its summary line
 docker compose -f deploy/spider1/docker-compose.yml up -d reso-mcp
 docker logs --tail 5 resoluciones-mcp       # "serving 10 tools ... bearer token, sanitized copy"
 ```
 
 `reso aliases` reads the acts that the last `reso facts` wrote (the single RUT of an act), so after a new version of the
 facts run `reso aliases` again after `reso facts`; otherwise its effect on the actors shows up only in the next cycle.
+
+A change of the views (`pipeline/sql/facts.sql`) needs `reso facts` and then `reso publish --wait` in the loop container. Two publishes never
+run at once: `--wait [SECONDS]` (1800 by default) waits for the other to end, and the loop uses it too. The best moment is just after the
+"publish ..." line of `logs/backfill.log`, when the next range starts to crawl.
 
 Later updates need nothing special, except when `SANITIZER_VERSION` changes: run `reso publish` with the new
 image before starting the new `reso-mcp`, which refuses the old copy. To go back, check out the previous commit,

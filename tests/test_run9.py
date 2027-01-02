@@ -87,8 +87,8 @@ def test_both_parts_of_a_price_and_a_number_before_its_unit(conn):
     _insert(conn, [("4100/44", "2044-02-01", "2044-9999-98-000001", EXCEPCION, "RESUELVE: " + resuelve)])
     job.run_facts(conn)
     cursor = conn.execute("select * from v_excepciones_urbanisticas")
-    assert [c[0] for c in cursor.description][-6:-4] == ["precio_compensatorio_2_ui", "a_pagar_pct_2"]
-    assert tuple(cursor.fetchone())[-6:-4] == (1000000, 15)
+    assert [c[0] for c in cursor.description][-13:-11] == ["precio_compensatorio_2_ui", "a_pagar_pct_2"]
+    assert tuple(cursor.fetchone())[-13:-11] == (1000000, 15)
 
 
 # ------------------------------------------------------------------ a company whose awards do not print its RUT
@@ -106,7 +106,7 @@ def test_awards_without_a_rut_are_found_by_the_rut_of_the_actor(conn):
     assert conn.execute("select count(beneficiario_rut) from v_actos").fetchone()[0] == 1              # what the acts print
     for column in ("actor_rut", "rut"):
         assert conn.execute(f"select count(*), sum(monto) from v_adjudicaciones where {column} = ?", (number,)).fetchone()[:] == (2, 3000)
-    assert [row[1] for row in conn.execute("pragma table_info(v_adjudicaciones)")][-5:-2] == ["actor_rut", "modifica_a", "n_adjudicatarios"]
+    assert [row[1] for row in conn.execute("pragma table_info(v_adjudicaciones)")][-6:-3] == ["actor_rut", "modifica_a", "n_adjudicatarios"]
 
 
 # ------------------------------------------------------------------ what the sanitized copy tells about persons

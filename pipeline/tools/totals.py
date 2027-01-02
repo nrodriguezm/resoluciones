@@ -23,7 +23,8 @@ _AGGREGATE_RE = re.compile(r"\b(?:count|sum|total|avg|min|max)\s*\(", re.I)
 _NO_FIGURE_RE = re.compile(r"\bover\b|\b(?:group_concat|string_agg|json_group_array|json_group_object)\s*\(", re.I)
 _MONEY_RE = re.compile(r"\b(?:monto|monto_estimado|total|total_sanciones_aplicadas)\b(?!\s*\()", re.I)
 # columns of the views that are already a count of distinct things, or a rank: their sum means nothing
-_NOT_ADDED_RE = re.compile(r"\b(?:n_matriculas|n_resoluciones|n_padrones|n_multas_categoria|puesto|dias_en_junta)\b", re.I)
+_NOT_ADDED_RE = re.compile(r"\b(?:n_matriculas|n_resoluciones|n_padrones|n_multas_categoria|puesto|dias_en_junta|orden_reciente"
+                          r"|puesto_proveedor|n_en_clase|n_proveedores|actos_en_total)\b", re.I)
 _DISTINCT_RE = re.compile(r"count\s*\(\s*distinct\b", re.I)
 _DATE_RE = re.compile(r"\d{4}(?:-\d\d){0,2}")
 # an unclosed one goes to the end: looking for its end again from every place would take quadratic time
@@ -234,6 +235,9 @@ def of_result(conn, sql: str, params, columns: list[str], rows: list[list], seco
         end = time.monotonic() + min(remaining, ASK_SUBTOTALS_MAX_SECONDS)
         notes += _subtotals(out, lambda by: _ask(conn, sql, parts, params, items, figures, by, seconds, end - time.monotonic()),
                             columns, rows, keys, figures)
+    if moneda is None and (rest := _rest(columns, rows, keys, figures)):
+        out["resto_de_la_lista"] = rest
+        notes.append(REST_NOTE)
     overlap = [columns[i] for i, f in figures.items()
                if f[0] == "ask" and _DISTINCT_RE.match(f[3]) and moneda is None
                and sum(row[i] or 0 for row in rows) != totals[0][columns[i]]]
@@ -243,6 +247,35 @@ def of_result(conn, sql: str, params, columns: list[str], rows: list[list], seco
     if notes:
         out["note"] = ". ".join(notes)
     return out
+
+
+REST_MIN_ROWS = 6
+REST_FROM, REST_TO = 3, 12
+REST_NOTE = ("resto_de_la_lista: for an answer that names the first k rows, in this order, and sums up the others, what those others add up to "
+             "is under k. Copy it, do not subtract")
+
+
+def _rest(columns, rows, keys, figures) -> dict:
+    """{k: what is left after the first k rows} of a list in descending order. With two keys, one list per value of the short one."""
+    figure = next((i for i, f in figures.items() if f[0] == "add" and re.match(r"(?:count|sum)\b", f[3], re.I)), None)
+    if figure is None or len(keys) > 2:
+        return {}
+
+    def of(lines: list) -> dict:
+        values = [row[figure] for row in lines]
+        if len(values) < REST_MIN_ROWS or not all(isinstance(v, (int, float)) for v in values) or values != sorted(values, reverse=True) or values[0] == values[-1]:
+            return {}
+        return {str(k): _combine("add", figures[figure][1], values[k:]) for k in range(REST_FROM, min(REST_TO, len(values) - 1) + 1)}
+
+    if len(keys) == 1:
+        found = of(rows)
+        return {"figura": columns[figure], **found} if found else {}
+    short = min(keys, key=lambda key: len({row[key] for row in rows}))
+    parts = {}
+    for value in list(dict.fromkeys(row[short] for row in rows))[:6]:
+        if found := of([row for row in rows if row[short] == value]):
+            parts[f"{columns[short]} = {_label(value)}"] = found
+    return {"figura": columns[figure], **parts} if parts else {}
 
 
 def _subtotals(out: dict, ask, columns, rows, keys, figures) -> list[str]:

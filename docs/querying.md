@@ -389,7 +389,24 @@ older rule version.
 - `anio` is an integer in every view (a cast of the year of `fecha`), so `anio = 2026` and
   `anio = '2026'` both match.
 
-Views: `v_actos`, `v_gasto_observado_motivos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`, `v_expropiaciones_padrones`,
+- `cita` is the last column of every view with a `numero` and a link: `Res. 1234/26 del 05/03/2026 (https://...)`, to be copied as it
+  is. `cita_proyecto` is that of `numero_proyecto`; in `v_actor_resumen*` and in the rankings it is the largest act's. The rows of the
+  tools have `cita` too, and `sql_query` returns `citas` (number -> citation, the first 20) for resolution numbers selected without it. A
+  number that two resolutions share has none, unless the row also has the link.
+- `v_ranking_gasto_observado` is the one ranking of who the observed expenses were for. `criterio = 'monto'` ranks by total within a
+  `moneda`, `criterio = 'actos'` by number of acts. `puesto_proveedor` is the place among companies and organizations together (of
+  `n_proveedores`), `puesto` the place inside `actor_clase` (of `n_en_clase`). Joint expenses are split by company (`n_conjuntas`;
+  `n_conjuntas_sin_reparto` = the act states no parts, so the first company has it whole). Natural persons and sole proprietors are one
+  line each, without name, RUT, place or citation; `(sin identificar)` has the acts whose party is not linked.
+- `v_prescripciones_deuda`: prescribed debts by kind, read in the summary. They overlap; `actos_en_total` is the total.
+- `v_expropiaciones_destinos`: the designated parcels by purpose, `padrones` with all of them.
+- `v_decretos.orden_reciente` (1 = the newest of its `etapa_alcanzada`), `v_excepciones_urbanisticas.exoneracion_motivo` (the grounds the
+  act cites for waiving the price), `aparta_retiro`, `aparta_fos`, `aparta_estacionamiento`, `sin_detalle` (1 or 0, to add), and
+  `monto_ur` in `v_actos` and `v_actor_actos` (`monto` when `moneda = 'UR'`).
+- `resto_de_la_lista` in the result of a grouped `sql_query`, next to the totals: what is left after the first k rows of a list in
+  descending order, for "and N more". `por_frase` in `count_resoluciones` (`match='raw'`): the count of each alternative of `a OR b`.
+
+Views: `v_actos`, `v_gasto_observado_motivos`, `v_ranking_gasto_observado`, `v_prescripciones_deuda`, `v_expropiaciones_destinos`, `v_casos`, `v_decretos`, `v_excepciones_urbanisticas`, `v_excepciones_altura`, `v_expropiaciones`, `v_expropiaciones_padrones`,
 `v_exoneraciones`, `v_exoneraciones_no_tributarias`, `v_adjudicaciones`, `v_recursos`, `v_peticiones`,
 `v_multas` (administrative fines),
 `v_acceso_informacion`, and for traffic fines `v_multas_por_matricula`, `v_multas_ranking_anual`,

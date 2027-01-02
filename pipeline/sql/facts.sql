@@ -213,6 +213,8 @@ create table if not exists acto_reparto (
 --  * actor_clase (last columns, next to actor_tipo) = actor_tipo with the sole proprietors apart: empresa | unipersonal (a natural
 --    person trading under their own name, which actor_tipo counts as 'empresa') | organizacion | organismo_publico | persona_fisica.
 --  * actor_sigla = short name of a company or body, one that the resolutions themselves use. Null when none is known.
+--  * cita (last columns of every view with a numero and a link) = 'Res. 1234/26 del 05/03/2026 (https://...)', ready to copy: number, date
+--    and link of the same resolution. cita_proyecto is that of numero_proyecto. In a view that adds acts, cita is its largest act.
 --  * anio is an INTEGER (cast of the year of fecha): anio = 2026 and anio = '2026' both match.
 
 create view if not exists v_actos as
@@ -233,7 +235,9 @@ select a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer
        case when a.tipo_acto = 'permiso_transporte'
             then coalesce(a.accion in ('transferencia', 'formalizacion') and a.efecto in ('otorga', 'reemplaza'), 0) end as cuenta_como_transferencia,
        a.conjunta,      -- 1 = one expense of several companies: counted here once, and split in v_actor_actos when the act states the parts
-       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla
+       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla,
+       case when a.moneda = 'UR' then a.monto end as monto_ur,      -- monto under the name of v_multas
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from actos a
 join resoluciones r on r.id = a.resolucion_id
 left join organos o on o.codigo = a.organo_emisor
@@ -260,7 +264,8 @@ select m.motivo, a.resolucion_id, r.numero, r.fecha, cast(substr(r.fecha, 1, 4) 
        -- when the act states the part of each (amounts: v_actor_actos.monto), else read resumen
        a.conjunta, (select group_concat(nombre, ' + ') from (select distinct pa.nombre_ranking as nombre from acto_partes pp join actor_entities pe on pe.entity_id = pp.entity_id
                 join actores pa on pa.actor_id = pe.actor_id where pp.resolucion_id = a.resolucion_id and pp.monto is not null order by pp.monto desc)) as partes,
-       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla
+       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from acto_motivos m
 join actos a on a.resolucion_id = m.resolucion_id
 join resoluciones r on r.id = a.resolucion_id
@@ -313,7 +318,8 @@ select caso_clave,
        max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then resolucion_id end) as resolucion_id_proyecto,
        max(case when etapa = 'promulgacion' and rn_etapa = 1 then resolucion_id end) as resolucion_id_promulgacion,
        max(case when rn_first = 1 then resumen end) as resumen,
-       max(case when rn_last = 1 then numero end) as numero, max(fecha) as fecha      -- numero_ultimo and fecha_fin, by their common name
+       max(case when rn_last = 1 then numero end) as numero, max(fecha) as fecha,     -- numero_ultimo and fecha_fin, by their common name
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita
 from x
 group by caso_clave;
 
@@ -327,7 +333,12 @@ select c.caso_clave, c.tipo_acto, c.etapa_alcanzada, c.decreto_numero,
        c.resolucion_id_proyecto, c.resolucion_id_promulgacion,
        coalesce(pm.source_url, pr.source_url) as source_url,     -- of the promulgation, else of the project
        pr.source_url as source_url_proyecto,
-       coalesce(c.numero_promulgacion, c.numero_proyecto) as numero, coalesce(pm.fecha, pr.fecha) as fecha      -- those of source_url
+       coalesce(c.numero_promulgacion, c.numero_proyecto) as numero, coalesce(pm.fecha, pr.fecha) as fecha,     -- those of source_url
+       coalesce('Res. ' || pm.numero || ' del ' || strftime('%d/%m/%Y', pm.fecha) || ' (' || pm.source_url || ')', 'Res. ' || pr.numero || ' del ' || strftime('%d/%m/%Y', pr.fecha) || ' (' || pr.source_url || ')') as cita,
+       'Res. ' || pr.numero || ' del ' || strftime('%d/%m/%Y', pr.fecha) || ' (' || pr.source_url || ')' as cita_proyecto,
+       -- 1 = the newest of its etapa_alcanzada: "the latest" are the rows with orden_reciente <= N, all of them
+       row_number() over (partition by c.etapa_alcanzada order by coalesce(pm.fecha, pr.fecha) desc,
+                          cast(coalesce(c.numero_promulgacion, c.numero_proyecto) as integer) desc) as orden_reciente
 from v_casos c
 left join resoluciones pr on pr.id = c.resolucion_id_proyecto
 left join resoluciones pm on pm.id = c.resolucion_id_promulgacion
@@ -393,7 +404,9 @@ select caso_clave,
        -- how many parcels `padrones` lists
        coalesce(max(case when rn_acto = 1 then n_padrones end),
                 max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 then n_padrones end)) as n_padrones,
-       max(case when rn_last = 1 then numero end) as numero, max(fecha) as fecha, min(fecha) as fecha_inicio, max(fecha) as fecha_fin
+       max(case when rn_last = 1 then numero end) as numero, max(fecha) as fecha, min(fecha) as fecha_inicio, max(fecha) as fecha_fin,
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita,
+       max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita_proyecto
 from x
 group by caso_clave;
 
@@ -405,14 +418,35 @@ with recursive p(caso_clave, padron, resto) as (
   union all
   select caso_clave, substr(resto, 1, instr(resto, ',') - 1), substr(resto, instr(resto, ',') + 1) from p where resto <> ''
 )
-select p.padron, v.tramite, v.etapa_alcanzada, v.destino, v.numero, v.fecha, v.anio, v.source_url, v.caso_clave
+select p.padron, v.tramite, v.etapa_alcanzada, v.destino, v.numero, v.fecha, v.anio, v.source_url, v.caso_clave, v.cita
 from p join v_expropiaciones v on v.caso_clave = p.caso_clave where p.padron <> '';
+
+-- What the designated parcels are for, one row per purpose, the one with most parcels first (puesto). padrones lists them ALL: an
+-- answer about the parcels copies it. The works of sanitation and the wordings of urban renewal are one purpose each. A parcel
+-- designated twice for one purpose counts once. cita = the latest case of that purpose.
+create view if not exists v_expropiaciones_destinos as
+with x as (
+  select case when destino like 'obras:%saneamiento%' then 'obras de saneamiento y drenaje pluvial'
+              when destino like 'renovaci%' then 'renovación y rehabilitación urbana'
+              else coalesce(destino, '(no indica)') end as destino,
+         padron, caso_clave, numero, etapa_alcanzada, fecha || cita as fecha_cita
+  from v_expropiaciones_padrones where tramite = 'designacion'
+)
+select row_number() over (order by count(distinct padron) desc, destino) as puesto, destino, count(distinct padron) as n_padrones,
+       group_concat(distinct padron) as padrones, count(distinct caso_clave) as n_casos,
+       count(distinct case when etapa_alcanzada = 'proyecto_decreto' then caso_clave end) as n_casos_en_junta,
+       group_concat(distinct numero) as numeros, substr(max(fecha_cita), 11) as cita
+from x group by destino;
 
 -- Building-parameter departures, one row per case (proyecto + promulgación count once).
 create view if not exists v_excepciones_urbanisticas as
 with d as (
   select a.caso_clave, a.resolucion_id, a.etapa, a.resultado, a.subtipo, a.decreto_numero,
          r.numero, r.fecha, r.resumen, r.source_url,
+         -- what the act that waives a price cites. Only those few texts are read
+         case when u.exoneracion_pct > 0 then r.texto like '%inter_s social%' or r.texto like '%18.795%' end as ex_social,
+         case when u.exoneracion_pct > 0 then r.texto like '%M_s Cerca%' or r.texto like '%37.912%' end as ex_cerca,
+         case when u.exoneracion_pct > 0 then r.texto like '%223.40.7%' end as ex_patrimonio,
          u.tipo_modificacion, u.altura_reglamentaria_m, u.altura_propuesta_m, u.niveles,
          u.supera_altura, u.padrones, u.precio_compensatorio, u.exoneracion_pct, u.notes, u.regimen_altura,
          u.a_pagar_pct, u.a_pagar_ui, u.precio_compensatorio_2, u.a_pagar_pct_2, u.cooperativa,
@@ -470,7 +504,18 @@ select caso_clave,
        max(case when rn_last = 1 then numero end) as numero_ultimo,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
-       max(notes) as notes,                      -- other departures seen (acto_urbanismo.notes): estacionamiento, retiro, FOS ...
+       -- other departures seen in any act of the case (acto_urbanismo.notes, its codes in their order)
+       nullif(substr(case when max(notes like '%estacionamiento%') = 1 then ', estacionamiento' else '' end
+            || case when max(notes like '%retiro%') = 1 then ', retiro' else '' end
+            || case when max(notes like '%FOS%') = 1 then ', FOS' else '' end
+            || case when max(notes like '%FIS%') = 1 then ', FIS' else '' end
+            || case when max(notes like '%acordamiento%') = 1 then ', acordamiento' else '' end
+            || case when max(notes like '%galibo%') = 1 then ', galibo' else '' end
+            || case when max(notes like '%mayor_aprovechamiento%') = 1 then ', mayor_aprovechamiento' else '' end
+            || case when max(notes like '%tolerancia%') = 1 then ', tolerancia' else '' end
+            || case when max(notes like '%precario_revocable%') = 1 then ', precario_revocable' else '' end
+            || case when max(notes like '%regimen_especifico%') = 1 then ', regimen_especifico' else '' end
+            || case when max(notes like '%decreto_37912%') = 1 then ', decreto_37912' else '' end, 3), '') as notes,
        -- link of numero_proyecto (the resolution that states the heights and the price), to cite next to source_url
        max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then source_url end) as source_url_proyecto,
        -- precio_compensatorio_ui is an appraisal. What is paid: a percentage of it (and of a second concept when the act
@@ -484,7 +529,18 @@ select caso_clave,
        -- the tipo of the actor | 'persona_fisica' (never named) | null (the act names nobody)
        coalesce(max(cooperativa), max(organizacion)) as beneficiario,
        case when max(cooperativa) is not null then 'cooperativa'
-            else coalesce(max(case when organizacion is not null then parte_tipo end), max(parte_tipo)) end as beneficiario_tipo
+            else coalesce(max(case when organizacion is not null then parte_tipo end), max(parte_tipo)) end as beneficiario_tipo,
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita,
+       max(case when etapa = 'proyecto_decreto' and rn_etapa = 1 and (f_prom is null or fecha <= f_prom) then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita_proyecto,
+       -- the departures of `notes`, 1 or 0, to add: a case can have several. sin_detalle = 1: the act states none
+       max(coalesce(notes like '%retiro%', 0)) as aparta_retiro, max(coalesce(notes like '%FOS%', 0)) as aparta_fos,
+       max(coalesce(notes like '%estacionamiento%', 0)) as aparta_estacionamiento, max(notes) is null as sin_detalle,
+       -- exoneracion_pct > 0: every ground that the act cites, joined with ', ' : cooperativa | vivienda_interes_social (Ley 18.795) |
+       -- montevideo_mas_cerca (Decreto 37.912) | patrimonio (D.223.40.7) | otro
+       case when max(exoneracion_pct) > 0 then coalesce(nullif(substr(
+            case when max(cooperativa) is not null then ', cooperativa' else '' end || case when max(ex_social) = 1 then ', vivienda_interes_social' else '' end
+            || case when max(ex_cerca) = 1 then ', montevideo_mas_cerca' else '' end || case when max(ex_patrimonio) = 1 then ', patrimonio' else '' end, 3), ''), 'otro')
+            end as exoneracion_motivo
 from x
 group by caso_clave;
 
@@ -543,7 +599,8 @@ select caso_clave,
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
        max(persona_fisica) as posible_persona_fisica, max(actor_rut) as actor_rut,
-       max(case when rn_last = 1 then numero end) as numero
+       max(case when rn_last = 1 then numero end) as numero,
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita
 from x
 group by caso_clave;
 
@@ -589,7 +646,8 @@ select caso_clave,
        max(case when rn_last = 1 then source_url end) as source_url,
        max(persona_fisica) as posible_persona_fisica, max(actor_rut) as actor_rut,
        max(case when rn_last = 1 then numero end) as numero,
-       max(case when rn_last = 1 then subtipo end) as tributo      -- concepto, under the name of v_exoneraciones
+       max(case when rn_last = 1 then subtipo end) as tributo,     -- concepto, under the name of v_exoneraciones
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita
 from x
 group by caso_clave;
 
@@ -607,7 +665,8 @@ select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.orga
        case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut,
        (select m.numero from resoluciones m where m.id = a.modifica_id) as modifica_a,
        (select nullif(count(p.monto), 0) from acto_partes p where p.resolucion_id = a.resolucion_id) as n_adjudicatarios,
-       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla
+       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
@@ -634,7 +693,8 @@ select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.subt
             when a.resultado = 'parcial' then 'acogido_parcial'
             else 'otro' end as decision,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
-       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'recurso' and (a.subtipo is null or a.subtipo not in ('peticion', 'efecto_suspensivo'))
@@ -654,7 +714,8 @@ select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.subt
             when a.resultado = 'parcial' then 'acogido_parcial'
             else 'otro' end as decision,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
-       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica
+       case when be.tipo = 'persona' then 1 else coalesce(be.posible_persona_fisica, 0) end as posible_persona_fisica,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 where a.tipo_acto = 'recurso' and a.subtipo = 'peticion' and a.duplicado_de is null;
@@ -672,7 +733,8 @@ select r.numero, r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, a.orga
        ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo, ac.nombre_ranking as actor_ranking,
        case when ac.posible_persona_fisica = 0 then ac.rut end as actor_rut,
        a.n_multas, a.reaplica, 'sanciones' as grupo,     -- as in v_actor_actos
-       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase
+       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from actos a join resoluciones r on r.id = a.resolucion_id
 left join entities be on be.id = a.beneficiario_entity_id
 left join acto_partes ap on ap.resolucion_id = a.resolucion_id and ap.principal = 1
@@ -696,7 +758,8 @@ select caso_clave, cast(substr(max(fecha), 1, 4) as integer) as anio, max(fecha)
        max(case when rn_last = 1 then resolucion_id end) as resolucion_id_ultimo,
        max(case when rn_last = 1 then source_url end) as source_url,
        max(case when rn_last = 1 then expediente end) as expediente,
-       max(case when rn_last = 1 then numero end) as numero, max(case when rn_last = 1 then resumen end) as resumen
+       max(case when rn_last = 1 then numero end) as numero, max(case when rn_last = 1 then resumen end) as resumen,
+       max(case when rn_last = 1 then 'Res. ' || numero || ' del ' || strftime('%d/%m/%Y', fecha) || ' (' || source_url || ')' end) as cita
 from x
 group by caso_clave;
 
@@ -734,7 +797,10 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo,
        case when ac.posible_persona_fisica = 0 then ac.rut_fuente end as actor_rut_fuente,
        ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion,
        (select m.numero from resoluciones m where m.id = a.modifica_id) as modifica_a, a.motivo, a.n_multas,
-       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla
+       case when ac.posible_persona_fisica = 1 and ac.tipo <> 'persona_fisica' then 'unipersonal' else ac.tipo end as actor_clase, ac.sigla as actor_sigla,
+       case when coalesce(ap.moneda, a.moneda) = 'UR' then coalesce(ap.monto, a.monto) end as monto_ur,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita, a.conjunta,
+       ap.monto is not null as monto_de_parte      -- 1 = monto is the part of this company, 0 = the amount of the whole act
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
 join actores ac on ac.actor_id = ae.actor_id
@@ -757,7 +823,8 @@ select ac.actor_id, ac.nombre as actor_nombre, ac.tipo as actor_tipo,
        r.fecha, cast(substr(r.fecha, 1, 4) as integer) as anio, r.numero, r.resumen, a.caso_clave, ap.fuente,
        a.resolucion_id, r.source_url, r.tema_norm, r.departamento_norm,
        case when ac.posible_persona_fisica = 0 then ac.rut_fuente end as actor_rut_fuente,
-       ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion
+       ac.rut_estado as actor_rut_estado, ac.rut_nombre as actor_rut_nombre, a.licitacion,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from acto_partes ap
 join actor_entities ae on ae.entity_id = ap.entity_id
 join actores ac on ac.actor_id = ae.actor_id
@@ -786,7 +853,9 @@ select actor_id, actor_nombre, actor_tipo, case when posible_persona_fisica = 0 
        case when posible_persona_fisica = 0 then actor_rut_fuente end as actor_rut_fuente, actor_rut_estado, actor_rut_nombre,
        sum(case when grupo = 'sanciones' then resultado = 'sanciona' end) as n_sanciones_aplicadas,
        round(sum(case when grupo = 'sanciones' and resultado = 'sanciona' then monto end), 2) as total_sanciones_aplicadas,
-       actor_clase, actor_sigla
+       actor_clase, actor_sigla,
+       -- the largest act of the row and its link. Not for a natural person
+       max(monto) as mayor, case when posible_persona_fisica = 0 then substr(max(printf('%020.2f', coalesce(monto, 0)) || cita), 21) end as cita
 from v_actor_actos
 where modifica_a is null
 group by actor_id, grupo, rol, moneda;
@@ -800,10 +869,79 @@ select actor_id, actor_nombre, actor_tipo, case when posible_persona_fisica = 0 
        case when posible_persona_fisica = 0 then actor_rut_fuente end as actor_rut_fuente, actor_rut_estado, actor_rut_nombre,
        sum(case when grupo = 'sanciones' then resultado = 'sanciona' end) as n_sanciones_aplicadas,
        round(sum(case when grupo = 'sanciones' and resultado = 'sanciona' then monto end), 2) as total_sanciones_aplicadas,
-       actor_clase, actor_sigla
+       actor_clase, actor_sigla,
+       -- the largest act of the row and its link. Not for a natural person
+       max(monto) as mayor, case when posible_persona_fisica = 0 then substr(max(printf('%020.2f', coalesce(monto, 0)) || cita), 21) end as cita
 from v_actor_actos
 where modifica_a is null
 group by actor_id, anio, grupo, rol, moneda;
+
+-- Who the observed expenses were for, ranked. The one source of every such ranking (case 11, 11b): an expense of several companies is
+-- split by company (n_conjuntas of the acts are of those: n_conjuntas_sin_reparto have the whole amount on the first company, because
+-- the act states no parts), an act that amends another is out, and nobody is left out without a row that says so.
+-- criterio = 'monto': one ranking per moneda, by total. criterio = 'actos': every act, with any currency or none, by n_actos. Filter one.
+-- puesto = place inside actor_clase, of n_en_clase. puesto_proveedor = place among companies and organizations together (n_proveedores),
+-- null for the others. Natural persons are never named: one line for persona_fisica and one for unipersonal, without place, with how
+-- many they are (actores). '(sin identificar)': acts whose party is not linked. cita = the largest act (the latest when criterio =
+-- 'actos'), citas = the three first.
+create view if not exists v_ranking_gasto_observado as
+with a as (
+  select actor_id as uno, case when posible_persona_fisica = 0 then actor_id end as actor_id, actor_clase,
+         case when posible_persona_fisica = 0 then actor_nombre when actor_clase = 'unipersonal' then '(unipersonales)' else '(personas físicas)' end as actor_nombre,
+         case when posible_persona_fisica = 0 then actor_sigla end as actor_sigla, actor_rut, monto, moneda, fecha, cita, conjunta,
+         conjunta = 1 and not monto_de_parte as sin_reparto
+  from v_actor_actos where tipo_acto = 'reiteracion_gasto' and modifica_a is null
+  union all
+  select null, null, 'sin_identificar', '(sin identificar)', null, null, monto, moneda, fecha, null, conjunta, conjunta = 1
+  from v_actos v where tipo_acto = 'reiteracion_gasto' and modifica_a is null
+    and not exists (select 1 from acto_partes p join actor_entities e on e.entity_id = p.entity_id where p.resolucion_id = v.resolucion_id)
+), c as (
+  select 'monto' as criterio, moneda as cual, a.* from a where monto is not null
+  union all
+  select 'actos', null, a.* from a
+), n as (
+  select c.*, row_number() over (partition by criterio, cual, actor_clase, actor_nombre, actor_id
+                                 order by case when criterio = 'monto' then monto end desc, fecha desc, cita) as rn
+  from c
+), g as (
+  select criterio, cual as moneda, actor_clase, actor_id, actor_nombre, max(actor_sigla) as actor_sigla, max(actor_rut) as actor_rut,
+         nullif(count(distinct uno), 0) as actores, count(*) as n_actos, sum(coalesce(conjunta, 0)) as n_conjuntas, sum(coalesce(sin_reparto, 0)) as n_conjuntas_sin_reparto,
+         case when criterio = 'monto' then round(sum(monto), 2) end as total, case when criterio = 'monto' then max(monto) end as mayor,
+         case when actor_id is not null then max(case when rn = 1 then cita end) end as cita,
+         case when actor_id is not null then max(case when rn = 1 then cita end) || coalesce(' | ' || max(case when rn = 2 then cita end), '')
+              || coalesce(' | ' || max(case when rn = 3 then cita end), '') end as citas
+  from n group by criterio, cual, actor_clase, actor_nombre, actor_id
+)
+select criterio, moneda,
+       case when actor_id is not null and actor_clase in ('empresa', 'organizacion') then
+            row_number() over (partition by criterio, moneda, actor_id is not null and actor_clase in ('empresa', 'organizacion')
+                               order by coalesce(total, n_actos) desc, actor_nombre) end as puesto_proveedor,
+       sum(actor_id is not null and actor_clase in ('empresa', 'organizacion')) over (partition by criterio, moneda) as n_proveedores,
+       case when actor_id is not null then row_number() over (partition by criterio, moneda, actor_clase order by coalesce(total, n_actos) desc, actor_nombre) end as puesto,
+       case when actor_id is not null then count(*) over (partition by criterio, moneda, actor_clase) end as n_en_clase,
+       actor_clase, actor_nombre, actor_sigla, actor_rut, actores, n_actos, n_conjuntas, n_conjuntas_sin_reparto, total, mayor, cita, citas, actor_id
+from g;
+
+-- Debts declared prescribed, or not (tipo_acto = 'prescripcion'), by kind of debt as the summary names it, the one with most acts first
+-- (puesto). An act can be about several, so the rows add up to more than the acts (actos_en_total, the same in every row).
+create view if not exists v_prescripciones_deuda as
+with p as (
+  select resolucion_id, resumen, resultado, fecha || cita as fecha_cita from v_actos where tipo_acto = 'prescripcion'
+), d as (
+  select 'patente_rodados' as deuda, * from p where resumen like '%patente%' or resumen like '%rodados%'
+  union all select 'multas', * from p where resumen like '%multa%'
+  union all select 'tarifa_saneamiento', * from p where resumen like '%saneamiento%'
+  union all select 'contribucion_inmobiliaria', * from p where resumen like '%inmobiliaria%'
+  union all select 'tasa_general', * from p where resumen like '%tasa general%'
+  union all select 'tasa_mercantil', * from p where resumen like '%mercantil%'
+  union all select 'tributos_domiciliarios', * from p where resumen like '%domiciliario%'
+  union all select 'otra_o_no_indicada', * from p where not coalesce(resumen like '%patente%' or resumen like '%rodados%' or resumen like '%multa%'
+            or resumen like '%saneamiento%' or resumen like '%inmobiliaria%' or resumen like '%tasa general%' or resumen like '%mercantil%'
+            or resumen like '%domiciliario%', 0)
+)
+select row_number() over (order by count(*) desc, deuda) as puesto, deuda, count(*) as n_actos, sum(resultado = 'autoriza') as n_declaradas,
+       sum(resultado = 'no_hace_lugar') as n_rechazadas, (select count(*) from p) as actos_en_total, substr(max(fecha_cita), 11) as cita
+from d group by deuda;
 
 -- Traffic fines. IMPORTANT: the documents carry NO date, time or place of the offence. The only date
 -- is the approval date of the resolution that made the fine firm, so every date column here is
@@ -818,7 +956,8 @@ select m.matricula, r.numero, r.fecha as fecha_resolucion, m.articulo, m.descrip
        r.fecha,                                  -- the same as fecha_resolucion, under the name of the other views
        -- cinturon_casco joins several offences: casco | cinturon | menores (child seat) | reflectivos | otros. Null in other categories
        case when m.categoria = 'cinturon_casco' then case when m.descripcion like '%casco%' then 'casco' when m.descripcion like '%reflect%' then 'reflectivos'
-            when m.descripcion like '%cintur%' then 'cinturon' when m.descripcion like '%menor%' or m.descripcion like '%ret. inf%' then 'menores' else 'otros' end end as subcategoria
+            when m.descripcion like '%cintur%' then 'cinturon' when m.descripcion like '%menor%' or m.descripcion like '%ret. inf%' then 'menores' else 'otros' end end as subcategoria,
+       'Res. ' || r.numero || ' del ' || strftime('%d/%m/%Y', r.fecha) || ' (' || r.source_url || ')' as cita
 from multas_transito m join resoluciones r on r.id = m.resolucion_id
 where (not exists (select 1 from actos where duplicado_de is not null and tipo_acto = 'multas_transito_lote')
        or m.resolucion_id not in (select resolucion_id from actos where duplicado_de is not null and tipo_acto = 'multas_transito_lote'));
@@ -831,7 +970,8 @@ select cast(substr(r.fecha, 1, 4) as integer) as anio_resolucion, m.categoria,
        round(sum(m.monto_ur), 2) as total_ur,
        sum(case when m.monto_ur is null then 1 else 0 end) as n_sin_monto,
        rank() over (partition by substr(r.fecha, 1, 4) order by count(*) desc) as puesto,
-       sum(case when m.categoria = 'exceso_velocidad' and m.banda_velocidad is null then 1 else 0 end) as n_velocidad_sin_banda
+       sum(case when m.categoria = 'exceso_velocidad' and m.banda_velocidad is null then 1 else 0 end) as n_velocidad_sin_banda,
+       max(m.regimen) as regimen      -- each category is of one
 from multas_transito m join resoluciones r on r.id = m.resolucion_id
 where (not exists (select 1 from actos where duplicado_de is not null and tipo_acto = 'multas_transito_lote')
        or m.resolucion_id not in (select resolucion_id from actos where duplicado_de is not null and tipo_acto = 'multas_transito_lote'))
@@ -844,7 +984,8 @@ select substr(r.fecha, 1, 7) as mes_resolucion, m.categoria,
        round(sum(m.monto_ur), 2) as total_ur,
        sum(case when m.monto_ur is null then 1 else 0 end) as n_sin_monto,
        rank() over (partition by substr(r.fecha, 1, 7) order by count(*) desc) as puesto,
-       sum(case when m.categoria = 'exceso_velocidad' and m.banda_velocidad is null then 1 else 0 end) as n_velocidad_sin_banda
+       sum(case when m.categoria = 'exceso_velocidad' and m.banda_velocidad is null then 1 else 0 end) as n_velocidad_sin_banda,
+       max(m.regimen) as regimen      -- each category is of one
 from multas_transito m join resoluciones r on r.id = m.resolucion_id
 where (not exists (select 1 from actos where duplicado_de is not null and tipo_acto = 'multas_transito_lote')
        or m.resolucion_id not in (select resolucion_id from actos where duplicado_de is not null and tipo_acto = 'multas_transito_lote'))
