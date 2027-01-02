@@ -508,6 +508,39 @@ def _name_index(names: frozenset, keep: frozenset) -> dict[str, list[tuple]]:
     return index
 
 
+@lru_cache(4096)
+def _cut_index(names: frozenset) -> tuple[dict, dict]:
+    """For a passage that starts or ends inside a name: the words after the cut one -> the words it can be, and those before it."""
+    tails: dict[tuple, set] = {}
+    heads: dict[tuple, set] = {}
+    for name in names:
+        words = tuple(re.findall(r"[A-Z]+", fold(name)))
+        for i in range(len(words)) if len(words) > 1 else ():
+            tails.setdefault(words[i + 1:], set()).add(words[i])
+            heads.setdefault(words[:i], set()).add(words[i])
+    return tails, heads
+
+
+def _cut_spans(folded: str, words: list[tuple], names: frozenset) -> list[tuple[int, int]]:
+    """The end of a name at the start of the text, and the start of one at its end."""
+    tails, heads = _cut_index(names)
+    plain = [w for w, _, _ in words[:7]], [w for w, _, _ in words[-7:]]
+    spans = []
+    if words and "•" not in folded[:words[0][1]]:
+        for n in range(min(len(plain[0]), 7), 0, -1):
+            first, rest = plain[0][0], tuple(plain[0][1:n])
+            if len(first) + sum(map(len, rest)) > 3 and any(w.endswith(first) for w in tails.get(rest, ())):
+                spans.append((words[0][1], words[n - 1][2]))
+                break
+    if words and "•" not in folded[words[-1][2]:]:
+        for n in range(min(len(plain[1]), 7), 0, -1):
+            last, rest = plain[1][-1], tuple(plain[1][-n:-1])
+            if len(last) + sum(map(len, rest)) > 3 and any(w.startswith(last) for w in heads.get(rest, ())):
+                spans.append((words[-n][1], words[-1][2]))
+                break
+    return spans
+
+
 def _signs(words: list[str], keep: frozenset) -> bool:
     name = " ".join(words)
     return any(name == k or name.startswith(k + " ") or len(words) > 1 and f" {name} " in f" {k} " for k in keep)
@@ -525,6 +558,7 @@ def _name_spans(text: str, names: frozenset, keep: frozenset) -> list[tuple[int,
                         b - a <= 6 and "•" not in folded[a:b] for (_, _, a), (_, b, _) in zip(found, found[1:])):
                     spans.append((start, found[-1][2]))
                     break
+        spans += _cut_spans(folded, words, names)
     for pattern in (_ADDRESSED_RE, _CALLED_RE):
         for m in pattern.finditer(folded):
             start, end = m.span("name")
